@@ -1,0 +1,738 @@
+package router
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// A Router cluster (docs/router.md → Router cluster): nodes share membership
+// and the instance directory through a ClusterStore and forward calls to each
+// other over node links (cluster_link.go). Connections, routes, flow-control
+// credit, breakers and balancing state stay on the node that owns them.
+//
+// An instance on another node is a *peer with home set and no connection: it
+// sits in r.instances and the pools like a local one, so the Registry, the
+// HTTP API and registration compatibility checks see the whole cluster, and
+// its calls go over the home node's link.
+
+// ClusterConfig makes a Router one node of a cluster.
+type ClusterConfig struct {
+	Store ClusterStore
+	// Name separates clusters sharing one store (key prefix); default "meshcall".
+	Name string
+	// NodeID names this node; default random. Two live nodes cannot share it.
+	NodeID string
+	// Listen is the TCP address node links are accepted on; keep it on the
+	// cluster's private network. Advertise is the address other nodes dial
+	// (default: the bound Listen address, which must then not be unspecified).
+	Listen    string
+	Advertise string
+	// Key authenticates node links (at least 16 bytes, the same on every node).
+	Key []byte
+	// TLS, when set, serves node links over TLS; ClientTLS dials them.
+	TLS       *tls.Config
+	ClientTLS *tls.Config
+	// LeaseTTL bounds how long a lost node's instances stay in the directory.
+	LeaseTTL time.Duration
+	// OfflineGrace is how long calls to a lost node's instances get the
+	// retryable instance_offline before instance_unknown.
+	OfflineGrace time.Duration
+}
+
+const (
+	DefaultClusterLeaseTTL     = 10 * time.Second
+	DefaultClusterOfflineGrace = 60 * time.Second
+	clusterOpTimeout           = 3 * time.Second
+	// maxDirectoryEntry keeps an instance's registration (contracts included)
+	// well under etcd's default request limit of 1.5 MiB.
+	maxDirectoryEntry = 1 << 20
+	// clusterDeadlineSlack lets the home node's deadline, which also cancels
+	// the instance, fire before the ingress node's backstop.
+	clusterDeadlineSlack = time.Second
+)
+
+type cluster struct {
+	r         *Router
+	config    ClusterConfig
+	id        string
+	prefix    string
+	advertise string
+	listener  net.Listener
+	server    *http.Server
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	lease     atomic.Int64 // 0 while not joined
+	rejoin    chan struct{}
+	ops       chan clusterOp
+	storeUp   atomic.Bool
+	stopOnce  sync.Once
+	// Under r.mu.
+	nodes      map[string]*clusterNode
+	tombstones map[string]time.Time
+	// own is what the store holds under this node, as last seen.
+	own map[string]directoryEntry
+	// Metrics.
+	forwardedOut, forwardedIn atomic.Uint64
+}
+
+// clusterNode is another node. link is nil while no node link is up.
+type clusterNode struct {
+	id     string
+	addr   string
+	link   *peer
+	dialer context.CancelFunc // set on the node that dials (the smaller id)
+}
+
+type nodeEntry struct {
+	Address string `json:"address"`
+	Started string `json:"started"`
+}
+
+type directoryEntry struct {
+	Node         string    `json:"node"`
+	Services     []service `json:"services"`
+	MaxInflight  int       `json:"max_inflight,omitempty"`
+	Capabilities []string  `json:"capabilities,omitempty"`
+	Draining     bool      `json:"draining,omitempty"`
+}
+
+type clusterOp struct {
+	run  func(context.Context) error
+	done chan error
+}
+
+// registrationRetry refuses a registration with a retryable 4503 instead of
+// 1008, because waiting fixes it: the store comes back, or the node that
+// still holds the instance id loses its lease.
+type registrationRetry struct{ reason string }
+
+func (e *registrationRetry) Error() string { return e.reason }
+
+var (
+	errStoreDown    = &registrationRetry{"cluster_store_unavailable"}
+	errInstanceHeld = &registrationRetry{"instance_id_held"}
+	errNodeIDInUse  = errors.New("cluster node id is in use by another live node")
+)
+
+func startCluster(r *Router, config ClusterConfig) (*cluster, error) {
+	if config.Store == nil {
+		return nil, errors.New("cluster needs a store")
+	}
+	if len(config.Key) < 16 {
+		return nil, errors.New("cluster key must be at least 16 bytes")
+	}
+	if config.Listen == "" {
+		return nil, errors.New("cluster needs a listen address for node links")
+	}
+	if config.Name == "" {
+		config.Name = "meshcall"
+	}
+	if strings.ContainsAny(config.Name, "/\x00") {
+		return nil, errors.New("cluster name must not contain '/'")
+	}
+	if config.NodeID == "" {
+		config.NodeID = "node-" + randomHex(6)
+	}
+	if strings.ContainsAny(config.NodeID, "/\x00") || len(config.NodeID) > 128 {
+		return nil, errors.New("cluster node id must be at most 128 bytes without '/'")
+	}
+	if config.LeaseTTL == 0 {
+		config.LeaseTTL = DefaultClusterLeaseTTL
+	}
+	if config.OfflineGrace == 0 {
+		config.OfflineGrace = DefaultClusterOfflineGrace
+	}
+	if config.LeaseTTL < time.Second || config.OfflineGrace < 0 {
+		return nil, errors.New("cluster lease ttl must be at least 1s")
+	}
+	listener, err := net.Listen("tcp", config.Listen)
+	if err != nil {
+		return nil, fmt.Errorf("cluster listen: %w", err)
+	}
+	advertise := config.Advertise
+	if advertise == "" {
+		addr := listener.Addr().(*net.TCPAddr)
+		if addr.IP.IsUnspecified() {
+			_ = listener.Close()
+			return nil, errors.New("cluster listen address is unspecified: set the advertise address other nodes dial")
+		}
+		advertise = addr.String()
+	}
+	if config.TLS != nil {
+		listener = tls.NewListener(listener, config.TLS)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &cluster{
+		r: r, config: config, id: config.NodeID, prefix: "/meshcall/" + config.Name + "/",
+		advertise: advertise, listener: listener, ctx: ctx, cancel: cancel,
+		rejoin: make(chan struct{}, 1), ops: make(chan clusterOp, 4096),
+		nodes: make(map[string]*clusterNode), tombstones: make(map[string]time.Time), own: make(map[string]directoryEntry),
+	}
+	// Join now when the store answers, so a duplicate node id fails Start;
+	// a store that is down is joined in the background when it comes up.
+	if err := c.join(); errors.Is(err, errNodeIDInUse) {
+		cancel()
+		_ = listener.Close()
+		return nil, err
+	} else if err != nil {
+		slog.Warn("cluster store unavailable at start; joining when it answers", "node", c.id, "error", err)
+	}
+	c.server = &http.Server{Handler: http.HandlerFunc(c.serveLink), ReadHeaderTimeout: 5 * time.Second}
+	c.wg.Add(4)
+	go func() {
+		defer c.wg.Done()
+		if err := c.server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) && c.ctx.Err() == nil {
+			slog.Error("cluster listener stopped", "error", err)
+		}
+	}()
+	go c.writer()
+	go c.leaseLoop()
+	go c.watchLoop()
+	return c, nil
+}
+
+func (c *cluster) nodeKey(id string) string     { return c.prefix + "nodes/" + id }
+func (c *cluster) instanceKey(id string) string { return c.prefix + "instances/" + id }
+
+func (c *cluster) observe(err error) {
+	up := err == nil || !errors.Is(err, ErrStoreUnavailable)
+	if c.storeUp.Swap(up) != up {
+		if up {
+			slog.Info("cluster store reachable again", "node", c.id)
+		} else {
+			slog.Warn("cluster store unavailable: registrations fail with cluster_store_unavailable; established calls continue", "node", c.id, "error", err)
+		}
+	}
+}
+
+// join takes a lease, adds this node to the membership and writes back the
+// instances still connected here (after a lost lease). Instances another
+// node has taken over meanwhile are closed here.
+func (c *cluster) join() error {
+	ctx, cancel := context.WithTimeout(c.ctx, clusterOpTimeout)
+	defer cancel()
+	lease, err := c.config.Store.Grant(ctx, c.config.LeaseTTL)
+	c.observe(err)
+	if err != nil {
+		return err
+	}
+	value, _ := json.Marshal(nodeEntry{Address: c.advertise, Started: time.Now().UTC().Format(time.RFC3339)})
+	created, err := c.config.Store.Create(ctx, c.nodeKey(c.id), value, lease)
+	c.observe(err)
+	if err != nil || !created {
+		revoke, stop := context.WithTimeout(context.Background(), clusterOpTimeout)
+		_ = c.config.Store.Revoke(revoke, lease)
+		stop()
+		if err == nil {
+			err = errNodeIDInUse
+		}
+		return err
+	}
+	c.r.mu.Lock()
+	entries := make(map[string]directoryEntry)
+	for id, p := range c.r.instances {
+		if p.home == nil {
+			entries[id] = c.entryFor(p)
+		}
+	}
+	c.r.mu.Unlock()
+	for id, entry := range entries {
+		data, _ := json.Marshal(entry)
+		created, err := c.config.Store.Create(ctx, c.instanceKey(id), data, lease)
+		if err == nil && !created {
+			c.fence(id)
+		}
+	}
+	c.lease.Store(lease)
+	slog.Info("joined cluster", "cluster", c.config.Name, "node", c.id, "address", c.advertise)
+	return nil
+}
+
+// closeFencedPeer sends a retryable 4503 close frame without holding r.mu,
+// then cancels the peer context.
+func closeFencedPeer(p *peer) {
+	go func() {
+		if p.conn != nil {
+			_ = p.conn.Close(StatusAuthUnavailable, "instance_id_held")
+		}
+		p.cancel()
+	}()
+}
+
+// fence closes a local instance whose id the directory gives to another node.
+func (c *cluster) fence(id string) {
+	c.r.mu.Lock()
+	defer c.r.mu.Unlock()
+	if p := c.r.instances[id]; p != nil && p.home == nil {
+		slog.Warn("instance registered on another cluster node; closing it here", "instance", id)
+		delete(c.r.instances, id)
+		c.r.leavePools(p)
+		closeFencedPeer(p)
+	}
+}
+
+func (c *cluster) entryFor(p *peer) directoryEntry {
+	return directoryEntry{Node: c.id, Services: p.services, MaxInflight: p.maxInflight, Capabilities: p.capabilities, Draining: p.draining}
+}
+
+func (c *cluster) leaseLoop() {
+	defer c.wg.Done()
+	interval := c.config.LeaseTTL / 3
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-timer.C:
+		case <-c.rejoin:
+		}
+		if lease := c.lease.Load(); lease != 0 {
+			ctx, cancel := context.WithTimeout(c.ctx, clusterOpTimeout)
+			err := c.config.Store.KeepAlive(ctx, lease)
+			cancel()
+			c.observe(err)
+			if errors.Is(err, ErrLeaseLost) {
+				slog.Warn("cluster lease lost; rejoining", "node", c.id)
+				c.lease.CompareAndSwap(lease, 0)
+			} else if err == nil {
+				c.reconcile()
+			}
+		}
+		if c.lease.Load() == 0 && c.ctx.Err() == nil {
+			if err := c.join(); err != nil {
+				if errors.Is(err, errNodeIDInUse) {
+					slog.Error("cannot rejoin the cluster: node id in use", "node", c.id)
+				}
+				timer.Reset(min(interval, time.Second))
+				continue
+			}
+		}
+		c.expireTombstones()
+		timer.Reset(interval)
+	}
+}
+
+// reconcile repairs directory writes that were dropped or failed while the
+// store was unavailable: entries for instances no longer here are deleted,
+// and a drain is written again.
+func (c *cluster) reconcile() {
+	c.r.mu.Lock()
+	var stale []string
+	var drains []directoryEntry
+	var drainIDs []string
+	for id, entry := range c.own {
+		p := c.r.instances[id]
+		switch {
+		case p == nil || p.home != nil:
+			stale = append(stale, id)
+		case p.draining && !entry.Draining:
+			drains, drainIDs = append(drains, c.entryFor(p)), append(drainIDs, id)
+		}
+	}
+	c.r.mu.Unlock()
+	for _, id := range stale {
+		c.unclaim(id)
+	}
+	for i, id := range drainIDs {
+		c.update(id, drains[i])
+	}
+}
+
+func (c *cluster) writer() {
+	defer c.wg.Done()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case op := <-c.ops:
+			ctx, cancel := context.WithTimeout(c.ctx, clusterOpTimeout)
+			err := op.run(ctx)
+			cancel()
+			c.observe(err)
+			if errors.Is(err, ErrLeaseLost) {
+				c.requestRejoin()
+			}
+			if op.done != nil {
+				op.done <- err
+			}
+		}
+	}
+}
+
+func (c *cluster) requestRejoin() {
+	select {
+	case c.rejoin <- struct{}{}:
+	default:
+	}
+}
+
+// async queues a store write in order with the others; a full queue drops
+// it, and reconcile repairs it later.
+func (c *cluster) async(run func(context.Context) error) {
+	select {
+	case c.ops <- clusterOp{run: run}:
+	default:
+		slog.Warn("cluster store write queue full; the directory is repaired on the next lease renewal", "node", c.id)
+	}
+}
+
+// claim writes a new local instance into the directory, failing if another
+// node holds its id. Not called under r.mu.
+func (c *cluster) claim(p *peer, f frame) error {
+	if !c.storeUp.Load() || c.lease.Load() == 0 {
+		return errStoreDown
+	}
+	entry := directoryEntry{Node: c.id, Services: f.Services, MaxInflight: f.MaxInflight, Capabilities: p.capabilities}
+	data, err := json.Marshal(entry)
+	if err != nil {
+		return err
+	}
+	if len(data) > maxDirectoryEntry {
+		return errors.New("registration (with its contracts) exceeds the cluster directory's 1 MiB per instance")
+	}
+	held := false
+	done := make(chan error, 1)
+	op := clusterOp{done: done, run: func(ctx context.Context) error {
+		lease := c.lease.Load()
+		if lease == 0 {
+			return ErrStoreUnavailable
+		}
+		created, err := c.config.Store.Create(ctx, c.instanceKey(f.InstanceID), data, lease)
+		held = err == nil && !created
+		return err
+	}}
+	timer := time.NewTimer(clusterOpTimeout)
+	defer timer.Stop()
+	select {
+	case c.ops <- op:
+	case <-timer.C:
+		return errStoreDown
+	case <-c.ctx.Done():
+		return errStoreDown
+	}
+	select {
+	case err = <-done:
+	case <-c.ctx.Done():
+		return errStoreDown
+	}
+	if err != nil {
+		return errStoreDown
+	}
+	if held {
+		return errInstanceHeld
+	}
+	return nil
+}
+
+// unclaim removes a local instance's directory entry, unless another node
+// has taken the id over since.
+func (c *cluster) unclaim(id string) {
+	c.async(func(ctx context.Context) error {
+		lease := c.lease.Load()
+		if lease == 0 {
+			return nil // the entry went with the lease
+		}
+		_, err := c.config.Store.Delete(ctx, c.instanceKey(id), lease)
+		return err
+	})
+}
+
+func (c *cluster) update(id string, entry directoryEntry) {
+	data, _ := json.Marshal(entry)
+	c.async(func(ctx context.Context) error {
+		lease := c.lease.Load()
+		if lease == 0 {
+			return nil
+		}
+		_, err := c.config.Store.Update(ctx, c.instanceKey(id), data, lease)
+		return err
+	})
+}
+
+// --- Watching membership and the directory ------------------------------
+
+func (c *cluster) watchLoop() {
+	defer c.wg.Done()
+	backoff := 100 * time.Millisecond
+	for c.ctx.Err() == nil {
+		ctx, cancel := context.WithTimeout(c.ctx, clusterOpTimeout)
+		kvs, revision, err := c.config.Store.List(ctx, c.prefix)
+		cancel()
+		c.observe(err)
+		if err == nil {
+			backoff = 100 * time.Millisecond
+			c.applySnapshot(kvs)
+			for batch := range c.config.Store.Watch(c.ctx, c.prefix, revision) {
+				if batch.Err != nil {
+					if c.ctx.Err() == nil {
+						c.observe(batch.Err)
+					}
+					break
+				}
+				c.applyEvents(batch.Events)
+			}
+		}
+		select {
+		case <-c.ctx.Done():
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*2, 2*time.Second)
+	}
+}
+
+func (c *cluster) applySnapshot(kvs []StoreKV) {
+	r := c.r
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	nodes := make(map[string]bool)
+	instances := make(map[string]bool)
+	for _, kv := range kvs {
+		if id, ok := strings.CutPrefix(kv.Key, c.prefix+"nodes/"); ok {
+			nodes[id] = true
+			c.nodePut(id, kv.Value)
+		}
+	}
+	for id := range c.nodes {
+		if !nodes[id] {
+			c.nodeGone(id)
+		}
+	}
+	c.own = make(map[string]directoryEntry)
+	for _, kv := range kvs {
+		if id, ok := strings.CutPrefix(kv.Key, c.prefix+"instances/"); ok {
+			instances[id] = true
+			c.instancePut(id, kv.Value)
+		}
+	}
+	for id, p := range r.instances {
+		if p.home != nil && !instances[id] {
+			c.removeRemote(id, !nodes[p.home.id])
+		}
+	}
+}
+
+func (c *cluster) applyEvents(events []StoreEvent) {
+	r := c.r
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// A lost lease deletes a node and its instances in one revision; their
+	// instances then go offline rather than unknown.
+	gone := make(map[string]bool)
+	for _, e := range events {
+		if id, ok := strings.CutPrefix(e.Key, c.prefix+"nodes/"); ok && e.Delete {
+			gone[id] = true
+		}
+	}
+	for _, e := range events {
+		if id, ok := strings.CutPrefix(e.Key, c.prefix+"nodes/"); ok {
+			if e.Delete {
+				c.nodeGone(id)
+			} else {
+				c.nodePut(id, e.Value)
+			}
+		} else if id, ok := strings.CutPrefix(e.Key, c.prefix+"instances/"); ok {
+			if !e.Delete {
+				c.instancePut(id, e.Value)
+				continue
+			}
+			delete(c.own, id)
+			if p := r.instances[id]; p != nil && p.home != nil {
+				c.removeRemote(id, gone[p.home.id] || c.nodes[p.home.id] == nil)
+			}
+		}
+	}
+}
+
+// node returns the entry for a node, creating it when a link or an instance
+// arrives before the node's membership record. Called under r.mu.
+func (c *cluster) node(id string) *clusterNode {
+	n := c.nodes[id]
+	if n == nil {
+		n = &clusterNode{id: id}
+		c.nodes[id] = n
+	}
+	return n
+}
+
+// Called under r.mu.
+func (c *cluster) nodePut(id string, value []byte) {
+	if id == c.id {
+		return
+	}
+	var entry nodeEntry
+	if json.Unmarshal(value, &entry) != nil {
+		return
+	}
+	n := c.node(id)
+	n.addr = entry.Address
+	if c.id < id && n.dialer == nil && c.ctx.Err() == nil {
+		ctx, cancel := context.WithCancel(c.ctx)
+		n.dialer = cancel
+		c.wg.Add(1)
+		go c.dialLoop(ctx, n)
+	}
+}
+
+// Called under r.mu.
+func (c *cluster) nodeGone(id string) {
+	n := c.nodes[id]
+	if n == nil || id == c.id {
+		return
+	}
+	delete(c.nodes, id)
+	if n.dialer != nil {
+		n.dialer()
+	}
+	if n.link != nil {
+		n.link.cancel()
+	}
+	for instanceID, p := range c.r.instances {
+		if p.home == n {
+			c.removeRemote(instanceID, true)
+		}
+	}
+}
+
+// Called under r.mu.
+func (c *cluster) instancePut(id string, value []byte) {
+	r := c.r
+	var entry directoryEntry
+	if json.Unmarshal(value, &entry) != nil || entry.Node == "" {
+		return
+	}
+	if entry.Node == c.id {
+		c.own[id] = entry
+		return
+	}
+	delete(c.own, id)
+	delete(c.tombstones, id)
+	existing := r.instances[id]
+	if existing != nil && existing.home == nil {
+		slog.Warn("instance registered on another cluster node; closing it here", "instance", id, "node", entry.Node)
+		delete(r.instances, id)
+		r.leavePools(existing)
+		closeFencedPeer(existing)
+		existing = nil
+	}
+	n := c.node(entry.Node)
+	if existing != nil {
+		if existing.home == n && existing.maxInflight == entry.MaxInflight && registrationEqual(existing.services, entry.Services) {
+			if entry.Draining && !existing.draining {
+				existing.draining = true
+				r.leavePools(existing)
+			}
+			return
+		}
+		delete(r.instances, id)
+		r.leavePools(existing)
+	}
+	p := &peer{role: "server", instanceID: id, services: entry.Services, maxInflight: entry.MaxInflight,
+		capabilities: entry.Capabilities, home: n, draining: entry.Draining}
+	r.instances[id] = p
+	if !p.draining {
+		r.joinPools(p)
+	}
+}
+
+func registrationEqual(a, b []service) bool {
+	x, _ := json.Marshal(a)
+	y, _ := json.Marshal(b)
+	return string(x) == string(y)
+}
+
+// removeRemote forgets another node's instance; offline keeps answering its
+// targeted calls with the retryable instance_offline for OfflineGrace, while
+// it reconnects to another node. Called under r.mu.
+func (c *cluster) removeRemote(id string, offline bool) {
+	p := c.r.instances[id]
+	if p == nil || p.home == nil {
+		return
+	}
+	delete(c.r.instances, id)
+	c.r.leavePools(p)
+	if offline && c.config.OfflineGrace > 0 {
+		c.tombstones[id] = time.Now().Add(c.config.OfflineGrace)
+	}
+}
+
+// offline reports that id belonged to a lost node recently. Called under r.mu.
+func (c *cluster) offline(id string) bool {
+	until, ok := c.tombstones[id]
+	return ok && time.Now().Before(until)
+}
+
+func (c *cluster) expireTombstones() {
+	c.r.mu.Lock()
+	defer c.r.mu.Unlock()
+	now := time.Now()
+	for id, until := range c.tombstones {
+		if now.After(until) {
+			delete(c.tombstones, id)
+		}
+	}
+}
+
+// stop leaves the cluster: revoking the lease removes this node and its
+// instances from the directory at once, so other nodes answer their calls
+// with instance_offline while they reconnect elsewhere.
+func (c *cluster) stop() {
+	c.stopOnce.Do(func() {
+		if lease := c.lease.Swap(0); lease != 0 {
+			ctx, cancel := context.WithTimeout(context.Background(), clusterOpTimeout)
+			_ = c.config.Store.Revoke(ctx, lease)
+			cancel()
+		}
+		c.cancel()
+		_ = c.server.Close()
+		c.r.mu.Lock()
+		for _, n := range c.nodes {
+			if n.link != nil {
+				n.link.cancel()
+			}
+		}
+		c.r.mu.Unlock()
+		c.wg.Wait()
+	})
+}
+
+// --- Views --------------------------------------------------------------
+
+// ClusterStatus describes this node's view of its cluster.
+type ClusterStatus struct {
+	Node  string             `json:"node"`
+	Store string             `json:"store"` // up | unavailable
+	Nodes []ClusterNodeState `json:"nodes"`
+}
+
+// ClusterNodeState is another node as this one sees it. Addresses are not
+// shown: the Registry is readable by callers, node links are internal.
+type ClusterNodeState struct {
+	ID        string `json:"id"`
+	Connected bool   `json:"connected"`
+}
+
+// status is called under r.mu.
+func (c *cluster) status() *ClusterStatus {
+	status := &ClusterStatus{Node: c.id, Store: "up", Nodes: []ClusterNodeState{}}
+	if !c.storeUp.Load() || c.lease.Load() == 0 {
+		status.Store = "unavailable"
+	}
+	for id, n := range c.nodes {
+		status.Nodes = append(status.Nodes, ClusterNodeState{ID: id, Connected: n.link != nil})
+	}
+	slices.SortFunc(status.Nodes, func(a, b ClusterNodeState) int { return strings.Compare(a.ID, b.ID) })
+	return status
+}

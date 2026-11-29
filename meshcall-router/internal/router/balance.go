@@ -64,6 +64,9 @@ func (r *Router) selectInstance(f frame, avoid *peer) (*peer, *frame) {
 		return nil, &err
 	}
 	p := r.services[f.Service]
+	if p == nil && f.InstanceID != "" && (r.instances[f.InstanceID] != nil || (r.cluster != nil && r.cluster.offline(f.InstanceID))) {
+		return r.targetInstance(f)
+	}
 	if p == nil || (len(p.instances) == 0 && f.InstanceID == "") {
 		return fail("unavailable", "No instances registered for "+f.Service)
 	}
@@ -91,6 +94,9 @@ func (r *Router) selectInstance(f frame, avoid *peer) (*peer, *frame) {
 	full, tripped := 0, 0
 	for _, c := range serving {
 		switch {
+		case c.home != nil:
+			// Another node's instance: untargeted calls stay on this node's
+			// instances until cross-node balancing (#88, step 3).
 		case c == avoid && len(serving) > 1:
 		case c.maxInflight > 0 && c.inflight >= c.maxInflight:
 			full++
@@ -183,6 +189,10 @@ func rendezvous(instances []*peer, key string) *peer {
 func (r *Router) targetInstance(f frame) (*peer, *frame) {
 	target := r.instances[f.InstanceID]
 	if target == nil || !slices.ContainsFunc(target.services, func(s service) bool { return s.Name == f.Service }) {
+		if target == nil && r.cluster != nil && r.cluster.offline(f.InstanceID) {
+			err := routerError(f.CallID, "unavailable", "Instance "+f.InstanceID+" is offline: its Router node was lost", true, "instance_offline", f.InstanceID)
+			return nil, &err
+		}
 		err := routerError(f.CallID, "unavailable", "Instance "+f.InstanceID+" is not registered for "+f.Service, false, "instance_unknown", f.InstanceID)
 		return nil, &err
 	}
@@ -194,6 +204,12 @@ func (r *Router) targetInstance(f frame) (*peer, *frame) {
 		err := routerError(f.CallID, "unavailable", "Instance "+f.InstanceID+" is draining", true, "instance_draining", f.InstanceID)
 		return nil, &err
 	}
+	if target.home != nil && target.home.link == nil {
+		err := routerError(f.CallID, "unavailable", "Instance "+f.InstanceID+" is offline: its Router node cannot be reached", true, "instance_offline", f.InstanceID)
+		return nil, &err
+	}
+	// For another node's instance this counts only calls forwarded from here;
+	// its home node enforces the cap exactly.
 	if target.maxInflight > 0 && target.inflight >= target.maxInflight {
 		err := routerError(f.CallID, "resource_exhausted", "Instance "+f.InstanceID+" is at its max_inflight", true, "overloaded", f.InstanceID)
 		return nil, &err

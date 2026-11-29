@@ -441,6 +441,10 @@ type RegistryInstance struct {
 	MaxInflight int    `json:"max_inflight,omitempty"`
 	Breaker     string `json:"breaker"`
 	Draining    bool   `json:"draining"`
+	// Node is the cluster node the instance is connected to, in a cluster.
+	// For another node's instance, inflight and breaker are this node's view
+	// of the calls it forwarded there.
+	Node string `json:"node,omitempty"`
 }
 
 type registryMethod struct {
@@ -511,9 +515,14 @@ func (r *Router) registry(p *peer, f frame) {
 		for _, name := range names {
 			services = append(services, r.describeService(name, p.user))
 		}
+		var status *ClusterStatus
+		if r.cluster != nil {
+			status = r.cluster.status()
+		}
 		result = struct {
 			Services []registryService `json:"services"`
-		}{services}
+			Cluster  *ClusterStatus    `json:"cluster,omitempty"`
+		}{services, status}
 	case "describe":
 		var request struct {
 			Service string `json:"service"`
@@ -576,14 +585,14 @@ func (r *Router) describeService(name string, u *User) registryService {
 		}
 		out.Instances = append(out.Instances, RegistryInstance{
 			ID: inst.instanceID, Inflight: inst.inflight, MaxInflight: inst.maxInflight,
-			Breaker: string(inst.health.state(now)), Draining: inst.draining,
+			Breaker: string(inst.health.state(now)), Draining: inst.draining, Node: r.nodeOf(inst),
 		})
 	}
 	// Draining instances have left the pool but still hold the id.
 	for id, inst := range r.instances {
 		if inst.draining && seesInstance(u, id) && slices.ContainsFunc(inst.services, func(s service) bool { return s.Name == name }) {
 			out.Instances = append(out.Instances, RegistryInstance{ID: id, Inflight: inst.inflight, MaxInflight: inst.maxInflight,
-				Breaker: string(inst.health.state(now)), Draining: true})
+				Breaker: string(inst.health.state(now)), Draining: true, Node: r.nodeOf(inst)})
 		}
 	}
 	var entry contractEntry

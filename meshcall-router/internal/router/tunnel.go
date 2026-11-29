@@ -295,6 +295,9 @@ func (r *Router) openTunnel(p *peer, f frame, request OpenTunnelRequest) {
 		}
 	}
 	target := r.instances[request.InstanceID]
+	if target != nil && target.home != nil {
+		target = nil // tunnels to another node's instance: #88, step 2
+	}
 	if target == nil {
 		p.send(routerError(f.CallID, "unavailable", "Instance "+request.InstanceID+" is not registered", false, "instance_unknown", request.InstanceID))
 		return

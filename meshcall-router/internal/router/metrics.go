@@ -117,6 +117,10 @@ func (r *Router) writeMetrics(w io.Writer) {
 		roles[p.role]++
 	}
 	routes := len(r.routes)
+	var cluster *ClusterStatus
+	if r.cluster != nil {
+		cluster = r.cluster.status()
+	}
 	type instance struct {
 		service, id, breaker string
 		inflight             int
@@ -125,6 +129,9 @@ func (r *Router) writeMetrics(w io.Writer) {
 	now := time.Now()
 	for name, pool := range r.services {
 		for _, p := range pool.instances {
+			if p.home != nil {
+				continue // reported by its own node
+			}
 			instances = append(instances, instance{name, p.instanceID, string(p.health.state(now)), p.inflight})
 		}
 	}
@@ -142,6 +149,27 @@ func (r *Router) writeMetrics(w io.Writer) {
 	fmt.Fprintf(&b, "meshcall_router_routes %d\n", routes)
 	head("meshcall_router_outbox_drops_total", "counter", "Peers disconnected because they read too slowly.")
 	fmt.Fprintf(&b, "meshcall_router_outbox_drops_total %d\n", r.metrics.outboxDrops.Load())
+
+	if cluster != nil {
+		up, links := 0, 0
+		if cluster.Store == "up" {
+			up = 1
+		}
+		for _, n := range cluster.Nodes {
+			if n.Connected {
+				links++
+			}
+		}
+		head("meshcall_router_cluster_store_up", "gauge", "1 while this node reaches the cluster store and holds its lease.")
+		fmt.Fprintf(&b, "meshcall_router_cluster_store_up %d\n", up)
+		head("meshcall_router_cluster_nodes", "gauge", "Other cluster nodes this node knows of.")
+		fmt.Fprintf(&b, "meshcall_router_cluster_nodes %d\n", len(cluster.Nodes))
+		head("meshcall_router_cluster_links", "gauge", "Node links currently up.")
+		fmt.Fprintf(&b, "meshcall_router_cluster_links %d\n", links)
+		head("meshcall_router_cluster_forwarded_calls_total", "counter", "Calls forwarded to another node's instance (out) or from another node to an instance here (in).")
+		fmt.Fprintf(&b, "meshcall_router_cluster_forwarded_calls_total{direction=\"out\"} %d\n", r.cluster.forwardedOut.Load())
+		fmt.Fprintf(&b, "meshcall_router_cluster_forwarded_calls_total{direction=\"in\"} %d\n", r.cluster.forwardedIn.Load())
+	}
 
 	slices.SortFunc(instances, func(a, b instance) int {
 		return strings.Compare(a.service+"\x00"+a.id, b.service+"\x00"+b.id)
