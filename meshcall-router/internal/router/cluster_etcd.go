@@ -109,6 +109,16 @@ func (s *etcdStore) Delete(ctx context.Context, key string, lease int64) (bool, 
 	return response.Succeeded, nil
 }
 
+func (s *etcdStore) Put(ctx context.Context, key string, value []byte) error {
+	_, err := s.client.Put(ctx, key, string(value))
+	return storeError(err)
+}
+
+func (s *etcdStore) DeleteKey(ctx context.Context, key string) error {
+	_, err := s.client.Delete(ctx, key)
+	return storeError(err)
+}
+
 func (s *etcdStore) List(ctx context.Context, prefix string) ([]StoreKV, int64, error) {
 	response, err := s.client.Get(ctx, prefix, clientv3.WithPrefix())
 	if err != nil {

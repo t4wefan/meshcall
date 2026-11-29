@@ -31,6 +31,10 @@ type ClusterStore interface {
 	// Delete removes key only while it is still attached to lease, so a node
 	// never deletes an entry another node has since taken over.
 	Delete(ctx context.Context, key string, lease int64) (bool, error)
+	// Put writes key without a lease, for shared state that survives node loss.
+	Put(ctx context.Context, key string, value []byte) error
+	// DeleteKey removes an unleased key.
+	DeleteKey(ctx context.Context, key string) error
 	// List returns every key under prefix and the store revision it reflects.
 	List(ctx context.Context, prefix string) ([]StoreKV, int64, error)
 	// Watch streams changes under prefix after revision after. The channel
@@ -261,6 +265,30 @@ func (s *MemoryStore) Delete(ctx context.Context, key string, lease int64) (bool
 	delete(s.keys, key)
 	s.commit([]StoreEvent{{Delete: true, Key: key}})
 	return true, nil
+}
+
+func (s *MemoryStore) Put(ctx context.Context, key string, value []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.check(ctx); err != nil {
+		return err
+	}
+	s.put(key, value, 0)
+	return nil
+}
+
+func (s *MemoryStore) DeleteKey(ctx context.Context, key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.check(ctx); err != nil {
+		return err
+	}
+	if _, exists := s.keys[key]; !exists {
+		return nil
+	}
+	delete(s.keys, key)
+	s.commit([]StoreEvent{{Delete: true, Key: key}})
+	return nil
 }
 
 func (s *MemoryStore) List(ctx context.Context, prefix string) ([]StoreKV, int64, error) {

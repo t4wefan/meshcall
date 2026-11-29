@@ -155,10 +155,12 @@ instance's home node over persistent, authenticated node links:
   balancer in front of the edges) to `Router(...)`. A Mesh connects to one edge
   Router at a time; a local Router (`--unix-socket` / `--pipe`, or `LocalRouter`)
   always runs standalone and never joins a cluster.
-- **Stage 1 scope**: cluster membership, the shared instance directory, and
-  targeted-call forwarding (`instance_id`) across nodes are active now. Shared
-  tokens/tunnels, untargeted cross-node balancing/dedup, and the built-in
-  `Endpoints` failover service follow in #88.
+- **Cluster scope & #88 roadmap**: cluster membership, shared instance
+  directory, targeted-call forwarding (`instance_id`), shared temporary tokens
+  (`AuthService`), shared tunnels (`TunnelService`/`TunnelHost` including E2E
+  and cross-node host failover), and global token/tunnel revocations are
+  active now. Untargeted cross-node load balancing, idempotency deduplication,
+  and the built-in `Endpoints` failover service follow in #88.
 - **Cluster flags** (`MESHCALL_ROUTER_<FLAG>`):
   - `--cluster-etcd ENDPOINTS`: comma-separated etcd endpoints; enables cluster
     mode (cannot be combined with `--unix-socket` or `--pipe`).
@@ -169,15 +171,20 @@ instance's home node over persistent, authenticated node links:
     `--cluster-tls-cert`, `--cluster-tls-key`, and `--cluster-tls-ca` for mTLS.
   - `--cluster-name` (default `meshcall`), `--node-id` (default random),
     `--cluster-lease-ttl` (default `10s`), `--cluster-offline-grace` (default
-    `60s`), and optional etcd TLS/auth (`--cluster-etcd-ca`,
-    `--cluster-etcd-cert`, `--cluster-etcd-key`,
+    `60s`), `--cluster-store-grace` (default `5m`), and optional etcd TLS/auth
+    (`--cluster-etcd-ca`, `--cluster-etcd-cert`, `--cluster-etcd-key`,
     `MESHCALL_ROUTER_CLUSTER_ETCD_USERNAME`, `MESHCALL_ROUTER_CLUSTER_ETCD_PASSWORD`).
 - **When etcd is unavailable**: operations that write the store (such as new
-  instance registrations) fail with retryable `4503` /
-  `cluster_store_unavailable`, while established connections and routes keep
-  flowing. `/readyz` continues to return `200` with `"cluster_store":"unavailable"`
-  (so load balancers do not drop every edge during a store outage), and the
-  condition is surfaced in metrics and `meshcall router inspect`.
+  instance registrations, `issue_token`/`renew_token`/`revoke_token`, and
+  `TunnelService/open`/`revoke`) fail with retryable `4503` /
+  `cluster_store_unavailable`. Cached temporary tokens and tunnels remain valid
+  for new connections until `--cluster-store-grace` expires (after which new
+  token/tunnel connections receive HTTP `503` / `cluster_store_unavailable` so
+  revocations cannot be bypassed silently), while static Basic/API-key auth and
+  established connections keep flowing. `/readyz` continues to return `200` with
+  `"cluster_store":"unavailable"` (so load balancers do not drop every edge
+  during a store outage), and the condition is surfaced in metrics and
+  `meshcall router inspect`.
 - **Node loss and reconnection**: when an edge stops or loses its lease, other
   nodes answer targeted calls to its instances with retryable `instance_offline`
   during `--cluster-offline-grace` (in-flight forwarded calls fail with

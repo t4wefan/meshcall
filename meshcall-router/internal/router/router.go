@@ -180,7 +180,9 @@ type peer struct {
 	refusal      atomic.Pointer[string] // why the Router is ending it, once refused
 	// home is set on an instance registered on another cluster node: it has
 	// no connection here, and its calls go over the home node's link.
-	home *clusterNode
+	home         *clusterNode
+	remoteOwner  string
+	remotePeerID string
 	// node is set on a node link (role "node"): the node at the other end.
 	node *clusterNode
 }
@@ -1170,7 +1172,7 @@ func (r *Router) forward(p *peer, f frame) {
 		var instance *peer
 		var errorFrame *frame
 		if handshake {
-			instance = p.user.tunnelOf().host // tunnelCall checked it is online
+			instance = r.instances[p.user.tunnelOf().instanceID] // tunnelCall checked it is online
 		} else {
 			instance, errorFrame = r.selectInstance(f, avoid)
 		}

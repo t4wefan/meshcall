@@ -113,6 +113,7 @@ func TestLoadClusterValidation(t *testing.T) {
 		etcdEndpoints: "127.0.0.1:2379",
 		keyFile:       keyPath,
 		listen:        "127.0.0.1:9001",
+		storeGrace:    2 * time.Minute,
 	}, false)
 	if err != nil {
 		t.Fatalf("key file: %v", err)
@@ -120,5 +121,8 @@ func TestLoadClusterValidation(t *testing.T) {
 	defer store2.Close()
 	if string(cfg2.Key) != "0123456789abcdef" {
 		t.Fatalf("key file trim failed: %q", cfg2.Key)
+	}
+	if cfg2.StoreGrace != 2*time.Minute {
+		t.Fatalf("store grace = %v, want 2m", cfg2.StoreGrace)
 	}
 }
