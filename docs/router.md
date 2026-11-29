@@ -145,19 +145,45 @@ and `meshcall call … --instance ID` addresses one.
   replicated Router state; streams that a restart ends fail with a retryable
   error.
 
-## High availability without Router state
+## Router cluster high availability
 
-Run several independent Routers and pass the list of addresses to `Router`:
-Python `Router([uri1, uri2])`, TypeScript `new Router([uri1, uri2])`, or Go
-`meshcall.NewRouter(uri1, uri2)`. When `Mesh(router)` serves mounted services,
-it registers with each Router in the list, keeping one registration per Router
-with its own reconnect loop; startup succeeds once any Router accepts. When
-`Mesh(router)` makes client calls, it uses one Router and moves to the next
-when it fails, resuming from the last good one. Because every Router sees
-every instance and holds no state that peers cannot rebuild, no coordination
-between Routers is needed. Balancing, deduplication and circuit breaking are
-per Router: a duplicate idempotent call sent to two different Routers may
-execute twice, which handlers that honour the key tolerate.
+Edge Routers can form a **cluster** backed by a shared etcd store so that every
+node sees the full cluster instance directory and forwards calls to the
+instance's home node over persistent, authenticated node links:
+
+- **One bootstrap address per Mesh**: pass a single bootstrap URL (or DNS / load
+  balancer in front of the edges) to `Router(...)`. A Mesh connects to one edge
+  Router at a time; a local Router (`--unix-socket` / `--pipe`, or `LocalRouter`)
+  always runs standalone and never joins a cluster.
+- **Stage 1 scope**: cluster membership, the shared instance directory, and
+  targeted-call forwarding (`instance_id`) across nodes are active now. Shared
+  tokens/tunnels, untargeted cross-node balancing/dedup, and the built-in
+  `Endpoints` failover service follow in #88.
+- **Cluster flags** (`MESHCALL_ROUTER_<FLAG>`):
+  - `--cluster-etcd ENDPOINTS`: comma-separated etcd endpoints; enables cluster
+    mode (cannot be combined with `--unix-socket` or `--pipe`).
+  - `--cluster-listen ADDR`: private TCP address for inter-node links; set
+    `--cluster-advertise ADDR` when other nodes dial a different address.
+  - `--cluster-key-file PATH` (or inline `MESHCALL_ROUTER_CLUSTER_KEY`): shared
+    secret (at least 16 bytes) authenticating inter-node links; optionally add
+    `--cluster-tls-cert`, `--cluster-tls-key`, and `--cluster-tls-ca` for mTLS.
+  - `--cluster-name` (default `meshcall`), `--node-id` (default random),
+    `--cluster-lease-ttl` (default `10s`), `--cluster-offline-grace` (default
+    `60s`), and optional etcd TLS/auth (`--cluster-etcd-ca`,
+    `--cluster-etcd-cert`, `--cluster-etcd-key`,
+    `MESHCALL_ROUTER_CLUSTER_ETCD_USERNAME`, `MESHCALL_ROUTER_CLUSTER_ETCD_PASSWORD`).
+- **When etcd is unavailable**: operations that write the store (such as new
+  instance registrations) fail with retryable `4503` /
+  `cluster_store_unavailable`, while established connections and routes keep
+  flowing. `/readyz` continues to return `200` with `"cluster_store":"unavailable"`
+  (so load balancers do not drop every edge during a store outage), and the
+  condition is surfaced in metrics and `meshcall router inspect`.
+- **Node loss and reconnection**: when an edge stops or loses its lease, other
+  nodes answer targeted calls to its instances with retryable `instance_offline`
+  during `--cluster-offline-grace` (in-flight forwarded calls fail with
+  retryable `node_lost`), and instances reconnecting to another edge before the
+  old lease expires receive retryable `4503` `instance_id_held` so they back off
+  and retry cleanly.
 
 The Router is a single process responsible for registration, authorization and
 forwarding. Each peer has a queue bounded by bytes: `--outbox-size` (default
@@ -359,6 +385,10 @@ reports the bound address as `metrics`.
 | `meshcall_router_instance_inflight` | gauge | `service`, `instance` |
 | `meshcall_router_instance_breaker_open` | gauge | `service`, `instance` |
 | `meshcall_router_outbox_drops_total` | counter | |
+| `meshcall_router_cluster_store_up` | gauge | |
+| `meshcall_router_cluster_nodes` | gauge | |
+| `meshcall_router_cluster_links` | gauge | |
+| `meshcall_router_cluster_forwarded_calls_total` | counter | `direction` (`out`, `in`) |
 
 Calls are counted when they end: answered by the instance, cancelled by the
 client, cut by the Router's deadline, or lost with their instance; calls the

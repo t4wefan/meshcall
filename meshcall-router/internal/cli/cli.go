@@ -201,6 +201,7 @@ func registry(conn *wire.Conn, service string) (map[string]any, error) {
 func FormatInspect(result map[string]any, w io.Writer) {
 	defer formatTokens(asList(result["tokens"]), w)
 	defer formatTunnels(asList(result["tunnels"]), w)
+	defer formatCluster(asMap(result["cluster"]), w)
 	services, _ := result["services"].([]any)
 	if services == nil { // describe
 		services = []any{result}
@@ -228,6 +229,9 @@ func FormatInspect(result map[string]any, w io.Writer) {
 			line := fmt.Sprintf("  instance %-20s inflight=%v", inst["id"], number(inst["inflight"]))
 			if m := number(inst["max_inflight"]); m > 0 {
 				line += fmt.Sprintf("/%v", m)
+			}
+			if node, _ := inst["node"].(string); node != "" {
+				line += "  node=" + node
 			}
 			if b, _ := inst["breaker"].(string); b != "" && b != "closed" {
 				line += "  breaker=" + b
@@ -270,6 +274,29 @@ func FormatInspect(result map[string]any, w io.Writer) {
 			fmt.Fprintln(w, line)
 		}
 	}
+}
+
+func formatCluster(cluster map[string]any, w io.Writer) {
+	if len(cluster) == 0 {
+		return
+	}
+	fmt.Fprintln(w, "\ncluster")
+	fmt.Fprintf(w, "  node=%v  store=%v\n", cluster["node"], cluster["store"])
+	nodes := asList(cluster["nodes"])
+	if len(nodes) == 0 {
+		fmt.Fprintln(w, "  peers: none")
+		return
+	}
+	peers := make([]string, 0, len(nodes))
+	for _, nn := range nodes {
+		n := asMap(nn)
+		state := "disconnected"
+		if connected, _ := n["connected"].(bool); connected {
+			state = "connected"
+		}
+		peers = append(peers, fmt.Sprintf("%v(%s)", n["id"], state))
+	}
+	fmt.Fprintf(w, "  peers: %s\n", strings.Join(peers, ", "))
 }
 
 func formatTunnels(tunnels []any, w io.Writer) {

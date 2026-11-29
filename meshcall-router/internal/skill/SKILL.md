@@ -88,7 +88,7 @@ Every error has `code`, `message`, `details.source` (`client` | `router` |
 | --- | --- | --- |
 | `invalid_argument` | your request failed validation; `details.violations` lists `{path, code, message}` per field. `reason: instance_required` means the service is targeted; `idempotency_key_on_duplex` that duplex calls take no key; `reserved_metadata` that a metadata key starts with `meshcall-` (any case) | fix the named fields; pass `--instance` / `instance=` for targeted services; drop the key; rename the metadata key |
 | `method_not_found` | wrong service or method | the hint lists available methods |
-| `unavailable` | no instance (`no_instances`), instance lost, every breaker open (`circuit_open`), the named instance is unknown / draining, a tunnel's instance is reconnecting (`instance_offline`), or the Router is stopping (`router_draining`, `router_shutdown`) | `router inspect`; retry if `retryable` (another Router if you have several) |
+| `unavailable` | no instance (`no_instances`), instance lost, every breaker open (`circuit_open`), the named instance is unknown / draining, a tunnel or lost cluster node's instance is reconnecting (`instance_offline`), an in-flight cluster forward lost its node (`node_lost`), another cluster node still holds the `instance_id` (`4503` `instance_id_held`), the cluster store is unreachable (`4503` `cluster_store_unavailable`), or the Router is stopping (`router_draining`, `router_shutdown`) | `router inspect`; retry if `retryable` (or retry registration on `4503`) |
 | `resource_exhausted` | Router, connection or every instance at capacity (`overloaded`); a tunnel at its `max_connections` (HTTP 429 / close 4429); a request, response or stream item over the frame limit (`frame_too_large`, not retryable) | back off and retry; split oversized data into stream items |
 | `protocol_error` | a stream item beyond the consumer's credit (`flow_control_violation`) or another frame that broke the protocol | fix the producer; regenerate a hand-patched client |
 | `deadline_exceeded` | `timeout_ms` elapsed (source says who noticed) | raise the timeout or make the handler faster |
@@ -474,3 +474,5 @@ my_app/
   (default and maximum 64 MiB); send larger data as a stream.
   `--outbox-size` (default 256 MiB, at least the frame size) is how much a
   peer that stops reading may be owed before the Router disconnects it.
+  For multi-node edge clusters backed by etcd, configure `--cluster-etcd`,
+  `--cluster-listen`, and `--cluster-key-file` (or `MESHCALL_ROUTER_CLUSTER_KEY`).

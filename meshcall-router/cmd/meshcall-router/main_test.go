@@ -68,3 +68,57 @@ func TestAuthFromAFileOrInlineButNotBoth(t *testing.T) {
 	}
 	var _ *router.Auth
 }
+
+func TestLoadClusterValidation(t *testing.T) {
+	if cfg, store, err := loadCluster(clusterOptions{}, false); err != nil || cfg != nil || store != nil {
+		t.Fatalf("disabled: cfg=%v store=%v err=%v", cfg, store, err)
+	}
+	if _, _, err := loadCluster(clusterOptions{etcdEndpoints: "127.0.0.1:2379"}, true); err == nil || !strings.Contains(err.Error(), "unix-socket") {
+		t.Fatalf("expected local transport conflict, got %v", err)
+	}
+	keyPath := filepath.Join(t.TempDir(), "cluster.key")
+	if err := os.WriteFile(keyPath, []byte("0123456789abcdef\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := loadCluster(clusterOptions{etcdEndpoints: "127.0.0.1:2379"}, false); err == nil || !strings.Contains(err.Error(), "cluster-key-file") {
+		t.Fatalf("expected missing key error, got %v", err)
+	}
+	t.Setenv("MESHCALL_ROUTER_CLUSTER_KEY", "0123456789abcdef")
+	if _, _, err := loadCluster(clusterOptions{etcdEndpoints: "127.0.0.1:2379", keyFile: keyPath}, false); err == nil || !strings.Contains(err.Error(), "not both") {
+		t.Fatalf("expected conflict error, got %v", err)
+	}
+	cfg, store, err := loadCluster(clusterOptions{
+		etcdEndpoints: "127.0.0.1:2379, 127.0.0.1:2380",
+		name:          "aa",
+		nodeID:        "edge-1",
+		listen:        "127.0.0.1:9000",
+	}, false)
+	if err != nil {
+		t.Fatalf("inline key: %v", err)
+	}
+	defer store.Close()
+	if cfg.Name != "aa" || cfg.NodeID != "edge-1" || string(cfg.Key) != "0123456789abcdef" {
+		t.Fatalf("unexpected cfg: %+v", cfg)
+	}
+	if _, _, err := loadCluster(clusterOptions{
+		etcdEndpoints: "127.0.0.1:2379",
+		tlsCert:       filepath.Join(t.TempDir(), "missing.crt"),
+	}, false); err == nil {
+		t.Fatalf("expected incomplete TLS error")
+	}
+	t.Setenv("MESHCALL_ROUTER_CLUSTER_KEY", "")
+	// Ensure key file path works when inline env is unset.
+	os.Unsetenv("MESHCALL_ROUTER_CLUSTER_KEY")
+	cfg2, store2, err := loadCluster(clusterOptions{
+		etcdEndpoints: "127.0.0.1:2379",
+		keyFile:       keyPath,
+		listen:        "127.0.0.1:9001",
+	}, false)
+	if err != nil {
+		t.Fatalf("key file: %v", err)
+	}
+	defer store2.Close()
+	if string(cfg2.Key) != "0123456789abcdef" {
+		t.Fatalf("key file trim failed: %q", cfg2.Key)
+	}
+}

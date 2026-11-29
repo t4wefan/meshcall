@@ -54,7 +54,7 @@ func (r *Router) endRoute(id string, rt *route) {
 	rt.instance.inflight--
 	r.untrack(rt)
 	r.callEnded(rt.client)
-	if r.draining {
+	if r.draining && rt.instance.out != nil {
 		rt.instance.out.wake()
 		if len(r.routes) == 0 {
 			r.markDrained()
@@ -99,7 +99,7 @@ func (r *Router) expireLoop() {
 				r.dedupFail(rt.dedup, deadlineError(id), nil)
 			}
 			rt.client.send(deadlineError(id))
-			rt.instance.send(frame{Kind: "call.cancel", CallID: id, Reason: "deadline_exceeded"})
+			rt.toInstance(frame{Kind: "call.cancel", CallID: id, Reason: "deadline_exceeded"})
 			r.endRoute(id, rt)
 		}
 		next := time.Hour

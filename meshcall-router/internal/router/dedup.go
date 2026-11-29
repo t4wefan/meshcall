@@ -32,17 +32,23 @@ type dedupEntry struct {
 	element      *list.Element
 }
 
-func dedupKey(f frame, p *peer) string {
-	// A targeted duplicate is only a duplicate on the same instance, and a
-	// tunnel's or principal-bearing token's calls never join another principal's.
-	scope := ""
+// dedupScope keeps a tunnel's or principal-bearing token's calls from
+// joining another principal's. It travels with a call forwarded to another
+// cluster node, which deduplicates it there.
+func dedupScope(p *peer) string {
 	if p.user != nil {
 		if p.user.tunnel != nil {
-			scope = "t:" + p.user.tunnel.id
+			return "t:" + p.user.tunnel.id
 		} else if principal := p.user.tokenPrincipal(); principal != "" {
-			scope = "p:" + principal
+			return "p:" + principal
 		}
 	}
+	return ""
+}
+
+// dedupKeyFor includes the target: a targeted duplicate is only a duplicate
+// on the same instance.
+func dedupKeyFor(f frame, scope string) string {
 	return f.Service + "\x00" + f.Method + "\x00" + f.Idempotency + "\x00" + f.InstanceID + "\x00" + scope
 }
 

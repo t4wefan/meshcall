@@ -72,7 +72,10 @@ type frame struct {
 	// Authorization on hello carries credentials for peers that cannot set
 	// the upgrade's Authorization header (browsers); same value format.
 	Authorization string `json:"authorization,omitempty"`
-	raw           []byte
+	// ClusterScope is set by the ingress node on a call.open it forwards over
+	// a node link: the caller's deduplication scope. Ignored from callers.
+	ClusterScope string `json:"cluster_scope,omitempty"`
+	raw          []byte
 }
 
 // decode accepts unknown fields (the meshcall/1 compatibility rule) but rejects
