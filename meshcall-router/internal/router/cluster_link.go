@@ -263,6 +263,12 @@ func (r *Router) linkGone(link *peer) {
 	for _, entry := range r.dedup {
 		entry.waiters = slices.DeleteFunc(entry.waiters, func(w dedupWaiter) bool { return w.client == link })
 	}
+	for _, o := range r.offers {
+		if o.link == link {
+			r.endOffer(o)
+			r.offerRefused(o, nodeLost(o.clientCall, o.tunnel.instanceID), "instance_lost")
+		}
+	}
 }
 
 func nodeLost(id, instance string) frame {
@@ -279,6 +285,10 @@ func (r *Router) forwardFromNode(link *peer, f frame) {
 	}
 	if f.Kind == "call.open" {
 		r.openFromNode(link, f)
+		return
+	}
+	if o := r.offers[f.CallID]; o != nil && o.link == link {
+		r.answerOffer(o, f)
 		return
 	}
 	rt := r.routes[f.CallID]
@@ -310,15 +320,36 @@ func (r *Router) openFromNode(link *peer, f frame) {
 		refuse(callError(f.CallID, "protocol_error", "A node link carries only calls naming an instance", false))
 		return
 	}
-	instance, refusal := r.targetInstance(f)
-	if refusal != nil {
-		refuse(*refusal)
-		return
+	var instance *peer
+	if f.Service == TunnelHostService {
+		instance = r.instances[f.InstanceID]
+		if instance == nil || instance.home != nil {
+			refuse(routerError(f.CallID, "unavailable", "Instance "+f.InstanceID+" is offline", true, "instance_offline", f.InstanceID))
+			return
+		}
+		if !slices.Contains(instance.capabilities, TunnelCapability) {
+			refuse(routerError(f.CallID, "permission_denied", "Instance "+f.InstanceID+" does not accept tunnels", false, "tunnel_rejected", f.InstanceID))
+			return
+		}
+	} else {
+		var refusal *frame
+		instance, refusal = r.targetInstance(f)
+		if refusal != nil {
+			refuse(*refusal)
+			return
+		}
+		if instance.home != nil {
+			// The ingress's directory is behind: the instance moved.
+			refuse(routerError(f.CallID, "unavailable", "Instance "+f.InstanceID+" is on another cluster node", true, "instance_offline", f.InstanceID))
+			return
+		}
 	}
-	if instance.home != nil {
-		// The ingress's directory is behind: the instance moved.
-		refuse(routerError(f.CallID, "unavailable", "Instance "+f.InstanceID+" is on another cluster node", true, "instance_offline", f.InstanceID))
-		return
+	if tid := forwardedTunnelID(f.Metadata); tid != "" {
+		t := r.tunnels[tid]
+		if t == nil || t.closed || t.host != instance {
+			refuse(routerError(f.CallID, "unavailable", "Instance "+f.InstanceID+" is offline", true, "instance_offline", f.InstanceID))
+			return
+		}
 	}
 	scope := f.ClusterScope
 	f.ClusterScope, f.raw = "", nil
@@ -350,4 +381,15 @@ func (r *Router) openFromNode(link *peer, f frame) {
 	}
 	r.cluster.forwardedIn.Add(1)
 	instance.send(f)
+}
+
+func forwardedTunnelID(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var metadata map[string]string
+	if json.Unmarshal(raw, &metadata) != nil {
+		return ""
+	}
+	return metadata[tunnelIDKey]
 }

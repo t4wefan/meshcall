@@ -88,13 +88,13 @@ Router 在内存中仅维护四张轻量表：客户端连接表、服务实例�
 多个边缘 `meshcall-router` 节点可通过共享 **etcd** 组成集群，共享成员状态与实例目录，并在节点之间保持经过认证的长连接链路转发调用：
 
 - **单引导地址接入**：服务与客户端只需向 `Router(...)` 配置一个引导地址（边缘节点前的 DNS / 负载均衡器），每个 `Mesh` 同一时间只连一个边缘 Router。本机 Router（`--unix-socket` / `--pipe` 或 `LocalRouter`）始终独立运行，不加入集群。
-- **第 1 阶段已实现范围**：集群成员租约、共享实例目录、跨节点定向实例调用（`instance_id`）转发、全集群视图（`Registry` / `GET /v1/services` / `router inspect`）；Token 与隧道写入共享存储、非定向跨节点负载均衡/去重以及内置 `Endpoints` 故障转移服务将在 #88 后续阶段交付。
+- **已实现集群范围与后续规划**：现已支持集群成员租约、共享实例目录、跨节点定向实例调用（`instance_id`）、跨节点共享临时 Token（`AuthService`）、共享隧道（`TunnelService`/`TunnelHost`，含端到端加密与跨节点宿主故障转移）及全局吊销与全集群视图（`Registry` / `GET /v1/services` / `router inspect`）；非定向跨节点负载均衡/去重以及内置 `Endpoints` 故障转移服务将在 #88 后续阶段交付。
 - **集群配置参数**（均支持 `MESHCALL_ROUTER_<FLAG>` 环境变量）：
   - `--cluster-etcd`：逗号分隔的 etcd 端点，设置即开启集群模式（不可与 `--unix-socket` 或 `--pipe` 同用）。
   - `--cluster-listen`：节点间私网链路监听地址；若其他节点需要拨号不同地址，另设 `--cluster-advertise`。
   - `--cluster-key-file`（或内联环境变量 `MESHCALL_ROUTER_CLUSTER_KEY`）：节点间链路共享密钥（至少 16 字节）；可选配 `--cluster-tls-cert`、`--cluster-tls-key`、`--cluster-tls-ca` 开启双向 TLS。
-  - `--cluster-name`（默认 `meshcall`）、`--node-id`（默认随机）、`--cluster-lease-ttl`（默认 `10s`）、`--cluster-offline-grace`（默认 `60s`），以及 etcd TLS/账密参数（`--cluster-etcd-ca`、`--cluster-etcd-cert`、`--cluster-etcd-key`、`MESHCALL_ROUTER_CLUSTER_ETCD_USERNAME`、`MESHCALL_ROUTER_CLUSTER_ETCD_PASSWORD`）。
-- **etcd 不可用时的降级语义**：需要写入存储的操作（如新实例注册）会返回可重试的 `4503` / `cluster_store_unavailable`，但已建立的连接与在途调用继续正常转发；`/readyz` 保持返回 `200` 并在响应中报告 `"cluster_store":"unavailable"`（避免负载均衡器在存储抖动时摘除全部边缘节点），同时在指标与 `meshcall router inspect` 中体现。
+  - `--cluster-name`（默认 `meshcall`）、`--node-id`（默认随机）、`--cluster-lease-ttl`（默认 `10s`）、`--cluster-offline-grace`（默认 `60s`）、`--cluster-store-grace`（默认 `5m`），以及 etcd TLS/账密参数（`--cluster-etcd-ca`、`--cluster-etcd-cert`、`--cluster-etcd-key`、`MESHCALL_ROUTER_CLUSTER_ETCD_USERNAME`、`MESHCALL_ROUTER_CLUSTER_ETCD_PASSWORD`）。
+- **etcd 不可用时的降级语义**：需要写入存储的操作（如新实例注册、Token 签发/续期/吊销、隧道签发/吊销）会返回可重试的 `4503` / `cluster_store_unavailable`。在 `--cluster-store-grace` 宽限期内，已缓存的临时 Token 与隧道仍允许新连接接入；超时后新的临时 Token/隧道握手将返回 HTTP `503` / `cluster_store_unavailable`（避免存储长期失联时绕过吊销），但静态 Basic/API Key 与已建立连接、在途调用不受影响；`/readyz` 保持返回 `200` 并在响应中报告 `"cluster_store":"unavailable"`（避免负载均衡器在存储抖动时摘除全部边缘节点），同时在指标与 `meshcall router inspect` 中体现。
 - **节点丢失与重连**：边缘节点退出或租约过期后，其他节点在 `--cluster-offline-grace` 宽限期内对发往其原实例的定向调用返回可重试的 `instance_offline`（链路中断的在途转发调用返回可重试的 `node_lost`）；若原实例在旧租约过期前抢先重连到新边缘，新边缘会返回可重试的 `4503` `instance_id_held`，让实例退避重试而非永久放弃。
 
 ### 发送队列与背压

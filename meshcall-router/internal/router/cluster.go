@@ -48,11 +48,15 @@ type ClusterConfig struct {
 	// OfflineGrace is how long calls to a lost node's instances get the
 	// retryable instance_offline before instance_unknown.
 	OfflineGrace time.Duration
+	// StoreGrace is how long cached temporary tokens and tunnels continue
+	// authenticating new connections while the cluster store is unreachable.
+	StoreGrace time.Duration
 }
 
 const (
 	DefaultClusterLeaseTTL     = 10 * time.Second
 	DefaultClusterOfflineGrace = 60 * time.Second
+	DefaultClusterStoreGrace   = 5 * time.Minute
 	clusterOpTimeout           = 3 * time.Second
 	// maxDirectoryEntry keeps an instance's registration (contracts included)
 	// well under etcd's default request limit of 1.5 MiB.
@@ -63,21 +67,22 @@ const (
 )
 
 type cluster struct {
-	r         *Router
-	config    ClusterConfig
-	id        string
-	prefix    string
-	advertise string
-	listener  net.Listener
-	server    *http.Server
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	lease     atomic.Int64 // 0 while not joined
-	rejoin    chan struct{}
-	ops       chan clusterOp
-	storeUp   atomic.Bool
-	stopOnce  sync.Once
+	r              *Router
+	config         ClusterConfig
+	id             string
+	prefix         string
+	advertise      string
+	listener       net.Listener
+	server         *http.Server
+	ctx            context.Context
+	cancel         context.CancelFunc
+	wg             sync.WaitGroup
+	lease          atomic.Int64 // 0 while not joined
+	rejoin         chan struct{}
+	ops            chan clusterOp
+	storeUp        atomic.Bool
+	storeDownSince atomic.Int64 // UnixNano when store went down; 0 while up
+	stopOnce       sync.Once
 	// Under r.mu.
 	nodes      map[string]*clusterNode
 	tombstones map[string]time.Time
@@ -102,6 +107,8 @@ type nodeEntry struct {
 
 type directoryEntry struct {
 	Node         string    `json:"node"`
+	Owner        string    `json:"owner,omitempty"`
+	PeerID       string    `json:"peer_id,omitempty"`
 	Services     []service `json:"services"`
 	MaxInflight  int       `json:"max_inflight,omitempty"`
 	Capabilities []string  `json:"capabilities,omitempty"`
@@ -154,7 +161,10 @@ func startCluster(r *Router, config ClusterConfig) (*cluster, error) {
 	if config.OfflineGrace == 0 {
 		config.OfflineGrace = DefaultClusterOfflineGrace
 	}
-	if config.LeaseTTL < time.Second || config.OfflineGrace < 0 {
+	if config.StoreGrace == 0 {
+		config.StoreGrace = DefaultClusterStoreGrace
+	}
+	if config.LeaseTTL < time.Second || config.OfflineGrace < 0 || config.StoreGrace < 0 {
 		return nil, errors.New("cluster lease ttl must be at least 1s")
 	}
 	listener, err := net.Listen("tcp", config.Listen)
@@ -190,6 +200,7 @@ func startCluster(r *Router, config ClusterConfig) (*cluster, error) {
 		slog.Warn("cluster store unavailable at start; joining when it answers", "node", c.id, "error", err)
 	}
 	c.server = &http.Server{Handler: http.HandlerFunc(c.serveLink), ReadHeaderTimeout: 5 * time.Second}
+	c.r.config.Auth.setClusterManaged(true)
 	c.wg.Add(4)
 	go func() {
 		defer c.wg.Done()
@@ -208,6 +219,11 @@ func (c *cluster) instanceKey(id string) string { return c.prefix + "instances/"
 
 func (c *cluster) observe(err error) {
 	up := err == nil || !errors.Is(err, ErrStoreUnavailable)
+	if up {
+		c.storeDownSince.Store(0)
+	} else {
+		c.storeDownSince.CompareAndSwap(0, time.Now().UnixNano())
+	}
 	if c.storeUp.Swap(up) != up {
 		if up {
 			slog.Info("cluster store reachable again", "node", c.id)
@@ -215,6 +231,18 @@ func (c *cluster) observe(err error) {
 			slog.Warn("cluster store unavailable: registrations fail with cluster_store_unavailable; established calls continue", "node", c.id, "error", err)
 		}
 	}
+}
+
+func (c *cluster) storeReachable() bool {
+	return c.storeUp.Load() && c.lease.Load() != 0
+}
+
+func (c *cluster) authGraceExpired() bool {
+	if c.storeUp.Load() {
+		return false
+	}
+	since := c.storeDownSince.Load()
+	return since != 0 && time.Since(time.Unix(0, since)) >= c.config.StoreGrace
 }
 
 // join takes a lease, adds this node to the membership and writes back the
@@ -284,7 +312,7 @@ func (c *cluster) fence(id string) {
 }
 
 func (c *cluster) entryFor(p *peer) directoryEntry {
-	return directoryEntry{Node: c.id, Services: p.services, MaxInflight: p.maxInflight, Capabilities: p.capabilities, Draining: p.draining}
+	return directoryEntry{Node: c.id, Owner: p.user.owner(), PeerID: p.id, Services: p.services, MaxInflight: p.maxInflight, Capabilities: p.capabilities, Draining: p.draining}
 }
 
 func (c *cluster) leaseLoop() {
@@ -395,7 +423,7 @@ func (c *cluster) claim(p *peer, f frame) error {
 	if !c.storeUp.Load() || c.lease.Load() == 0 {
 		return errStoreDown
 	}
-	entry := directoryEntry{Node: c.id, Services: f.Services, MaxInflight: f.MaxInflight, Capabilities: p.capabilities}
+	entry := directoryEntry{Node: c.id, Owner: p.user.owner(), PeerID: p.id, Services: f.Services, MaxInflight: f.MaxInflight, Capabilities: p.capabilities}
 	data, err := json.Marshal(entry)
 	if err != nil {
 		return err
@@ -499,6 +527,8 @@ func (c *cluster) applySnapshot(kvs []StoreKV) {
 	defer r.mu.Unlock()
 	nodes := make(map[string]bool)
 	instances := make(map[string]bool)
+	tokens := make(map[string]bool)
+	tunnels := make(map[string]bool)
 	for _, kv := range kvs {
 		if id, ok := strings.CutPrefix(kv.Key, c.prefix+"nodes/"); ok {
 			nodes[id] = true
@@ -515,11 +545,35 @@ func (c *cluster) applySnapshot(kvs []StoreKV) {
 		if id, ok := strings.CutPrefix(kv.Key, c.prefix+"instances/"); ok {
 			instances[id] = true
 			c.instancePut(id, kv.Value)
+		} else if id, ok := strings.CutPrefix(kv.Key, c.prefix+"tokens/"); ok {
+			tokens[id] = true
+			c.tokenPut(id, kv.Value)
+		} else if id, ok := strings.CutPrefix(kv.Key, c.prefix+"tunnels/"); ok {
+			tunnels[id] = true
+			c.tunnelPut(id, kv.Value)
 		}
 	}
 	for id, p := range r.instances {
 		if p.home != nil && !instances[id] {
 			c.removeRemote(id, !nodes[p.home.id])
+		}
+	}
+	if r.config.Auth != nil {
+		var removedTokens []string
+		r.config.Auth.mu.Lock()
+		for id := range r.config.Auth.tokens {
+			if !tokens[id] {
+				removedTokens = append(removedTokens, id)
+			}
+		}
+		r.config.Auth.mu.Unlock()
+		for _, id := range removedTokens {
+			c.tokenDelete(id)
+		}
+	}
+	for id := range r.tunnels {
+		if !tunnels[id] {
+			c.tunnelDelete(id)
 		}
 	}
 }
@@ -551,6 +605,18 @@ func (c *cluster) applyEvents(events []StoreEvent) {
 			delete(c.own, id)
 			if p := r.instances[id]; p != nil && p.home != nil {
 				c.removeRemote(id, gone[p.home.id] || c.nodes[p.home.id] == nil)
+			}
+		} else if id, ok := strings.CutPrefix(e.Key, c.prefix+"tokens/"); ok {
+			if e.Delete {
+				c.tokenDelete(id)
+			} else {
+				c.tokenPut(id, e.Value)
+			}
+		} else if id, ok := strings.CutPrefix(e.Key, c.prefix+"tunnels/"); ok {
+			if e.Delete {
+				c.tunnelDelete(id)
+			} else {
+				c.tunnelPut(id, e.Value)
 			}
 		}
 	}
@@ -630,6 +696,8 @@ func (c *cluster) instancePut(id string, value []byte) {
 	n := c.node(entry.Node)
 	if existing != nil {
 		if existing.home == n && existing.maxInflight == entry.MaxInflight && registrationEqual(existing.services, entry.Services) {
+			existing.remoteOwner = entry.Owner
+			existing.remotePeerID = entry.PeerID
 			if entry.Draining && !existing.draining {
 				existing.draining = true
 				r.leavePools(existing)
@@ -640,7 +708,7 @@ func (c *cluster) instancePut(id string, value []byte) {
 		r.leavePools(existing)
 	}
 	p := &peer{role: "server", instanceID: id, services: entry.Services, maxInflight: entry.MaxInflight,
-		capabilities: entry.Capabilities, home: n, draining: entry.Draining}
+		capabilities: entry.Capabilities, home: n, remoteOwner: entry.Owner, remotePeerID: entry.PeerID, draining: entry.Draining}
 	r.instances[id] = p
 	if !p.draining {
 		r.joinPools(p)

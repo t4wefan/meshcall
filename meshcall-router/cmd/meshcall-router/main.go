@@ -104,6 +104,7 @@ func run() error {
 	flag.StringVar(&clusterFlags.etcdKey, "cluster-etcd-key", "", "client private key for etcd TLS")
 	flag.DurationVar(&clusterFlags.leaseTTL, "cluster-lease-ttl", router.DefaultClusterLeaseTTL, "cluster membership and instance directory lease TTL")
 	flag.DurationVar(&clusterFlags.offlineGrace, "cluster-offline-grace", router.DefaultClusterOfflineGrace, "how long calls to a lost node's instances return instance_offline")
+	flag.DurationVar(&clusterFlags.storeGrace, "cluster-store-grace", router.DefaultClusterStoreGrace, "how long cached temporary tokens and tunnels authenticate new connections while the cluster store is unreachable")
 	flag.BoolVar(&parentStdin, "shutdown-on-stdin-close", false, "exit when the owning process closes stdin")
 	flag.BoolVar(&showVersion, "version", false, "print version and exit")
 	flag.Usage = func() {
@@ -241,6 +242,7 @@ type clusterOptions struct {
 	etcdKey       string
 	leaseTTL      time.Duration
 	offlineGrace  time.Duration
+	storeGrace    time.Duration
 }
 
 func loadCluster(opts clusterOptions, localTransport bool) (*router.ClusterConfig, router.ClusterStore, error) {
@@ -283,6 +285,7 @@ func loadCluster(opts clusterOptions, localTransport bool) (*router.ClusterConfi
 		ClientTLS:    clientTLS,
 		LeaseTTL:     opts.leaseTTL,
 		OfflineGrace: opts.offlineGrace,
+		StoreGrace:   opts.storeGrace,
 	}, store, nil
 }
 
