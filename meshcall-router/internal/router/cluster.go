@@ -96,15 +96,17 @@ type cluster struct {
 
 // clusterNode is another node. link is nil while no node link is up.
 type clusterNode struct {
-	id     string
-	addr   string
-	link   *peer
-	dialer context.CancelFunc // set on the node that dials (the smaller id)
+	id         string
+	addr       string
+	publicURLs []string
+	link       *peer
+	dialer     context.CancelFunc // set on the node that dials (the smaller id)
 }
 
 type nodeEntry struct {
-	Address string `json:"address"`
-	Started string `json:"started"`
+	Address    string   `json:"address"`
+	PublicURLs []string `json:"public_urls,omitempty"`
+	Started    string   `json:"started"`
 }
 
 type directoryEntry struct {
@@ -258,7 +260,11 @@ func (c *cluster) join() error {
 	if err != nil {
 		return err
 	}
-	value, _ := json.Marshal(nodeEntry{Address: c.advertise, Started: time.Now().UTC().Format(time.RFC3339)})
+	value, _ := json.Marshal(nodeEntry{
+		Address:    c.advertise,
+		PublicURLs: c.r.config.PublicURLs,
+		Started:    time.Now().UTC().Format(time.RFC3339),
+	})
 	created, err := c.config.Store.Create(ctx, c.nodeKey(c.id), value, lease)
 	c.observe(err)
 	if err != nil || !created {
@@ -646,6 +652,7 @@ func (c *cluster) nodePut(id string, value []byte) {
 	}
 	n := c.node(id)
 	n.addr = entry.Address
+	n.publicURLs = slices.Clone(entry.PublicURLs)
 	if c.id < id && n.dialer == nil && c.ctx.Err() == nil {
 		ctx, cancel := context.WithCancel(c.ctx)
 		n.dialer = cancel

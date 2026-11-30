@@ -351,6 +351,10 @@ func (r *Router) management(p *peer, f frame) {
 		r.registry(p, f)
 		return
 	}
+	if f.Service == EndpointsService {
+		r.endpoints(p, f)
+		return
+	}
 	if f.Service == TunnelService {
 		r.tunnelService(p, f)
 		return

@@ -174,10 +174,12 @@ func (s *Server) registrations() []registration {
 // --- Router mode -----------------------------------------------------------
 
 type routerLink struct {
-	endpoint endpoint
-	conn     *conn // set only while registered
-	session  *session
-	refused  bool // the Router refused the credentials; no more attempts
+	configured endpoint
+	endpoint   endpoint
+	discovered []endpoint
+	conn       *conn // set only while registered
+	session    *session
+	refused    bool // the Router refused the credentials; no more attempts
 }
 
 // ConnectRouter registers with one or more Routers (ws://, unix://, pipe://)
@@ -193,7 +195,7 @@ func (s *Server) ConnectRouter(ctx context.Context, urls ...string) error {
 		if err != nil {
 			return err
 		}
-		links = append(links, &routerLink{endpoint: e})
+		links = append(links, &routerLink{configured: e, endpoint: e})
 	}
 	s.mu.Lock()
 	s.links = append(s.links, links...)
@@ -224,11 +226,15 @@ func (s *Server) ConnectRouter(ctx context.Context, urls ...string) error {
 }
 
 func (s *Server) register(ctx context.Context, link *routerLink) error {
+	return s.registerEndpoint(ctx, link, link.endpoint)
+}
+
+func (s *Server) registerEndpoint(ctx context.Context, link *routerLink, ep endpoint) error {
 	header := http.Header{}
 	if s.opts.Authorization != "" {
 		header.Set("Authorization", s.opts.Authorization)
 	}
-	c, err := link.endpoint.connect(ctx, header, s.opts.MaxFrameSize)
+	c, err := ep.connect(ctx, header, s.opts.MaxFrameSize)
 	if err != nil {
 		return err
 	}
@@ -264,9 +270,12 @@ func (s *Server) register(ctx context.Context, link *routerLink) error {
 		s.mu.Unlock()
 		return fail(errors.New("meshcall: server is stopping"))
 	}
-	link.conn, link.session = c, sess
+	link.endpoint, link.conn, link.session = ep, c, sess
 	s.mu.Unlock()
 	go c.keepAlive(s.opts.PingInterval, s.opts.PingTimeout)
+	if isWSURL(ep.text) {
+		go s.refreshEndpointsLoop(link, sess, ep.text)
+	}
 	return nil
 }
 
@@ -348,11 +357,27 @@ func (s *Server) supervise(link *routerLink, startDown bool) {
 			case <-s.ctx.Done():
 				return
 			}
-			ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
-			err := s.register(ctx, link)
-			cancel()
+			s.mu.Lock()
+			discovered := link.discovered
+			configured := link.configured
+			activeURL := link.endpoint.text
+			s.mu.Unlock()
+			candidates := buildFailoverCandidates(discovered, []endpoint{configured}, 0, activeURL)
+			var err error
+			for _, ep := range candidates {
+				ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+				err = s.registerEndpoint(ctx, link, ep)
+				cancel()
+				if err == nil {
+					s.logger.Info("Router connection restored", "router", ep.text)
+					break
+				}
+				if refusal := credentialRefusal(err); refusal != nil {
+					s.refuseLink(link, refusal)
+					return
+				}
+			}
 			if err == nil {
-				s.logger.Info("Router connection restored", "router", link.endpoint.text)
 				break
 			}
 			s.mu.Lock()
@@ -361,11 +386,7 @@ func (s *Server) supervise(link *routerLink, startDown bool) {
 			if stopping {
 				return
 			}
-			if refusal := credentialRefusal(err); refusal != nil {
-				s.refuseLink(link, refusal)
-				return
-			}
-			s.logger.Warn("Router re-registration failed", "router", link.endpoint.text, "error", err)
+			s.logger.Warn("Router re-registration failed", "router", activeURL, "error", err)
 		}
 	}
 }
@@ -554,15 +575,16 @@ type session struct {
 	server *Server
 	// fromRouter: only a Router offers tunnels and sets tunnel metadata, so
 	// a direct caller can do neither.
-	fromRouter bool
-	conn       *conn
-	mu         sync.Mutex
-	calls      map[string]*serverCall
-	drainAcks  []chan struct{}
+	fromRouter    bool
+	conn          *conn
+	mu            sync.Mutex
+	calls         map[string]*serverCall
+	internalCalls map[string]chan frame
+	drainAcks     []chan struct{}
 }
 
 func (s *Server) newSession(c *conn) *session {
-	sess := &session{server: s, conn: c, calls: map[string]*serverCall{}}
+	sess := &session{server: s, conn: c, calls: map[string]*serverCall{}, internalCalls: map[string]chan frame{}}
 	s.mu.Lock()
 	s.sessions[sess] = struct{}{}
 	s.mu.Unlock()
@@ -623,12 +645,98 @@ func (sess *session) handle(f frame) {
 			return
 		}
 		sess.open(f)
+	case "call.result", "call.error":
+		sess.mu.Lock()
+		ch := sess.internalCalls[f.CallID]
+		if ch != nil {
+			delete(sess.internalCalls, f.CallID)
+		}
+		sess.mu.Unlock()
+		if ch != nil {
+			select {
+			case ch <- f:
+			default:
+			}
+		}
 	case "call.cancel", "stream.item", "stream.end", "stream.window":
 		sess.mu.Lock()
 		call := sess.calls[f.CallID]
 		sess.mu.Unlock()
 		if call != nil {
 			call.receive(f)
+		}
+	}
+}
+
+func (s *Server) callInternal(ctx context.Context, sess *session, service, method string, payload json.RawMessage) (frame, error) {
+	id := randomID()
+	ch := make(chan frame, 1)
+	sess.mu.Lock()
+	sess.internalCalls[id] = ch
+	sess.mu.Unlock()
+	defer func() {
+		sess.mu.Lock()
+		delete(sess.internalCalls, id)
+		sess.mu.Unlock()
+	}()
+	timeoutMS := int64(5000)
+	if err := sess.conn.send(frame{Kind: "call.open", CallID: id, Service: service, Method: method, Payload: payload, TimeoutMS: &timeoutMS}); err != nil {
+		return frame{}, err
+	}
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case f := <-ch:
+		return f, nil
+	case <-sess.conn.closed:
+		return frame{}, sess.conn.lost()
+	case <-ctx.Done():
+		return frame{}, ctx.Err()
+	case <-s.ctx.Done():
+		return frame{}, s.ctx.Err()
+	case <-timer.C:
+		return frame{}, detailed(CodeDeadlineExceeded, "Endpoints request timed out", "client", "", true)
+	}
+}
+
+func (s *Server) refreshEndpointsLoop(link *routerLink, sess *session, activeURL string) {
+	for {
+		f, err := s.callInternal(sess.conn.ctx, sess, routerEndpointsService, "list", json.RawMessage("{}"))
+		if err != nil {
+			return
+		}
+		if f.Kind == "call.error" {
+			if f.Error != nil && f.Error.Code == CodeMethodNotFound {
+				return
+			}
+			select {
+			case <-sess.conn.closed:
+				return
+			case <-s.ctx.Done():
+				return
+			case <-time.After(5 * time.Second):
+				continue
+			}
+		}
+		others, refreshAfter, ok := filterDiscoveredEndpoints(activeURL, f.Payload)
+		if ok {
+			s.mu.Lock()
+			if link.session == sess {
+				link.discovered = others
+			}
+			s.mu.Unlock()
+		} else {
+			refreshAfter = 60 * time.Second
+		}
+		timer := time.NewTimer(refreshAfter)
+		select {
+		case <-sess.conn.closed:
+			timer.Stop()
+			return
+		case <-s.ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
 		}
 	}
 }

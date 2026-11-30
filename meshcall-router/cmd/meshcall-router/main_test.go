@@ -125,4 +125,7 @@ func TestLoadClusterValidation(t *testing.T) {
 	if cfg2.StoreGrace != 2*time.Minute {
 		t.Fatalf("store grace = %v, want 2m", cfg2.StoreGrace)
 	}
+	if got := splitCSV("wss://a.example:8765, ws://b.example:8765 "); len(got) != 2 || got[0] != "wss://a.example:8765" || got[1] != "ws://b.example:8765" {
+		t.Fatalf("splitCSV: %v", got)
+	}
 }
