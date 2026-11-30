@@ -51,14 +51,19 @@ func (r *Router) untrack(rt *route) {
 // endRoute forgets a route for any reason. Called under r.mu.
 func (r *Router) endRoute(id string, rt *route) {
 	delete(r.routes, id)
-	rt.instance.inflight--
+	if rt.outID != "" {
+		delete(r.forwarded, rt.outID)
+	}
+	if rt.instance != nil {
+		rt.instance.inflight--
+	}
 	r.untrack(rt)
 	r.callEnded(rt.client)
-	if r.draining && rt.instance.out != nil {
+	if r.draining && rt.instance != nil && rt.instance.out != nil {
 		rt.instance.out.wake()
-		if len(r.routes) == 0 {
-			r.markDrained()
-		}
+	}
+	if r.draining && len(r.routes) == 0 {
+		r.markDrained()
 	}
 }
 
@@ -93,7 +98,9 @@ func (r *Router) expireLoop() {
 			if r.routes[id] != rt {
 				continue
 			}
-			r.observe(rt.instance, false)
+			if rt.instance != nil {
+				r.observe(rt.instance, false)
+			}
 			r.finishRoute(rt, "deadline_exceeded")
 			if rt.dedup != nil && rt.dedup.route == rt {
 				r.dedupFail(rt.dedup, deadlineError(id), nil)

@@ -88,7 +88,7 @@ Router 在内存中仅维护四张轻量表：客户端连接表、服务实例�
 多个边缘 `meshcall-router` 节点可通过共享 **etcd** 组成集群，共享成员状态与实例目录，并在节点之间保持经过认证的长连接链路转发调用：
 
 - **单引导地址接入**：服务与客户端只需向 `Router(...)` 配置一个引导地址（边缘节点前的 DNS / 负载均衡器），每个 `Mesh` 同一时间只连一个边缘 Router。本机 Router（`--unix-socket` / `--pipe` 或 `LocalRouter`）始终独立运行，不加入集群。
-- **已实现集群范围与后续规划**：现已支持集群成员租约、共享实例目录、跨节点定向实例调用（`instance_id`）、跨节点共享临时 Token（`AuthService`）、共享隧道（`TunnelService`/`TunnelHost`，含端到端加密与跨节点宿主故障转移）及全局吊销与全集群视图（`Registry` / `GET /v1/services` / `router inspect`）；非定向跨节点负载均衡/去重以及内置 `Endpoints` 故障转移服务将在 #88 后续阶段交付。
+- **已实现集群范围与后续规划**：现已支持集群成员租约、共享实例目录、跨节点定向实例调用（`instance_id`）、跨节点无目标负载均衡（`round_robin` / `least_inflight` / `random` 优先本机并在满载或熔断时跨节点溢出，`sticky` 与 `disabled` 全集群一致）、基于一致性哈希去重归属节点的跨节点幂等去重、跨节点共享临时 Token（`AuthService`）、共享隧道（`TunnelService`/`TunnelHost`，含端到端加密与跨节点宿主故障转移）及全局吊销与全集群视图（`Registry` / `GET /v1/services` / `router inspect`）；内置 `Endpoints` 服务与多端故障转移将在 #88 下一阶段交付。
 - **集群配置参数**（均支持 `MESHCALL_ROUTER_<FLAG>` 环境变量）：
   - `--cluster-etcd`：逗号分隔的 etcd 端点，设置即开启集群模式（不可与 `--unix-socket` 或 `--pipe` 同用）。
   - `--cluster-listen`：节点间私网链路监听地址；若其他节点需要拨号不同地址，另设 `--cluster-advertise`。

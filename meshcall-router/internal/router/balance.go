@@ -91,19 +91,34 @@ func (r *Router) selectInstance(f frame, avoid *peer) (*peer, *frame) {
 		}
 	}
 	eligible := make([]*peer, 0, len(serving))
-	full, tripped := 0, 0
+	var avoided *peer
+	full, tripped, unreachable := 0, 0, 0
 	for _, c := range serving {
+		if c.home != nil && c.home.link == nil {
+			unreachable++
+			continue
+		}
+		if c == avoid {
+			avoided = c
+			continue
+		}
 		switch {
-		case c.home != nil:
-			// Another node's instance: untargeted calls stay on this node's
-			// instances until cross-node balancing (#88, step 3).
-		case c == avoid && len(serving) > 1:
 		case c.maxInflight > 0 && c.inflight >= c.maxInflight:
 			full++
-		case !c.health.admit(now):
+		case !c.health.canAdmit(now):
 			tripped++
 		default:
 			eligible = append(eligible, c)
+		}
+	}
+	if len(eligible) == 0 && avoided != nil {
+		switch {
+		case avoided.maxInflight > 0 && avoided.inflight >= avoided.maxInflight:
+			full++
+		case !avoided.health.canAdmit(now):
+			tripped++
+		default:
+			eligible = append(eligible, avoided)
 		}
 	}
 	if len(eligible) == 0 {
@@ -115,26 +130,40 @@ func (r *Router) selectInstance(f frame, avoid *peer) (*peer, *frame) {
 			err := routerError(f.CallID, "unavailable", "Every instance of "+f.Service+" has an open circuit", true, "circuit_open", "")
 			return nil, &err
 		}
+		_ = unreachable
 		return fail("unavailable", "No instances registered for "+f.Service)
 	}
-	if len(eligible) != len(p.instances) {
-		p = &pool{targeted: p.targeted, methods: p.methods, cursors: p.cursors, instances: eligible}
-	}
+	candidates := eligible
 	switch selected.Balance.Kind {
-	case "round_robin":
-		cursor := p.cursors[f.Method] % len(p.instances)
-		p.cursors[f.Method] = (cursor + 1) % len(p.instances)
-		return p.instances[cursor], nil
-	case "least_inflight":
-		best := p.instances[0]
-		for _, candidate := range p.instances[1:] {
-			if candidate.inflight < best.inflight {
-				best = candidate
+	case "sticky", "disabled":
+		// Keep all eligible instances cluster-wide so sticky hashes match on
+		// every edge and balance=disabled sees cluster-wide multiplicity.
+	default:
+		var local []*peer
+		for _, c := range eligible {
+			if c.home == nil {
+				local = append(local, c)
 			}
 		}
-		return best, nil
+		if len(local) > 0 {
+			candidates = local
+		}
+	}
+	var chosen *peer
+	switch selected.Balance.Kind {
+	case "round_robin":
+		cursor := p.cursors[f.Method] % len(candidates)
+		p.cursors[f.Method] = (cursor + 1) % len(candidates)
+		chosen = candidates[cursor]
+	case "least_inflight":
+		chosen = candidates[0]
+		for _, candidate := range candidates[1:] {
+			if candidate.inflight < chosen.inflight {
+				chosen = candidate
+			}
+		}
 	case "random":
-		return p.instances[rand.IntN(len(p.instances))], nil
+		chosen = candidates[rand.IntN(len(candidates))]
 	case "sticky":
 		var value any
 		d := json.NewDecoder(bytes.NewReader(f.Payload))
@@ -156,15 +185,17 @@ func (r *Router) selectInstance(f frame, avoid *peer) (*peer, *frame) {
 		if err := canonicalJSON(&canonical, value); err != nil {
 			return fail("invalid_argument", "Invalid sticky key")
 		}
-		return rendezvous(p.instances, canonical.String()), nil
+		chosen = rendezvous(candidates, canonical.String())
 	default: // disabled
-		if len(p.instances) != 1 {
+		if len(candidates) != 1 {
 			// Retryable: during a handover the old and new instance overlap.
 			err := routerError(f.CallID, "unavailable", "Balance is disabled for "+f.Service+"."+f.Method+" and several instances are registered", true, "balance_disabled", "")
 			return nil, &err
 		}
-		return p.instances[0], nil
+		chosen = candidates[0]
 	}
+	chosen.health.markProbe(now)
+	return chosen, nil
 }
 
 // rendezvous picks the instance with the highest hash of (instance id, key):
@@ -187,31 +218,35 @@ func rendezvous(instances []*peer, key string) *peer {
 // instance, so the balance policy and the circuit breaker do not apply; only
 // existence, draining and the hard capacity cap do.
 func (r *Router) targetInstance(f frame) (*peer, *frame) {
-	target := r.instances[f.InstanceID]
+	return r.targetInstanceByID(f, f.InstanceID, false)
+}
+
+func (r *Router) targetInstanceByID(f frame, id string, routedUntargeted bool) (*peer, *frame) {
+	target := r.instances[id]
 	if target == nil || !slices.ContainsFunc(target.services, func(s service) bool { return s.Name == f.Service }) {
-		if target == nil && r.cluster != nil && r.cluster.offline(f.InstanceID) {
-			err := routerError(f.CallID, "unavailable", "Instance "+f.InstanceID+" is offline: its Router node was lost", true, "instance_offline", f.InstanceID)
+		if target == nil && (routedUntargeted || (r.cluster != nil && r.cluster.offline(id))) {
+			err := routerError(f.CallID, "unavailable", "Instance "+id+" is offline: its Router node was lost", true, "instance_offline", id)
 			return nil, &err
 		}
-		err := routerError(f.CallID, "unavailable", "Instance "+f.InstanceID+" is not registered for "+f.Service, false, "instance_unknown", f.InstanceID)
+		err := routerError(f.CallID, "unavailable", "Instance "+id+" is not registered for "+f.Service, false, "instance_unknown", id)
 		return nil, &err
 	}
 	if !target.serves(f.Service, f.Method) {
-		err := routerError(f.CallID, "method_not_found", "Instance "+f.InstanceID+" does not serve "+f.Service+"."+f.Method, false, "", f.InstanceID)
+		err := routerError(f.CallID, "method_not_found", "Instance "+id+" does not serve "+f.Service+"."+f.Method, false, "", id)
 		return nil, &err
 	}
 	if target.draining {
-		err := routerError(f.CallID, "unavailable", "Instance "+f.InstanceID+" is draining", true, "instance_draining", f.InstanceID)
+		err := routerError(f.CallID, "unavailable", "Instance "+id+" is draining", true, "instance_draining", id)
 		return nil, &err
 	}
 	if target.home != nil && target.home.link == nil {
-		err := routerError(f.CallID, "unavailable", "Instance "+f.InstanceID+" is offline: its Router node cannot be reached", true, "instance_offline", f.InstanceID)
+		err := routerError(f.CallID, "unavailable", "Instance "+id+" is offline: its Router node cannot be reached", true, "instance_offline", id)
 		return nil, &err
 	}
 	// For another node's instance this counts only calls forwarded from here;
 	// its home node enforces the cap exactly.
 	if target.maxInflight > 0 && target.inflight >= target.maxInflight {
-		err := routerError(f.CallID, "resource_exhausted", "Instance "+f.InstanceID+" is at its max_inflight", true, "overloaded", f.InstanceID)
+		err := routerError(f.CallID, "resource_exhausted", "Instance "+id+" is at its max_inflight", true, "overloaded", id)
 		return nil, &err
 	}
 	return target, nil

@@ -329,6 +329,31 @@ func clusterTargetedForwarding(h *harness) error {
 			if gotItems != 3 {
 				return fmt.Errorf("cross-node count items = %d, want 3", gotItems)
 			}
+			// Stage 3: untargeted cross-node forwarding & cluster idempotency dedup.
+			untargeted, err := c.unary("echo", frame{"value": 7, "text": "untargeted"}, nil)
+			if err != nil {
+				return fmt.Errorf("untargeted cross-node echo: %w", err)
+			}
+			if untargeted["kind"] != "call.result" {
+				return fmt.Errorf("untargeted cross-node echo failed: %v", untargeted)
+			}
+			firstDedup, err := c.unary("echo", frame{"value": 8, "text": "dedup"}, frame{"idempotency_key": "conf-cluster-k1"})
+			if err != nil || firstDedup["kind"] != "call.result" {
+				return fmt.Errorf("cluster dedup first call: %v (%w)", firstDedup, err)
+			}
+			cb, err := dialClusterClient(h, fmt.Sprintf("ws://127.0.0.1:%d", b.Ready().Port))
+			if err != nil {
+				return err
+			}
+			defer cb.close()
+			replayed, err := cb.unary("echo", frame{"value": 99, "text": "ignored"}, frame{"idempotency_key": "conf-cluster-k1"})
+			if err != nil || replayed["kind"] != "call.result" {
+				return fmt.Errorf("cluster dedup replay call: %v (%w)", replayed, err)
+			}
+			replayPayload, _ := replayed["payload"].(map[string]any)
+			if number(replayPayload["value"]) != 8 || replayPayload["text"] != "dedup" {
+				return fmt.Errorf("cluster dedup replay payload = %v, want value=8 text=dedup", replayPayload)
+			}
 			return nil
 		case "call.error":
 			return fmt.Errorf("cross-node count error: %v", f)

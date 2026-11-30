@@ -75,7 +75,10 @@ type frame struct {
 	// ClusterScope is set by the ingress node on a call.open it forwards over
 	// a node link: the caller's deduplication scope. Ignored from callers.
 	ClusterScope string `json:"cluster_scope,omitempty"`
-	raw          []byte
+	// ClusterTarget is set by the ingress or dedup-owner node when forwarding an
+	// untargeted call to a remote instance so instance_id stays empty for the peer.
+	ClusterTarget string `json:"cluster_target,omitempty"`
+	raw           []byte
 }
 
 // decode accepts unknown fields (the meshcall/1 compatibility rule) but rejects

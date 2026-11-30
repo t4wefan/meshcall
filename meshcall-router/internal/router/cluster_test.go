@@ -591,6 +591,8 @@ func TestClusterOnEtcd(t *testing.T) {
 	}
 	// Stage 2: temporary token & tunnel round-trip against etcd.
 	etcdTokenAndTunnelCheck(t, store)
+	// Stage 3: untargeted cross-node balancing & idempotency dedup against etcd.
+	etcdUntargetedAndDedupCheck(t, store)
 	// Crash b: its lease expires in etcd and a sees its instance go offline.
 	if err := b.cluster.config.Store.KeepAlive(context.Background(), b.cluster.lease.Load()); err != nil {
 		t.Fatal(err)

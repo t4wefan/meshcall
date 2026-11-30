@@ -2,7 +2,9 @@ package router
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -774,6 +776,27 @@ func (c *cluster) stop() {
 		c.r.mu.Unlock()
 		c.wg.Wait()
 	})
+}
+
+// dedupOwner picks the rendezvous-hashed node responsible for an untargeted
+// keyed call across connected cluster members. Returns nil when this node owns
+// key. Called under r.mu.
+func (c *cluster) dedupOwner(key string) *clusterNode {
+	bestID := c.id
+	digest := sha256.Sum256([]byte(c.id + "\x00" + key))
+	bestScore := binary.BigEndian.Uint64(digest[:8])
+	var best *clusterNode
+	for id, n := range c.nodes {
+		if n.link == nil {
+			continue
+		}
+		d := sha256.Sum256([]byte(id + "\x00" + key))
+		score := binary.BigEndian.Uint64(d[:8])
+		if score > bestScore || (score == bestScore && id > bestID) {
+			bestID, bestScore, best = id, score, n
+		}
+	}
+	return best
 }
 
 // --- Views --------------------------------------------------------------
