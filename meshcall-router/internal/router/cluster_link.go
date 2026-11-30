@@ -245,19 +245,26 @@ func (c *cluster) runLink(conn *websocket.Conn, id string) {
 // call twice for one link.
 func (r *Router) linkGone(link *peer) {
 	for id, rt := range r.routes {
+		instID := ""
+		if rt.instance != nil {
+			instID = rt.instance.instanceID
+		}
 		switch {
 		case rt.client == link:
 			// The caller's node is gone: like a client disconnecting.
 			if rt.dedup != nil && rt.dedup.route == rt {
-				r.dedupFail(rt.dedup, nodeLost(id, rt.instance.instanceID), nil)
+				r.dedupFail(rt.dedup, nodeLost(id, instID), nil)
 			}
 			r.finishRoute(rt, "cancelled")
 			r.endRoute(id, rt)
 			rt.toInstance(frame{Kind: "call.cancel", CallID: id, Reason: "node_lost"})
 		case rt.link == link:
+			if rt.dedup != nil && rt.dedup.route == rt {
+				r.dedupFail(rt.dedup, nodeLost(id, instID), rt.instance)
+			}
 			r.finishRoute(rt, "unavailable")
 			r.endRoute(id, rt)
-			rt.client.send(nodeLost(id, rt.instance.instanceID))
+			rt.client.send(nodeLost(id, instID))
 		}
 	}
 	for _, entry := range r.dedup {
@@ -272,6 +279,9 @@ func (r *Router) linkGone(link *peer) {
 }
 
 func nodeLost(id, instance string) frame {
+	if instance == "" {
+		return routerError(id, "unavailable", "Lost the connection to the cluster node", true, "node_lost", "")
+	}
 	return routerError(id, "unavailable", "Lost the connection to the cluster node of instance "+instance, true, "node_lost", instance)
 }
 
@@ -291,9 +301,18 @@ func (r *Router) forwardFromNode(link *peer, f frame) {
 		r.answerOffer(o, f)
 		return
 	}
+	if rt := r.forwarded[f.CallID]; rt != nil {
+		if rt.link == link && allowedFrame("server", f) {
+			r.relayFromInstance(rt, withCallID(f, rt.id))
+		}
+		return
+	}
 	rt := r.routes[f.CallID]
 	switch {
 	case rt == nil:
+		if f.Kind == "call.cancel" {
+			r.dedupCancelWaiter(link, f.CallID)
+		}
 	case rt.client == link && allowedFrame("client", f):
 		r.relayFromClient(rt, f)
 	case rt.link == link && allowedFrame("server", f):
@@ -316,71 +335,143 @@ func (r *Router) openFromNode(link *peer, f frame) {
 		refuse(routerError(f.CallID, "unavailable", "Router is shutting down", true, "router_draining", ""))
 		return
 	}
-	if f.InstanceID == "" {
-		refuse(callError(f.CallID, "protocol_error", "A node link carries only calls naming an instance", false))
+	if f.InstanceID != "" {
+		// Case 1: targeted call (or TunnelHost call) to an instance on this node.
+		var instance *peer
+		if f.Service == TunnelHostService {
+			instance = r.instances[f.InstanceID]
+			if instance == nil || instance.home != nil {
+				refuse(routerError(f.CallID, "unavailable", "Instance "+f.InstanceID+" is offline", true, "instance_offline", f.InstanceID))
+				return
+			}
+			if !slices.Contains(instance.capabilities, TunnelCapability) {
+				refuse(routerError(f.CallID, "permission_denied", "Instance "+f.InstanceID+" does not accept tunnels", false, "tunnel_rejected", f.InstanceID))
+				return
+			}
+		} else {
+			var refusal *frame
+			instance, refusal = r.targetInstanceByID(f, f.InstanceID, false)
+			if refusal != nil {
+				refuse(*refusal)
+				return
+			}
+			if instance.home != nil {
+				// The ingress's directory is behind: the instance moved.
+				refuse(routerError(f.CallID, "unavailable", "Instance "+f.InstanceID+" is on another cluster node", true, "instance_offline", f.InstanceID))
+				return
+			}
+		}
+		if tid := forwardedTunnelID(f.Metadata); tid != "" {
+			t := r.tunnels[tid]
+			if t == nil || t.closed || t.host != instance {
+				refuse(routerError(f.CallID, "unavailable", "Instance "+f.InstanceID+" is offline", true, "instance_offline", f.InstanceID))
+				return
+			}
+		}
+		scope := f.ClusterScope
+		f.ClusterScope, f.ClusterTarget, f.raw = "", "", nil
+		key := ""
+		if f.Idempotency != "" && r.methodStream(f.Service, f.Method) == "unary" && f.Sealed == "" {
+			key = dedupKeyFor(f, scope)
+			if entry := r.dedupLookup(key); entry != nil {
+				if entry.result != nil {
+					link.send(withCallID(*entry.result, f.CallID))
+					return
+				}
+				if entry.route != nil {
+					entry.waiters = append(entry.waiters, dedupWaiter{client: link, callID: f.CallID})
+					link.calls++
+					return
+				}
+				r.dedupRemove(entry)
+			}
+		}
+		rt := &route{id: f.CallID, service: f.Service, method: f.Method, started: time.Now(), client: link, instance: instance, index: -1}
+		r.routes[f.CallID] = rt
+		instance.inflight++
+		link.calls++
+		if f.TimeoutMS != nil {
+			r.track(rt, time.Duration(*f.TimeoutMS)*time.Millisecond)
+		}
+		if key != "" {
+			r.dedupInsert(key, rt)
+		}
+		r.cluster.forwardedIn.Add(1)
+		instance.send(f)
 		return
 	}
-	var instance *peer
-	if f.Service == TunnelHostService {
-		instance = r.instances[f.InstanceID]
-		if instance == nil || instance.home != nil {
-			refuse(routerError(f.CallID, "unavailable", "Instance "+f.InstanceID+" is offline", true, "instance_offline", f.InstanceID))
-			return
-		}
-		if !slices.Contains(instance.capabilities, TunnelCapability) {
-			refuse(routerError(f.CallID, "permission_denied", "Instance "+f.InstanceID+" does not accept tunnels", false, "tunnel_rejected", f.InstanceID))
-			return
-		}
-	} else {
-		var refusal *frame
-		instance, refusal = r.targetInstance(f)
+
+	if f.ClusterTarget != "" {
+		// Case 2: untargeted call routed to a specific instance on this node.
+		instance, refusal := r.targetInstanceByID(f, f.ClusterTarget, true)
 		if refusal != nil {
 			refuse(*refusal)
 			return
 		}
 		if instance.home != nil {
-			// The ingress's directory is behind: the instance moved.
-			refuse(routerError(f.CallID, "unavailable", "Instance "+f.InstanceID+" is on another cluster node", true, "instance_offline", f.InstanceID))
+			refuse(routerError(f.CallID, "unavailable", "Instance "+f.ClusterTarget+" is on another cluster node", true, "instance_offline", f.ClusterTarget))
 			return
 		}
+		f.ClusterScope, f.ClusterTarget, f.raw = "", "", nil
+		rt := &route{id: f.CallID, service: f.Service, method: f.Method, started: time.Now(), client: link, instance: instance, index: -1}
+		r.routes[f.CallID] = rt
+		instance.inflight++
+		link.calls++
+		if f.TimeoutMS != nil {
+			r.track(rt, time.Duration(*f.TimeoutMS)*time.Millisecond)
+		}
+		r.cluster.forwardedIn.Add(1)
+		instance.send(f)
+		return
 	}
-	if tid := forwardedTunnelID(f.Metadata); tid != "" {
-		t := r.tunnels[tid]
-		if t == nil || t.closed || t.host != instance {
-			refuse(routerError(f.CallID, "unavailable", "Instance "+f.InstanceID+" is offline", true, "instance_offline", f.InstanceID))
-			return
-		}
+
+	// Case 3: untargeted keyed unary call delegated to this node as dedup owner.
+	if f.Idempotency == "" || r.methodStream(f.Service, f.Method) != "unary" || f.Sealed != "" {
+		refuse(callError(f.CallID, "protocol_error", "A node link carries only targeted calls or keyed unary calls", false))
+		return
 	}
 	scope := f.ClusterScope
-	f.ClusterScope, f.raw = "", nil
-	key := ""
-	if f.Idempotency != "" && r.methodStream(f.Service, f.Method) == "unary" && f.Sealed == "" {
-		key = dedupKeyFor(f, scope)
-		if entry := r.dedupLookup(key); entry != nil {
-			if entry.result != nil {
-				link.send(withCallID(*entry.result, f.CallID))
-				return
-			}
-			if entry.route != nil {
-				entry.waiters = append(entry.waiters, dedupWaiter{client: link, callID: f.CallID})
-				link.calls++
-				return
-			}
-			r.dedupRemove(entry)
+	f.ClusterScope, f.ClusterTarget, f.raw = "", "", nil
+	key := dedupKeyFor(f, scope)
+	var avoid *peer
+	if entry := r.dedupLookup(key); entry != nil {
+		if entry.result != nil {
+			link.send(withCallID(*entry.result, f.CallID))
+			return
 		}
+		if entry.route != nil {
+			entry.waiters = append(entry.waiters, dedupWaiter{client: link, callID: f.CallID})
+			link.calls++
+			return
+		}
+		avoid = entry.lastInstance
+		r.dedupRemove(entry)
+	}
+	instance, refusal := r.selectInstance(f, avoid)
+	if refusal != nil {
+		refuse(*refusal)
+		return
 	}
 	rt := &route{id: f.CallID, service: f.Service, method: f.Method, started: time.Now(), client: link, instance: instance, index: -1}
+	var slack time.Duration
+	if instance.home != nil {
+		rt.link, slack = instance.home.link, clusterDeadlineSlack
+		if rt.client == rt.link {
+			rt.outID = "meshcall-hop-" + randomHex(12)
+			r.forwarded[rt.outID] = rt
+		}
+		f.ClusterTarget = instance.instanceID
+		r.cluster.forwardedOut.Add(1)
+	}
 	r.routes[f.CallID] = rt
 	instance.inflight++
 	link.calls++
 	if f.TimeoutMS != nil {
-		r.track(rt, time.Duration(*f.TimeoutMS)*time.Millisecond)
+		r.track(rt, time.Duration(*f.TimeoutMS)*time.Millisecond+slack)
 	}
-	if key != "" {
-		r.dedupInsert(key, rt)
-	}
+	r.dedupInsert(key, rt)
 	r.cluster.forwardedIn.Add(1)
-	instance.send(f)
+	rt.toInstance(f)
 }
 
 func forwardedTunnelID(raw json.RawMessage) string {

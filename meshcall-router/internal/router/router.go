@@ -246,8 +246,11 @@ type route struct {
 	index    int         // position in Router.deadlines, or -1
 	dedup    *dedupEntry // set when the call carries an idempotency key
 	// link is set when instance is on another cluster node: the node link
-	// the call was opened on, which carries all its frames.
-	link *peer
+	// the call was opened on, which carries all its frames. outID is set when
+	// rt.client == rt.link (I -> O -> I loopback) so the outbound call uses a
+	// distinct wire call_id on the shared link.
+	link  *peer
+	outID string
 	// Item credit outstanding in each direction: granted by the consumer's
 	// stream.window frames, spent by the producer's stream.item frames.
 	clientCredit, serverCredit int64
@@ -256,6 +259,9 @@ type route struct {
 // toInstance sends a frame towards the route's instance.
 func (rt *route) toInstance(f frame) {
 	if rt.link != nil {
+		if rt.outID != "" && f.CallID != rt.outID {
+			f = withCallID(f, rt.outID)
+		}
 		rt.link.send(f)
 		return
 	}
@@ -305,6 +311,7 @@ type Router struct {
 	instances    map[string]*peer
 	services     map[string]*pool
 	routes       map[string]*route
+	forwarded    map[string]*route
 	deadlines    deadlineHeap
 	deadlineWake chan struct{}
 	dedup        map[string]*dedupEntry
@@ -461,7 +468,7 @@ func Start(config Config) (*Router, error) {
 	r := &Router{
 		config: config, listener: listener, socketInfo: socketInfo, ctx: ctx, cancel: cancel,
 		peers: make(map[*peer]struct{}), instances: make(map[string]*peer),
-		services: make(map[string]*pool), routes: make(map[string]*route), done: make(chan struct{}),
+		services: make(map[string]*pool), routes: make(map[string]*route), forwarded: make(map[string]*route), done: make(chan struct{}),
 		drained: make(chan struct{}), peersGone: make(chan struct{}),
 		deadlineWake: make(chan struct{}, 1),
 		dedup:        make(map[string]*dedupEntry),
@@ -1131,6 +1138,7 @@ func (r *Router) forward(p *peer, f frame) {
 		} else {
 			f = applyRouterMetadata(f, p.user.tokenPrincipal())
 		}
+		f.ClusterScope, f.ClusterTarget = "", ""
 		if limit := r.config.MaxCallsPerConnection; limit > 0 && p.calls >= limit {
 			refuse(routerError(f.CallID, "resource_exhausted", "Too many calls in flight on this connection", true, "overloaded", ""))
 			return
@@ -1140,16 +1148,34 @@ func (r *Router) forward(p *peer, f frame) {
 			return
 		}
 		stream := r.methodStream(f.Service, f.Method)
-		// A call to another node's instance is deduplicated there: every call
-		// to that instance passes through its home node.
-		remote := f.InstanceID != "" && r.instances[f.InstanceID] != nil && r.instances[f.InstanceID].home != nil
 		if f.Idempotency != "" && stream == "duplex" {
 			refuse(routerError(f.CallID, "invalid_argument", "Duplex calls are never replayed and take no idempotency key", false, "idempotency_key_on_duplex", ""))
 			return
 		}
+		// A call to another node's instance is deduplicated there: every
+		// targeted call to that instance passes through its home node.
+		remoteTargeted := f.InstanceID != "" && r.instances[f.InstanceID] != nil && r.instances[f.InstanceID].home != nil
+		keyedUnary := f.Idempotency != "" && stream == "unary" && f.Sealed == ""
+		isTargetedSvc := r.services[f.Service] != nil && r.services[f.Service].targeted
+		if r.cluster != nil && f.InstanceID == "" && !isTargetedSvc && keyedUnary {
+			scope := dedupScope(p)
+			key := dedupKeyFor(f, scope)
+			if owner := r.cluster.dedupOwner(key); owner != nil {
+				rt := &route{id: f.CallID, service: f.Service, method: f.Method, started: time.Now(), client: p, link: owner.link, index: -1}
+				r.routes[f.CallID] = rt
+				p.calls++
+				if f.TimeoutMS != nil {
+					r.track(rt, time.Duration(*f.TimeoutMS)*time.Millisecond+2*clusterDeadlineSlack)
+				}
+				f.ClusterScope, f.ClusterTarget, f.raw = scope, "", nil
+				r.cluster.forwardedOut.Add(1)
+				rt.toInstance(f)
+				return
+			}
+		}
 		// A sealed call's terminal frame opens only in its own session: never
 		// replay it to another caller.
-		dedup := !remote && f.Idempotency != "" && stream == "unary" && f.Sealed == ""
+		dedup := !remoteTargeted && keyedUnary
 		var entry *dedupEntry
 		var avoid *peer
 		if dedup {
@@ -1183,10 +1209,14 @@ func (r *Router) forward(p *peer, f frame) {
 		rt := &route{id: f.CallID, service: f.Service, method: f.Method, started: time.Now(), client: p, instance: instance, index: -1}
 		var slack time.Duration
 		if instance.home != nil {
-			// targetInstance checked the link is up. The home node runs the
-			// deadline (it cancels the instance); this one is a backstop.
+			// targetInstance / selectInstance checked the link is up. The home
+			// node runs the deadline; this one is a backstop.
 			rt.link, slack = instance.home.link, clusterDeadlineSlack
-			f.ClusterScope, f.raw = dedupScope(p), nil
+			if f.InstanceID != "" {
+				f.ClusterScope, f.ClusterTarget, f.raw = dedupScope(p), "", nil
+			} else {
+				f.ClusterTarget, f.ClusterScope, f.raw = instance.instanceID, "", nil
+			}
 			r.cluster.forwardedOut.Add(1)
 		}
 		r.routes[f.CallID] = rt
@@ -1203,6 +1233,9 @@ func (r *Router) forward(p *peer, f frame) {
 	}
 	rt := r.routes[f.CallID]
 	if rt == nil {
+		if p.role == "client" && f.Kind == "call.cancel" {
+			r.dedupCancelWaiter(p, f.CallID)
+		}
 		return
 	}
 	if p.role == "client" && rt.client == p {
@@ -1220,6 +1253,9 @@ func (r *Router) relayFromClient(rt *route, f frame) {
 	}
 	rt.toInstance(f)
 	if f.Kind == "call.cancel" {
+		if rt.dedup != nil && rt.dedup.route == rt {
+			r.dedupFail(rt.dedup, routerError(rt.id, "cancelled", "Call cancelled", true, "cancelled", ""), nil)
+		}
 		// The client has given up; forget the route now so a service that
 		// ignores cancellation cannot pin router capacity.
 		r.finishRoute(rt, "cancelled")
@@ -1236,9 +1272,19 @@ func (r *Router) relayFromInstance(rt *route, f frame) {
 	}
 	rt.client.send(f)
 	if f.Kind == "call.result" || f.Kind == "call.error" {
-		r.observe(rt.instance, !instanceFailed(f))
+		if rt.instance != nil {
+			r.observe(rt.instance, !instanceFailed(f))
+		}
 		if rt.dedup != nil {
-			r.dedupSettle(rt.dedup, f)
+			if fail, avoidInst := dedupTransportFailure(f); rt.link != nil && fail {
+				var lost *peer
+				if avoidInst {
+					lost = rt.instance
+				}
+				r.dedupFail(rt.dedup, f, lost)
+			} else {
+				r.dedupSettle(rt.dedup, f)
+			}
 		}
 		code := "ok"
 		if f.Error != nil {
@@ -1256,8 +1302,11 @@ func (r *Router) relayFromInstance(rt *route, f frame) {
 func (r *Router) flowViolation(rt *route, byInstance bool) {
 	message, instance := "Client sent a stream item beyond granted credit", ""
 	if byInstance {
-		message, instance = "Service instance sent a stream item beyond granted credit", rt.instance.instanceID
-		r.observe(rt.instance, false)
+		if rt.instance != nil {
+			instance = rt.instance.instanceID
+			r.observe(rt.instance, false)
+		}
+		message = "Service instance sent a stream item beyond granted credit"
 	}
 	violation := routerError(rt.id, "protocol_error", message, false, "flow_control_violation", instance)
 	if rt.dedup != nil && rt.dedup.route == rt {

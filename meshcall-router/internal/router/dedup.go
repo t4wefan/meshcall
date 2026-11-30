@@ -2,6 +2,8 @@ package router
 
 import (
 	"container/list"
+	"encoding/json"
+	"slices"
 	"time"
 )
 
@@ -115,6 +117,41 @@ func (r *Router) dedupFail(entry *dedupEntry, err frame, lost *peer) {
 	// Keep a short-lived tombstone only to remember which instance to avoid.
 	entry.expires = time.Now().Add(dedupTTL)
 	entry.result = nil
+}
+
+// dedupCancelWaiter removes a waiting caller if it cancels before the primary call settles.
+func (r *Router) dedupCancelWaiter(client *peer, callID string) {
+	for _, entry := range r.dedup {
+		before := len(entry.waiters)
+		entry.waiters = slices.DeleteFunc(entry.waiters, func(w dedupWaiter) bool {
+			return w.client == client && w.callID == callID
+		})
+		for range before - len(entry.waiters) {
+			r.callEnded(client)
+		}
+	}
+}
+
+// dedupTransportFailure distinguishes transient routing/node failures (which
+// must fail in-flight waiters without poisoning the replay cache) from
+// application call.error responses (which settle and replay).
+func dedupTransportFailure(f frame) (fail bool, avoidInstance bool) {
+	if f.Kind != "call.error" || f.Error == nil || len(f.Error.Details) == 0 {
+		return false, false
+	}
+	var details map[string]any
+	if json.Unmarshal(f.Error.Details, &details) != nil {
+		return false, false
+	}
+	reason, _ := details["reason"].(string)
+	switch reason {
+	case "instance_lost", "node_lost", "instance_offline", "instance_draining", "overloaded":
+		return true, true
+	case "deadline_exceeded", "flow_control_violation", "router_draining", "router_shutdown", "cancelled":
+		return true, false
+	default:
+		return false, false
+	}
 }
 
 func withCallID(f frame, id string) frame {

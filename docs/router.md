@@ -156,11 +156,13 @@ instance's home node over persistent, authenticated node links:
   Router at a time; a local Router (`--unix-socket` / `--pipe`, or `LocalRouter`)
   always runs standalone and never joins a cluster.
 - **Cluster scope & #88 roadmap**: cluster membership, shared instance
-  directory, targeted-call forwarding (`instance_id`), shared temporary tokens
-  (`AuthService`), shared tunnels (`TunnelService`/`TunnelHost` including E2E
-  and cross-node host failover), and global token/tunnel revocations are
-  active now. Untargeted cross-node load balancing, idempotency deduplication,
-  and the built-in `Endpoints` failover service follow in #88.
+  directory, targeted-call forwarding (`instance_id`), untargeted cross-node
+  load balancing (local preference for `round_robin`/`least_inflight`/`random`;
+  cluster-wide `sticky` and `disabled`), cluster-wide idempotency deduplication
+  via rendezvous-hashed dedup owners, shared temporary tokens (`AuthService`),
+  shared tunnels (`TunnelService`/`TunnelHost` including E2E and cross-node
+  host failover), and global token/tunnel revocations are active now. The
+  built-in `Endpoints` service and runtime multi-edge failover follow in #88.
 - **Cluster flags** (`MESHCALL_ROUTER_<FLAG>`):
   - `--cluster-etcd ENDPOINTS`: comma-separated etcd endpoints; enables cluster
     mode (cannot be combined with `--unix-socket` or `--pipe`).
