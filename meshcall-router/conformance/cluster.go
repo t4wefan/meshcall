@@ -479,3 +479,198 @@ func clusterInstanceIDHeldRetry(h *harness) error {
 	}
 	return nil
 }
+
+func freeLoopbackPort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer ln.Close()
+	return ln.Addr().(*net.TCPAddr).Port, nil
+}
+
+func clusterEndpointsAndStoreOutage(h *harness) error {
+	if h.opts.Local {
+		return nil
+	}
+	portA, err := freeLoopbackPort()
+	if err != nil {
+		return err
+	}
+	portB, err := freeLoopbackPort()
+	if err != nil {
+		return err
+	}
+	urlA := fmt.Sprintf("ws://127.0.0.1:%d", portA)
+	urlB := fmt.Sprintf("ws://127.0.0.1:%d", portB)
+
+	store := router.NewMemoryStore()
+	startNode := func(id string, port int, publicURL string) (*router.Router, error) {
+		return router.Start(router.Config{
+			Host:             "127.0.0.1",
+			Port:             port,
+			PublicURLs:       []string{publicURL},
+			EndpointsRefresh: 5 * time.Second,
+			IdleTimeout:      1500 * time.Millisecond,
+			DeadlineGrace:    300 * time.Millisecond,
+			ShutdownTimeout:  300 * time.Millisecond,
+			Cluster: &router.ClusterConfig{
+				Store:        store,
+				NodeID:       id,
+				Listen:       "127.0.0.1:0",
+				Key:          clusterTestKey,
+				LeaseTTL:     time.Second,
+				OfflineGrace: 10 * time.Second,
+			},
+		})
+	}
+	a, err := startNode("conf-ep-a", portA, urlA)
+	if err != nil {
+		return err
+	}
+	defer a.Close()
+	b, err := startNode("conf-ep-b", portB, urlB)
+	if err != nil {
+		return err
+	}
+	defer b.Close()
+
+	deadline := time.Now().Add(h.opts.Timeout)
+	for time.Now().Before(deadline) {
+		sa, sb := a.Snapshot().Cluster, b.Snapshot().Cluster
+		if sa != nil && sb != nil && sa.Store == "up" && sb.Store == "up" &&
+			len(sa.Nodes) == 1 && sa.Nodes[0].Connected &&
+			len(sb.Nodes) == 1 && sb.Nodes[0].Connected {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	const instID = "cluster-ep-fixture-1"
+	cf, err := startClusterFixture(h, urlB, instID)
+	if err != nil {
+		return err
+	}
+	defer cf.close()
+	if err := waitClusterInstance(a, Service, instID, 15*time.Second, cf.exited); err != nil {
+		return fmt.Errorf("%w\n%s", err, cf.output())
+	}
+
+	c, err := dialClusterClient(h, urlA)
+	if err != nil {
+		return err
+	}
+	defer c.close()
+
+	// Wait until Endpoints/list on A includes both urlA (first) and urlB.
+	var listPayload map[string]any
+	epDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(epDeadline) {
+		res, err := c.callService(router.EndpointsService, "list", frame{}, nil)
+		if err != nil {
+			return fmt.Errorf("Endpoints/list: %w", err)
+		}
+		if res["kind"] == "call.result" {
+			p, _ := res["payload"].(map[string]any)
+			eps, _ := p["endpoints"].([]any)
+			if len(eps) == 2 {
+				listPayload = p
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if listPayload == nil {
+		return fmt.Errorf("Endpoints/list did not converge to 2 cluster endpoints")
+	}
+	if stale, _ := listPayload["stale"].(bool); stale {
+		return fmt.Errorf("Endpoints/list unexpected stale=true before outage: %v", listPayload)
+	}
+	eps := listPayload["endpoints"].([]any)
+	firstEP, _ := eps[0].(map[string]any)
+	secondEP, _ := eps[1].(map[string]any)
+	if firstEP["url"] != urlA || firstEP["node"] != "conf-ep-a" ||
+		secondEP["url"] != urlB || secondEP["node"] != "conf-ep-b" {
+		return fmt.Errorf("unexpected Endpoints/list ordering: %v", eps)
+	}
+
+	// Simulate store outage: cached Endpoints stay available with stale=true,
+	// live cross-node traffic keeps working, and new server registrations fail 4503.
+	store.SetAvailable(false)
+	outageDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(outageDeadline) {
+		if a.Snapshot().Cluster.Store == "unavailable" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if a.Snapshot().Cluster.Store != "unavailable" {
+		return fmt.Errorf("cluster store did not transition to unavailable")
+	}
+
+	staleRes, err := c.callService(router.EndpointsService, "list", frame{}, nil)
+	if err != nil || staleRes["kind"] != "call.result" {
+		return fmt.Errorf("Endpoints/list during store outage: %v (%v)", staleRes, err)
+	}
+	stalePayload, _ := staleRes["payload"].(map[string]any)
+	staleEps, _ := stalePayload["endpoints"].([]any)
+	if stale, _ := stalePayload["stale"].(bool); !stale || len(staleEps) != 2 {
+		return fmt.Errorf("Endpoints/list during outage expected stale=true len=2, got %v", stalePayload)
+	}
+
+	echoRes, err := c.unary("echo", frame{"value": 11, "text": "during-outage"}, frame{"instance_id": instID})
+	if err != nil || echoRes["kind"] != "call.result" {
+		return fmt.Errorf("cross-node echo during outage failed: %v (%v)", echoRes, err)
+	}
+
+	// New server registration must be refused with 4503 during store outage.
+	ctx, cancel := context.WithTimeout(h.ctx, h.opts.Timeout)
+	defer cancel()
+	srvConn, srvResp, err := websocket.Dial(ctx, urlA, nil)
+	if srvResp != nil && srvResp.Body != nil {
+		srvResp.Body.Close()
+	}
+	if err != nil {
+		return fmt.Errorf("dial server for outage registration check: %w", err)
+	}
+	defer srvConn.CloseNow()
+	writeSrv := func(f frame) error {
+		b, _ := json.Marshal(f)
+		return srvConn.Write(ctx, websocket.MessageText, b)
+	}
+	if err := writeSrv(frame{"kind": "hello", "protocol": protocol, "role": "server", "peer_id": "outage-srv", "instance_id": "outage-inst-1"}); err != nil {
+		return err
+	}
+	if _, _, err := srvConn.Read(ctx); err != nil {
+		return fmt.Errorf("outage server hello.ack: %w", err)
+	}
+	if err := writeSrv(frame{
+		"kind":        "server.register",
+		"instance_id": "outage-inst-1",
+		"services": []frame{{
+			"name":    Service,
+			"methods": []frame{{"name": "echo", "stream": "unary", "balance": frame{"kind": "round_robin"}}},
+		}},
+	}); err != nil {
+		return err
+	}
+	_, _, regErr := srvConn.Read(ctx)
+	if websocket.CloseStatus(regErr) != 4503 {
+		return fmt.Errorf("server.register during outage close status = %d (%v), want 4503", websocket.CloseStatus(regErr), regErr)
+	}
+
+	// Recover store and confirm Endpoints/list drops stale flag.
+	store.SetAvailable(true)
+	recDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(recDeadline) {
+		res, err := c.callService(router.EndpointsService, "list", frame{}, nil)
+		if err == nil && res["kind"] == "call.result" {
+			p, _ := res["payload"].(map[string]any)
+			if s, _ := p["stale"].(bool); !s {
+				return nil
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return fmt.Errorf("Endpoints/list did not clear stale flag after store recovery")
+}

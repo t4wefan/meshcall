@@ -105,6 +105,10 @@ func run() error {
 	flag.DurationVar(&clusterFlags.leaseTTL, "cluster-lease-ttl", router.DefaultClusterLeaseTTL, "cluster membership and instance directory lease TTL")
 	flag.DurationVar(&clusterFlags.offlineGrace, "cluster-offline-grace", router.DefaultClusterOfflineGrace, "how long calls to a lost node's instances return instance_offline")
 	flag.DurationVar(&clusterFlags.storeGrace, "cluster-store-grace", router.DefaultClusterStoreGrace, "how long cached temporary tokens and tunnels authenticate new connections while the cluster store is unreachable")
+	flag.Func("cluster-public-url", "public ws:// or wss:// URL(s) advertised via meshcall.router.v1.Endpoints (repeatable or comma-separated)", func(v string) error {
+		config.PublicURLs = append(config.PublicURLs, splitCSV(v)...)
+		return nil
+	})
 	flag.BoolVar(&parentStdin, "shutdown-on-stdin-close", false, "exit when the owning process closes stdin")
 	flag.BoolVar(&showVersion, "version", false, "print version and exit")
 	flag.Usage = func() {

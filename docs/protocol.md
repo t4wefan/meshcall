@@ -655,6 +655,28 @@ same, so an issuer learns nothing about other issuers' tokens — gets
 `invalid_argument` with `details.reason: "token_expired"`; the issuer issues a
 new token instead.
 
+## Cluster endpoint discovery
+
+`meshcall.router.v1.Endpoints` (`list {}` ->
+`{endpoints: [{url, node?}], refresh_after_seconds, stale?}`) lets WebSocket
+clients and server instances discover every healthy edge Router's public WebSocket
+URLs (`--cluster-public-url`):
+
+- **Ordering**: the answering Router puts its own public URL(s) first and orders
+  remaining live cluster edges per connection using rendezvous hashing so large
+  fleets spread cleanly if their current edge goes away.
+- **Access**: any authenticated WebSocket peer — including `server`-role tokens
+  and tunnel / E2E tunnel connections — may call `Endpoints/list` without a
+  `call` ACL entry. Calls to `meshcall.router.v1.Endpoints` travel in clear like
+  other built-in Router services and are never sealed.
+- **Store outage resilience**: when the cluster store (`etcd`) is unreachable,
+  edges continue serving their last known peer URLs with `"stale": true`.
+- **Runtime failover**: runtimes query `Endpoints/list` after `hello.ack` and
+  refresh every `refresh_after_seconds` (clamped to `[5s, 300s]`). On reconnect,
+  discovered `ws://` / `wss://` URLs follow configured endpoints, skipping the
+  just-failed node/URL when alternatives exist and never downgrading an active
+  `wss://` configuration to `ws://`.
+
 ## Timeouts
 
 `timeout_ms` is the total budget for the call, measured by each peer from the

@@ -52,6 +52,7 @@ var scenarios = []scenario{
 	{"tunnel e2e: a service requiring an authenticated client refuses all else", tunnelE2EPeerRequired},
 	{"cluster: targeted call forwards across nodes", clusterTargetedForwarding},
 	{"cluster: instance retries 4503 instance_id_held after node loss", clusterInstanceIDHeldRetry},
+	{"cluster: Endpoints discovery and store outage resilience", clusterEndpointsAndStoreOutage},
 	{"keepalive: instance pings within the router idle window", keepalive},
 	{"reconnect: instance re-registers after a router shutdown", routerRestart},
 	{"drain: leaves the pool, finishes streams, disconnects", drain},

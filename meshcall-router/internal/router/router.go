@@ -81,6 +81,10 @@ type Config struct {
 	// MetricsListen, when set, serves Prometheus metrics on this TCP address
 	// (never on the public listener: labels name services and methods).
 	MetricsListen string
+	// PublicURLs advertises ws:// / wss:// addresses for this Router via
+	// meshcall.router.v1.Endpoints/list. EndpointsRefresh sets refresh_after_seconds.
+	PublicURLs       []string
+	EndpointsRefresh time.Duration
 	// Cluster, when set, makes this Router one node of a Router cluster
 	// (cluster.go). Only a TCP Router can be one.
 	Cluster *ClusterConfig
@@ -415,8 +419,11 @@ func Start(config Config) (*Router, error) {
 	if config.Cluster != nil && (config.Pipe != "" || config.UnixPath != "") {
 		return nil, errors.New("a cluster node listens on TCP: a Router on a Unix socket or named pipe is local and never joins a cluster")
 	}
-	var listener net.Listener
 	var err error
+	if config.PublicURLs, err = validatePublicURLs(config.PublicURLs); err != nil {
+		return nil, err
+	}
+	var listener net.Listener
 	if config.Pipe != "" {
 		if config.Host != "" || config.Port != 0 || config.UnixPath != "" {
 			return nil, errors.New("a named pipe cannot be combined with host, port or a Unix socket")
@@ -907,7 +914,7 @@ func (r *Router) handle(w http.ResponseWriter, req *http.Request) {
 			p.send(frame{Kind: "server.drain.ack", InstanceID: p.instanceID})
 			continue
 		}
-		if !allowedFrame(p.role, f) {
+		if !allowedFrame(p.role, f) && !(p.role == "server" && f.Kind == "call.open" && f.Service == EndpointsService) {
 			_ = conn.Close(websocket.StatusPolicyViolation, "frame not allowed for role")
 			return
 		}
@@ -1106,7 +1113,7 @@ func (r *Router) forward(p *peer, f frame) {
 			}
 			p.send(e)
 		}
-		if !(f.Service == AuthService && f.Method == "whoami") && !p.user.allowsCall(f.Service, f.Method) {
+		if !(f.Service == AuthService && f.Method == "whoami") && !(f.Service == EndpointsService && f.Method == "list") && !p.user.allowsCall(f.Service, f.Method) {
 			if t := p.user.tunnelOf(); t != nil {
 				refuse(tunnelScopeError(f.CallID, t))
 				return

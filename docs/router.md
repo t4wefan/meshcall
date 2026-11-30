@@ -152,8 +152,11 @@ node sees the full cluster instance directory and forwards calls to the
 instance's home node over persistent, authenticated node links:
 
 - **One bootstrap address per Mesh**: pass a single bootstrap URL (or DNS / load
-  balancer in front of the edges) to `Router(...)`. A Mesh connects to one edge
-  Router at a time; a local Router (`--unix-socket` / `--pipe`, or `LocalRouter`)
+  balancer in front of the edges) to `Router(...)`. Each edge can advertise
+  live cluster edge URLs via `--cluster-public-url` so Go, Python, and
+  TypeScript runtimes automatically discover peers via
+  `meshcall.router.v1.Endpoints/list` and fail over across healthy edges on
+  reconnect. A local Router (`--unix-socket` / `--pipe`, or `LocalRouter`)
   always runs standalone and never joins a cluster.
 - **Cluster scope & #88 roadmap**: cluster membership, shared instance
   directory, targeted-call forwarding (`instance_id`), untargeted cross-node
@@ -161,11 +164,16 @@ instance's home node over persistent, authenticated node links:
   cluster-wide `sticky` and `disabled`), cluster-wide idempotency deduplication
   via rendezvous-hashed dedup owners, shared temporary tokens (`AuthService`),
   shared tunnels (`TunnelService`/`TunnelHost` including E2E and cross-node
-  host failover), and global token/tunnel revocations are active now. The
-  built-in `Endpoints` service and runtime multi-edge failover follow in #88.
+  host failover), global token/tunnel revocations, and built-in
+  `meshcall.router.v1.Endpoints` discovery with automatic edge failover in Go,
+  Python, and TypeScript clients and servers are active now (Swift and JVM
+  runtime failover follow in #88).
 - **Cluster flags** (`MESHCALL_ROUTER_<FLAG>`):
   - `--cluster-etcd ENDPOINTS`: comma-separated etcd endpoints; enables cluster
     mode (cannot be combined with `--unix-socket` or `--pipe`).
+  - `--cluster-public-url URL[,URL...]`: comma-separated `ws://` / `wss://`
+    public WebSocket URLs advertised by this edge through
+    `meshcall.router.v1.Endpoints/list`.
   - `--cluster-listen ADDR`: private TCP address for inter-node links; set
     `--cluster-advertise ADDR` when other nodes dial a different address.
   - `--cluster-key-file PATH` (or inline `MESHCALL_ROUTER_CLUSTER_KEY`): shared
