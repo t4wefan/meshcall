@@ -240,7 +240,7 @@ async def test_pairing_then_known_client_then_refusals() -> None:
                 with pytest.raises(UnauthenticatedError) as spent:
                     async with again:
                         await whoami(again)
-                assert spent.value.reason == "e2e_handshake_failed"
+                assert spent.value.reason == "pairing_unknown"
                 assert owner.paired == {alice.public_key}
 
 

@@ -34,6 +34,7 @@ from meshcall.e2e import (
     e2e_public_key,
     handshake_failed,
     load_private_key,
+    pairing_unknown,
     psk_bytes,
 )
 from meshcall.errors import ContractError
@@ -387,17 +388,17 @@ class TunnelHost:
             except ValueError:
                 raise failed from None
             if self._pairing_psk is None:
-                raise failed
+                raise pairing_unknown("server")
             try:
                 found = await self._ask(self._pairing_psk, pairing_id)
             except Exception:  # noqa: BLE001 - a failing hook refuses
                 found = None
             if not isinstance(found, str):
-                raise failed
+                raise pairing_unknown("server")
             try:
                 psk = psk_bytes(found)
             except ValueError:
-                raise failed from None
+                raise pairing_unknown("server") from None
         # The prologue binds the tunnel the handshake came through (and, for
         # IK, this instance): one made for another does not open here.
         prologue = PROLOGUE + b"|" + digest.encode()

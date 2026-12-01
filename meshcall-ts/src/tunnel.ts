@@ -4,7 +4,7 @@
 import type { CallOptions } from "./client.js";
 import {
   b64decode, b64encode, checkE2EPrivateKey, confirmAd, e2ePublicKey, IK, IKPSK2, parseHandshakeRequest, pskBytes,
-  respondHandshake, sameKey, TUNNEL_HANDSHAKE_METHOD, E2ESessionStore, handshakeFailed,
+  respondHandshake, sameKey, TUNNEL_HANDSHAKE_METHOD, E2ESessionStore, handshakeFailed, pairingUnknown,
   type E2EPeer, type E2ESession, type HandshakeRequest,
 } from "./e2e.js";
 import type { Metadata } from "./protocol.js";
@@ -298,18 +298,19 @@ export class TunnelHost {
     let psk: Uint8Array | undefined;
     if (request.protocol === IKPSK2) {
       const lookup = this.options.e2ePairingPsk;
-      if (lookup === undefined || request.pairingId === null) throw failed();
+      if (request.pairingId === null) throw failed();
+      if (lookup === undefined) throw pairingUnknown("server");
       let found: unknown;
       try {
         found = await lookup(request.pairingId);
       } catch {
         found = undefined; // a failing hook refuses
       }
-      if (typeof found !== "string") throw failed();
+      if (typeof found !== "string") throw pairingUnknown("server");
       try {
         psk = pskBytes(found);
       } catch {
-        throw failed();
+        throw pairingUnknown("server");
       }
     }
     let answer: Awaited<ReturnType<typeof respondHandshake>>;

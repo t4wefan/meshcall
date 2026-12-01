@@ -116,7 +116,9 @@ class PeerIntegrationTest {
         }
         // The pairing is spent: another key cannot use it.
         client(tunnel, identity(E2EKeyPair.generate().privateKey, pairing)).use { mesh ->
-            assertHandshakeRefused(assertFailsWith<UnauthenticatedException> { mesh.unary(PAIRED, "peer", empty) })
+            val spent = assertFailsWith<UnauthenticatedException> { mesh.unary(PAIRED, "peer", empty) }
+            assertEquals("pairing_unknown", spent.reason, spent.toString())
+            assertEquals(false, spent.retryable)
         }
         // The paired key is known now: a new client without the pairing uses IK.
         client(tunnel, identity(key.privateKey)).use { mesh ->

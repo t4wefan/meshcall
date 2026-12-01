@@ -397,18 +397,24 @@ func tunnelE2EPeerAdmission(h *harness) error {
 	// message does not open under another handshake.
 	hs := newHandshake(protocolIK, true, peerPrologue(opened.Credential, InstanceID), known, key, nil, nil)
 	m1, _ := hs.write(nil)
-	for _, protocol := range []any{nil, protocolNK, protocolIKpsk2, "Noise_XX_25519_AESGCM_SHA256"} {
+	for _, protocol := range []any{nil, protocolNK, "Noise_XX_25519_AESGCM_SHA256"} {
 		request := frame{"message": b64.EncodeToString(m1)}
 		if protocol != nil {
 			request["protocol"] = protocol
-		}
-		if protocol == protocolIKpsk2 {
-			request["pairing_id"] = "no-such-pairing"
 		}
 		_, f, err = c.finishHandshake(nil, request)
 		if err := refused(fmt.Sprintf("an IK message 1 sent as %v", protocol), f, err); err != nil {
 			return err
 		}
+	}
+	if _, f, err = c.finishHandshake(nil, frame{
+		"message":    b64.EncodeToString(m1),
+		"protocol":   protocolIKpsk2,
+		"pairing_id": "no-such-pairing",
+	}); err != nil {
+		return fmt.Errorf("an unknown pairing id: %w", err)
+	} else if err := expectReason(f, "unauthenticated", "pairing_unknown"); err != nil {
+		return fmt.Errorf("an unknown pairing id: %w", err)
 	}
 	_, f, err = c.finishHandshake(nil, frame{"protocol": protocolIK, "message": b64.EncodeToString(make([]byte, 96))})
 	if err := refused("a malformed IK message", f, err); err != nil {
@@ -499,11 +505,21 @@ func tunnelE2EPairing(h *harness) error {
 	} else if err := expectReason(f, "unauthenticated", "e2e_handshake_failed"); err != nil {
 		return fmt.Errorf("a second confirmation: %w", err)
 	}
-	// Spent: the instance no longer finds its PSK, even for its holder.
+	// Unknown and spent pairings both return pairing_unknown with the same message.
+	var unknownMsg string
+	if _, f, err := c.peerHandshake(key, opened.Credential, InstanceID, mallory, "no-such-pairing", psk); err != nil {
+		return err
+	} else if err := expectReason(f, "unauthenticated", "pairing_unknown"); err != nil {
+		return fmt.Errorf("an unknown pairing: %w", err)
+	} else {
+		unknownMsg = fmt.Sprint(asMap(f["error"])["message"])
+	}
 	if _, f, err := c.peerHandshake(key, opened.Credential, InstanceID, mallory, pairing.ID, psk); err != nil {
 		return err
-	} else if err := expectReason(f, "unauthenticated", "e2e_handshake_failed"); err != nil {
+	} else if err := expectReason(f, "unauthenticated", "pairing_unknown"); err != nil {
 		return fmt.Errorf("a spent pairing: %w", err)
+	} else if spentMsg := fmt.Sprint(asMap(f["error"])["message"]); spentMsg != unknownMsg {
+		return fmt.Errorf("unknown vs spent pairing messages differ: %q vs %q", unknownMsg, spentMsg)
 	}
 	// The paired key now connects with IK.
 	again, err := h.clientWith("Bearer "+opened.Credential, "")

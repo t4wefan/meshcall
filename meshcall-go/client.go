@@ -531,6 +531,10 @@ func (c *Client) e2eHandshake(conn *conn, credential string) (*e2eSession, error
 	return sess, nil
 }
 
+func isHandshakeRefusal(reason string) bool {
+	return reason == "e2e_handshake_failed" || reason == "pairing_unknown"
+}
+
 // tunnelHostCall makes one TunnelHost/handshake call on a connection before
 // any other call, and returns its result.
 func (c *Client) tunnelHostCall(conn *conn, payload map[string]string, timeout time.Duration) (json.RawMessage, error) {
@@ -541,7 +545,7 @@ func (c *Client) tunnelHostCall(conn *conn, payload map[string]string, timeout t
 		var base *Error
 		switch e, ok := AsError(err); {
 		case ok:
-			if e.Reason() == "e2e_handshake_failed" {
+			if isHandshakeRefusal(e.Reason()) {
 				return e
 			}
 			cp := *e
@@ -579,7 +583,7 @@ func (c *Client) tunnelHostCall(conn *conn, payload map[string]string, timeout t
 		switch f.Kind {
 		case "call.error":
 			e := errorFromPayload(f.Error)
-			if e.Reason() == "e2e_handshake_failed" {
+			if isHandshakeRefusal(e.Reason()) {
 				return nil, e // the instance's own answer: it refused the handshake
 			}
 			return nil, withHandshakeStage(e)

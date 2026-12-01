@@ -30,6 +30,12 @@ matching `meshcall-go/vX.Y.Z` tag.
   clients now query `meshcall.router.v1.Endpoints/list` after connecting and
   refresh in the background, failing over to discovered alternate edge URLs on
   reconnect without downgrading `wss://` to `ws://`.
+- **Distinct `pairing_unknown` reason on invalid E2E pairings** (Part of #83).
+  When `e2e_pairing_psk` returns no usable PSK for an IKpsk2 `pairing_id`
+  (unknown, expired, or already spent), instances now refuse with
+  `unauthenticated` and `details.reason = "pairing_unknown"` (keeping a
+  uniform message) instead of generic `e2e_handshake_failed`, and all client
+  runtimes preserve it without retrying.
 
 ### Changed
 

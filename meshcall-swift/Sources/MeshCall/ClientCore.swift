@@ -380,7 +380,7 @@ actor ClientCore {
                     .deadlineExceeded,
                     confirming ? "End-to-end pairing confirmation timed out" : "MeshCall handshake timed out")
                 : Self.connectFailure(error)
-            if e2eHandshaking && failure.reason != "e2e_handshake_failed" {
+            if e2eHandshaking && failure.reason != "e2e_handshake_failed" && failure.reason != "pairing_unknown" {
                 failure = failure.with(details: ["stage": .string("e2e_handshake")])
             }
             writer.close(failure)

@@ -420,19 +420,23 @@ func (h *tunnelHost) handshake(ctx context.Context, metadata map[string]string, 
 	pairingID := ""
 	if protocol == E2EProtocolIKpsk2 {
 		pairingID = request.PairingID
-		if checkPairingID(pairingID) != nil || h.pairingPSK == nil {
+		if checkPairingID(pairingID) != nil {
 			return nil, refused
+		}
+		unknown := detailed(CodeUnauthenticated, "End-to-end handshake failed: pairing is not valid", "server", "pairing_unknown", false)
+		if h.pairingPSK == nil {
+			return nil, unknown
 		}
 		found, answered := askHook(ctx, func(ctx context.Context) hookAnswer {
 			value, ok := h.pairingPSK(ctx, pairingID)
 			return hookAnswer{value, ok}
 		})
 		if !answered || !found.ok {
-			return nil, refused
+			return nil, unknown
 		}
 		var err error
 		if psk, err = parsePSK(found.value); err != nil {
-			return nil, refused
+			return nil, unknown
 		}
 	}
 	message, err := b64.DecodeString(request.Message)

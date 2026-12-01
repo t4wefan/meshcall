@@ -89,7 +89,12 @@ class Connection {
     this.socket = new Socket(url);
     this.ready = new Promise<void>((resolve, reject) => {
       const withStage = (error: unknown): unknown => {
-        if (!this.handshaking || !(error instanceof MeshCallError) || error.reason === "e2e_handshake_failed") {
+        if (
+          !this.handshaking ||
+          !(error instanceof MeshCallError) ||
+          error.reason === "e2e_handshake_failed" ||
+          error.reason === "pairing_unknown"
+        ) {
           return error;
         }
         return MeshCallError.fromCode(error.code, error.message, {

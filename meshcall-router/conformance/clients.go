@@ -51,7 +51,7 @@ var ClientScenarios = []ClientScenario{
 	{"e2e.ik", "a client with a key the instance accepts reaches conformance.v1.Paired: peer reports Noise_IK_25519_AESGCM_SHA256 and the client's public key"},
 	{"e2e.ik_unknown_key", "a client key the instance does not accept fails the handshake: unauthenticated / e2e_handshake_failed, not retried"},
 	{"e2e.peer_required", "a client without a key of its own (NK) is refused by conformance.v1.Paired: permission_denied / e2e_peer_required; it still reaches conformance.v1.Fixture"},
-	{"e2e.pairing", "a client pairing with an unspent pairing reaches Paired: peer reports Noise_IKpsk2_25519_AESGCM_SHA256 and the pairing id; another key with the same pairing then fails with e2e_handshake_failed, and a new client with the paired key and no pairing reaches Paired with IK"},
+	{"e2e.pairing", "a client pairing with an unspent pairing reaches Paired: peer reports Noise_IKpsk2_25519_AESGCM_SHA256 and the pairing id; another key with the same pairing then fails with pairing_unknown, and a new client with the paired key and no pairing reaches Paired with IK"},
 	{"e2e.pairing_wrong_psk", "a pairing with a wrong PSK fails with e2e_handshake_failed and does not spend the pairing: the right PSK then pairs"},
 	{"e2e.pairing_reconnect", "after a confirmed pairing, a client whose connection was lost (pause_router, the client's connection check, resume_router) handshakes again with IK and its next call reaches Paired"},
 	{"reconnect.router_restart", "a lost connection fails its calls with a retryable unavailable; the next call reconnects"},

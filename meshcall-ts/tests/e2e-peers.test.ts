@@ -178,7 +178,7 @@ test("pairing, then a known client, then refusals", { timeout: 30000, skip: rout
       tunnel: await tunnel(), e2eKey: keys.publicKey,
       e2eIdentity: { privateKey: mallory.privateKey, instanceId: "dev-a", pairing },
     });
-    assert.ok(spent instanceof UnauthenticatedError && spent.reason === "e2e_handshake_failed", String(spent));
+    assert.ok(spent instanceof UnauthenticatedError && spent.reason === "pairing_unknown", String(spent));
     assert.deepEqual([...owner.paired], [alice.publicKey]);
   } finally {
     await running.close();
@@ -264,14 +264,18 @@ test("pairing sessions wait for their confirmation", async () => {
   const third = await pair();
   assert.deepEqual(await host.handle("handshake", { session: third.session, confirm: third.confirm }, metadata), {});
   assert.equal(host.sessions.find("t1", third.session)?.pairingId, "p1");
-  // Unknown protocols and pairing ids read like every other failure.
+  // Unknown protocols and malformed pairing ids read like every other handshake failure.
   for (const payload of [
     { message: "", protocol: "Noise_XX_25519_AESGCM_SHA256" },
-    { message: "", protocol: IKPSK2, pairing_id: "unknown" },
     { message: "", protocol: IKPSK2, pairing_id: "x".repeat(129) },
   ]) {
     assert.equal(await failed(host.handle("handshake", payload, metadata)), "e2e_handshake_failed");
   }
+  // A syntactically valid unknown pairing_id reports pairing_unknown.
+  assert.equal(
+    await failed(host.handle("handshake", { message: "", protocol: IKPSK2, pairing_id: "unknown" }, metadata)),
+    "pairing_unknown",
+  );
   // Pending sessions go with their tunnel.
   const fourth = await pair();
   await host.handle("closed", { tunnel_id: "t1", reason: "revoked" });

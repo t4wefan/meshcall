@@ -284,7 +284,7 @@ internal class MeshCallClient(
 
                 override fun onGone(connection: Connection, error: MeshCallException, upgradeRefused: Boolean) {
                     if (!link.ready) {
-                        val wrapped = if (handshakeId != null && error.reason != "e2e_handshake_failed") {
+                        val wrapped = if (handshakeId != null && error.reason != "e2e_handshake_failed" && error.reason != "pairing_unknown") {
                             MeshCallException.fromCode(
                                 error.code,
                                 error.message ?: "",

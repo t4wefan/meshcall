@@ -273,7 +273,7 @@
             defer { Task { await intruder.close() } }
             let refused = await meshError { _ = try await self.peer(intruder) }
             XCTAssertEqual(refused?.code, .unauthenticated)
-            XCTAssertEqual(refused?.reason, "e2e_handshake_failed")
+            XCTAssertEqual(refused?.reason, "pairing_unknown")
 
             // The paired key is known now: a new client with no pairing uses IK.
             let known = try await client(key.privateKey)
