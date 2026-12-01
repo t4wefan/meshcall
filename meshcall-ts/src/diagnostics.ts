@@ -7,7 +7,7 @@
  * turns them into errors for CI and agents. `description` is required by the
  * decorators' types, so a missing one is a compile error rather than W001.
  */
-import type { ServiceSpec } from "./contract.js";
+import type { ServiceSpec } from "./contract-core.js";
 
 export interface ContractWarning {
   readonly code: string;
@@ -27,12 +27,16 @@ export function renderWarning(warning: ContractWarning): string {
     + "\n  hint: " + warning.hint + "\n  silence: " + warning.silence;
 }
 
+function envVar(name: string): string {
+  return (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.[name] ?? "";
+}
+
 export function strictMode(): boolean {
-  return ["1", "true", "yes", "on"].includes((process.env.MESHCALL_STRICT ?? "").trim().toLowerCase());
+  return ["1", "true", "yes", "on"].includes(envVar("MESHCALL_STRICT").trim().toLowerCase());
 }
 
 export function ignoredCodes(): ReadonlySet<string> {
-  return new Set((process.env.MESHCALL_IGNORE_WARNINGS ?? "").split(",").map((c) => c.trim().toUpperCase()).filter(Boolean));
+  return new Set(envVar("MESHCALL_IGNORE_WARNINGS").split(",").map((c) => c.trim().toUpperCase()).filter(Boolean));
 }
 
 /** Compute every advisory warning for a service definition; pure. */

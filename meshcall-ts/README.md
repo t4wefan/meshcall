@@ -168,7 +168,7 @@ console.log(await chat.withOptions({ timeoutMs: 5000 }).greet("Alice"));
 console.log(await mesh.registry.list());
 ```
 
-Duplex methods are WebSocket-only (`method_not_found`, `reason: "duplex_over_http"`), and `mesh.mount(...)` throws `TypeError` on an HTTP-backed `Mesh`; unary retries, streams and the built-ins work as over WebSocket.
+Duplex methods and `mesh.startServing()` are WebSocket-only (`ws://` or `wss://`): over HTTP, `duplex()` fails with `method_not_found` (`reason: "duplex_over_http"`) and `startServing()` throws `TypeError`, while `wss://` supports every call shape plus `mesh.mount(...)` / `mesh.startServing()` (including tunnels and E2E) directly in browsers.
 
 ## Explore, Call, and Generate Clients with the CLI
 
@@ -189,7 +189,7 @@ npx meshcall generate service.meshcall.json --language go --output internal/chat
 
 ## Subpath Exports
 
-- `meshcall/web` exports browser-safe `Mesh` and `Router`, which call the Router's HTTP v1 API over `fetch` (browsers, Deno, Bun, edge runtimes). Generated clients accept `new ChatClient(mesh)`. Duplex calls are WebSocket-only; another origin needs `--http-cors-origin` on the Router.
+- `meshcall/web` exports browser-safe `Mesh`, `Router`, `@service`/`@method` decorators, and `WebMeshCallServer` with zero Node imports (browsers, Deno, Bun, edge runtimes). Generated clients accept `new ChatClient(mesh)`. `wss://` supports every call shape and `mesh.mount(...)` / `mesh.startServing()`; `https://` uses HTTP v1 over `fetch` (no duplex or serving). Another origin needs `--http-cors-origin` on the Router.
 - `meshcall/otel` exports `otelClientInterceptor()` and `otelServerInterceptor()` for the `interceptors` option of `Mesh` and `mesh.serve()`. They need the optional peer dependency `@opentelemetry/api` and carry W3C trace context as call metadata, matching the Python `meshcall.otel` spans and metrics, so a trace continues across languages and through the Router.
 
 ## Documentation

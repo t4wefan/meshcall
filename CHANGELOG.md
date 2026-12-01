@@ -36,6 +36,11 @@ matching `meshcall-go/vX.Y.Z` tag.
   `unauthenticated` and `details.reason = "pairing_unknown"` (keeping a
   uniform message) instead of generic `e2e_handshake_failed`, and all client
   runtimes preserve it without retrying.
+- **Browser serving in `meshcall/web`** (Closes #83). `meshcall/web` now
+  re-exports `@service` / `@method` / `zod` and adds `mesh.mount(...)` and
+  `mesh.startServing()` (`WebMeshCallServer`) over `ws://` / `wss://` with zero
+  Node imports, so browsers and edge runtimes can register as Router instances
+  and serve unary, streaming, duplex, tunnel, and E2E calls.
 
 ### Changed
 

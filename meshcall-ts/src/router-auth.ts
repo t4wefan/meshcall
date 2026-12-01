@@ -1,8 +1,10 @@
 import type { CallOptions } from "./client.js";
-import { normalizeServiceName } from "./contract.js";
-import type { BalanceKind, StreamKind } from "./protocol.js";
+import { normalizeServiceName } from "./contract-core.js";
+import { TOKEN_PRINCIPAL_KEY, type BalanceKind, type StreamKind } from "./protocol.js";
 import type { MeshCallRpc } from "./rpc.js";
 import type { TunnelInfo } from "./tunnel.js";
+
+export { TOKEN_PRINCIPAL_KEY };
 
 export type RouterCredentials =
   | { readonly username: string; readonly password: string; readonly token?: never }
@@ -50,8 +52,6 @@ export function normalizeScopeService(service: string): string {
     return service;
   }
 }
-
-export const TOKEN_PRINCIPAL_KEY = "meshcall-token-principal";
 
 export interface IssuedToken {
   readonly token: string;

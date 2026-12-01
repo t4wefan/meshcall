@@ -75,8 +75,9 @@ Swagger UI or a client generator); `GET /v1/services` is the Registry.
 `meshcall call … --http` does the same from the CLI. In a browser or edge
 runtime, pass `new Mesh(new Router("wss://…"), { token })` (or `{ tunnel }`)
 from `meshcall/web` to the generated TypeScript client: `wss://` is a
-WebSocket with every shape including duplex (credentials go in `hello`),
-`https://` the HTTP API without duplex; add `--http-cors-origin` for pages on
+WebSocket with every shape including duplex plus `mesh.mount(...)` /
+`mesh.startServing()` (credentials go in `hello`),
+`https://` the HTTP API without duplex or serving; add `--http-cors-origin` for pages on
 other origins.
 
 ## Read errors
