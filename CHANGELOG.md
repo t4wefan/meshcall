@@ -72,7 +72,10 @@ matching `meshcall-go/vX.Y.Z` tag.
   method whose request has a field named `options`, `items` or a word strict
   mode reserves (`default`, `delete`, `this`, …) no longer produces a
   duplicate or invalid parameter; the parameter gets a `Value` suffix and the
-  request still sends the field under its own name.
+  request still sends the field under its own name. Similarly, a Python
+  `client_stream` method whose request has a field named `items` (or `self` or
+  a Python keyword) renames the parameter with a `_value` suffix instead of
+  colliding with `items: AsyncIterable[...]` (Part of #83).
 - TypeScript: a unary or client-stream call whose signal aborted or whose
   local deadline passed while its `call.open` frame was still being written
   (a busy socket) left an unhandled promise rejection, which takes down

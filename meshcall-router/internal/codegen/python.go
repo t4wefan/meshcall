@@ -230,12 +230,40 @@ func pyDocstringLines(text *string, indent string) []string {
 	return append(lines, indent+`"""`)
 }
 
+// pyParameterNames maps each request parameter to its local name in the
+// generated method, in m.Parameters order.
+func pyParameterNames(m *contract.Method) []string {
+	taken := map[string]bool{"self": true}
+	if m.Stream == "client_stream" {
+		taken["items"] = true
+	}
+	for _, field := range m.Parameters {
+		taken[field] = true
+	}
+	names := make([]string, len(m.Parameters))
+	for i, field := range m.Parameters {
+		name := field
+		if field == "self" || pyKeywords[field] || (m.Stream == "client_stream" && field == "items") {
+			base := field + "_value"
+			name = base
+			for n := 2; taken[name]; n++ {
+				name = base + itoa(n)
+			}
+			taken[name] = true
+		}
+		names[i] = name
+	}
+	return names
+}
+
 func pyParameters(m *contract.Method, registry *typeRegistry) []string {
 	properties := m.Request.Schema.Obj("properties")
 	required := stringSet(m.Request.Schema.Strings("required"))
 	defNames := registry.DefinitionNames(m.Request)
+	locals := pyParameterNames(m)
 	var params []string
-	for _, field := range m.Parameters {
+	for i, field := range m.Parameters {
+		local := locals[i]
 		prop := properties.Obj(field)
 		if prop == nil {
 			panic(genError("Request parameter " + pyStringRepr(field) + " is missing from " + m.Request.Qualname))
@@ -243,11 +271,11 @@ func pyParameters(m *contract.Method, registry *typeRegistry) []string {
 		t := pyType(prop, defNames)
 		switch {
 		case required[field] || m.Stream == "client_stream":
-			params = append(params, field+": "+t)
+			params = append(params, local+": "+t)
 		case prop.Has("default"):
-			params = append(params, field+": "+t+" = "+pyRepr(prop.Values["default"]))
+			params = append(params, local+": "+t+" = "+pyRepr(prop.Values["default"]))
 		default:
-			params = append(params, field+": "+t+" | None = None")
+			params = append(params, local+": "+t+" | None = None")
 		}
 	}
 	return params
@@ -257,9 +285,15 @@ func pyRequestLines(m *contract.Method, requestName string) []string {
 	if len(m.Parameters) == 0 {
 		return []string{"        request = " + requestName + "()"}
 	}
+	locals := pyParameterNames(m)
 	lines := []string{"        request = " + requestName + "("}
-	for _, field := range m.Parameters {
-		lines = append(lines, "            "+field+"="+field+",")
+	for i, field := range m.Parameters {
+		local := locals[i]
+		if pyFieldName(field) != field {
+			lines = append(lines, "            **{"+pyStringRepr(field)+": "+local+"},")
+		} else {
+			lines = append(lines, "            "+field+"="+local+",")
+		}
 	}
 	return append(lines, "        )")
 }
