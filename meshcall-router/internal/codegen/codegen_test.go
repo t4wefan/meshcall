@@ -273,3 +273,93 @@ func TestPythonClientStreamItemsClash(t *testing.T) {
 		}
 	}
 }
+
+func TestPythonOptionalFieldsOmittedWhenNone(t *testing.T) {
+	doc, err := contract.Load(filepath.Join("testdata", "optional-params", "contract.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := doc.Select("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := RenderPythonClient(service, PythonOptions{})
+	for _, want := range []string{
+		"    async def list(\n        self,\n        all: bool | None,\n        limit: int | None,\n        cwd: str,\n    ) -> Total:",
+		"        _request_data: dict[str, object] = {\n            'cwd': cwd,\n        }",
+		"        if all is not None:\n            _request_data['all'] = all",
+		"        if limit is not None:\n            _request_data['limit'] = limit",
+		"        request = ListRequest.model_validate(_request_data)",
+		"    async def upload(\n        self,\n        path: str,\n        size: int | None,\n        overwrite: bool | None,\n        items: AsyncIterable[Chunk],\n    ) -> Total:",
+		"        _request_data: dict[str, object] = {\n            'path': path,\n        }",
+		"        if size is not None:\n            _request_data['size'] = size",
+		"        if overwrite is not None:\n            _request_data['overwrite'] = overwrite",
+		"        request = UploadRequest.model_validate(_request_data)",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("optional-params Python missing %q\n---\n%s", want, got)
+		}
+	}
+
+	nullableContract := `{
+  "protocol": "meshcall/1",
+  "services": [
+    {
+      "name": "test.v1.Search",
+      "source_qualname": "Search",
+      "methods": [
+        {
+          "name": "query",
+          "stream": "unary",
+          "parameters": ["cursor", "note"],
+          "request": {
+            "qualname": "QueryRequest",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "cursor": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                "note": {"type": "string"}
+              },
+              "required": ["cursor"]
+            }
+          },
+          "response": {
+            "qualname": "QueryResult",
+            "schema": {
+              "type": "object",
+              "properties": {"ok": {"type": "boolean"}},
+              "required": ["ok"]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}`
+	path := filepath.Join(t.TempDir(), "contract.json")
+	if err := os.WriteFile(path, []byte(nullableContract), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nullableDoc, err := contract.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nullableSvc, err := nullableDoc.Select("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotNullable := RenderPythonClient(nullableSvc, PythonOptions{})
+	if strings.Contains(gotNullable, "| None | None") {
+		t.Errorf("generated Python doubled | None:\n%s", gotNullable)
+	}
+	for _, want := range []string{
+		"        cursor: str | None,\n        note: str | None = None,",
+		"        _request_data: dict[str, object] = {\n            'cursor': cursor,\n        }",
+		"        if note is not None:\n            _request_data['note'] = note",
+		"        request = QueryRequest.model_validate(_request_data)",
+	} {
+		if !strings.Contains(gotNullable, want) {
+			t.Errorf("nullable Python missing %q\n---\n%s", want, gotNullable)
+		}
+	}
+}

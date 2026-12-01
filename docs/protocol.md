@@ -994,6 +994,18 @@ and tooling rely on `violations` to point at the offending parameter; the
 runtime exposes a typed subclass per code (`InvalidArgumentError`,
 `DeadlineExceededError`, …) so callers never compare code strings.
 
+**Optional vs. nullable fields.** Across languages, optional fields (absent from
+`required`) and nullable fields have distinct wire semantics:
+
+- **Optional fields**: clients omit unset optional fields on the wire rather
+  than sending `null`; servers treat both an absent key and `null` for an
+  optional non-nullable input field as unset (applying any schema default).
+- **Required nullable fields** (present in `required` and allowing `null`):
+  always sent on the wire (as `null` when null) and preserved as `null` by
+  servers.
+- **Required non-nullable fields**: must be present and non-null (`null` is
+  rejected with `invalid_argument`).
+
 ## HTTP calls
 
 A Router also accepts calls as plain HTTP requests on the same listener, so
