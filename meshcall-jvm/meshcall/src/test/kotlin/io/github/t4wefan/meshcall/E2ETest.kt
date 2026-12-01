@@ -161,12 +161,33 @@ class E2ETest {
         }
         assertEquals("e2e_handshake_failed", refused.reason)
         assertEquals(false, refused.retryable)
-        // Anything else (a Router error, a message 2 from another key) is the client's own refusal.
-        val other = assertFailsWith<UnauthenticatedException> {
+        // Router/transport errors preserve their code, retryability, and stage="e2e_handshake".
+        val other = assertFailsWith<DeadlineExceededException> {
             client.finish(Frame.CallError("h1", ErrorPayload("deadline_exceeded", "late")))
         }
-        assertEquals("e2e_handshake_failed", other.reason)
-        assertEquals("client", other.source)
+        assertEquals(false, other.retryable)
+        assertEquals("e2e_handshake", (other.details?.get("stage") as? JsonPrimitive)?.content)
+        val offline = assertFailsWith<UnavailableException> {
+            client.finish(
+                Frame.CallError(
+                    "h1",
+                    ErrorPayload(
+                        "unavailable",
+                        "instance offline",
+                        retryable = true,
+                        details = buildJsonObject {
+                            put("source", JsonPrimitive("router"))
+                            put("reason", JsonPrimitive("instance_offline"))
+                        },
+                    ),
+                ),
+            )
+        }
+        assertEquals(true, offline.retryable)
+        assertEquals("instance_offline", offline.reason)
+        assertEquals("router", offline.source)
+        assertEquals("e2e_handshake", (offline.details?.get("stage") as? JsonPrimitive)?.content)
+        // A message 2 from another key is the client's own refusal.
         val forged = assertFailsWith<UnauthenticatedException> {
             client.finish(Frame.CallResult("h1", buildJsonObject { put("message", JsonPrimitive(b64encode(ByteArray(48)))) }))
         }
