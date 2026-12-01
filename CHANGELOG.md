@@ -10,7 +10,56 @@ matching `meshcall-go/vX.Y.Z` tag.
 
 ## [Unreleased]
 
+### Fixed
+
+- TypeScript: a unary or client-stream call whose signal aborted or whose
+  local deadline passed while its `call.open` frame was still being written
+  (a busy socket) left an unhandled promise rejection, which takes down
+  processes that exit on those. The caller still receives the same error.
+
+## [0.4.0] - 2026-11-21
+
 ### Added
+
+- **Temporary token `principal` propagation**: `AuthService/issue_token` now
+  accepts an optional issuer-chosen `principal` (at most 512 UTF-8 bytes),
+  reported by `issue_token`, `list_tokens` and `whoami`. For every call routed
+  from that token (WebSocket and HTTP alike), the Router strips any
+  caller-supplied `meshcall-token-*` metadata (case-insensitively), injects
+  `meshcall-token-principal`, and scopes idempotent unary deduplication by
+  token principal. Server runtimes expose it on the call context on Router
+  connections only (`ctx.token_principal` in Python, `ctx.tokenPrincipal` in
+  TypeScript, `ctx.TokenPrincipal` in Go). In Go, `AuthClient.IssueToken` now
+  takes `IssueTokenRequest{Scopes, TTLSeconds, Principal}` (matching
+  `TunnelsClient.Open`).
+
+- **Swift client runtime** (`meshcall-swift/`, a Swift package for iOS 16 and
+  macOS 13). `Mesh(Router(…))` or `Mesh(tunnel: grant)` calls services through
+  the Router in every shape: `unary`, `serverStream` (an `AsyncSequence` whose
+  credit follows consumption), `clientStream` and `duplex`, with timeouts,
+  cancellation, metadata, retries, interceptors, reconnects and end-to-end
+  sealed tunnels (`TunnelGrant` with `e2e_key`). `checkConnection(timeout:)`
+  drops a connection the system cut while the app was suspended. Client only.
+- **`meshcall generate --language swift`**: one file of `Codable` types and an
+  async client. The single-file generators now share a target registry and a
+  language-neutral client model (`internal/codegen`), so the next language
+  (Kotlin) adds one file.
+- **Client conformance** (`meshcall-conformance env`,
+  `meshcall-router/conformance/CLIENTS.md`): a Router, a proxy that can stall
+  or cut connections, and any runtime's fixture, driven over stdin, plus 34
+  client scenarios each client runtime must cover or skip with a reason.
+- `demo/ts2swift`: a TypeScript service called through a generated Swift client.
+- **JVM client runtime** (`meshcall-jvm/`, Kotlin, callable from Java; Android
+  API 24+ and any JVM, Java 11 bytecode). `Mesh(Router(…))` calls services in
+  every shape: `suspend` unary and client-stream calls, cold `Flow` server
+  streams whose credit follows collection, and `DuplexCall`, with the same
+  timeouts, cancellation, metadata, retries, interceptors, reconnects,
+  `checkConnection()` for apps returning to the foreground, and end-to-end
+  sealed tunnels. Java callers get `CompletableFuture`s and `StreamObserver`s.
+  Apps need Kotlin 2.1 or later; no R8 rules are needed. Client only.
+- **`meshcall generate --language kotlin`**: one file of kotlinx.serialization
+  classes and a client with suspend / `Flow` methods plus `…Async` variants for
+  Java. The client conformance suite covers the JVM runtime (34 of 34).
 
 - **Tunnels: instance-scoped connections through the Router** (#63). A trusted
   issuer (an account or API key with `meshcall.router.v1.TunnelService/*`)
@@ -58,6 +107,28 @@ matching `meshcall-go/vX.Y.Z` tag.
   Python needs the new `meshcall[e2e]` extra (`cryptography`); TypeScript
   uses WebCrypto; Go the standard library. The conformance suite checks it
   against every runtime with its own Noise implementation.
+- **Clients that authenticate themselves on end-to-end tunnels**, so an
+  instance can refuse every client it does not know even when the Router lets
+  it through. A client with a key of its own (`E2EIdentity`:
+  `Mesh(..., e2e_identity=…)`, `{ e2eIdentity }`, Go `WithE2EIdentity`, and
+  in Swift and the JVM next to the tunnel grant) handshakes with
+  `Noise_IK_25519_AESGCM_SHA256`; the instance asks `authorize_e2e_peer`
+  (`authorizeE2EPeer`, `WithAuthorizeE2EPeer`) whether it knows the key. A new
+  client pairs once with `Noise_IKpsk2_25519_AESGCM_SHA256` and a one-time
+  pairing id and PSK the device's owner shows out of band
+  (`generate_e2e_psk()`, looked up with `e2e_pairing_psk`): the session waits
+  until the client proves the PSK, and only then is the hook asked with the
+  `pairing_id`, so seeing the pairing on the wire is not enough to pair or
+  to spend it; later handshakes, reconnects included, use IK. The prologue of
+  both also binds the instance id. Handlers see `ctx.e2e` (`protocol`,
+  `session`, `peer_key`, `pairing_id`). `require_e2e_peer=True` at mount
+  (`requireE2EPeer`, `WithRequireE2EPeer()`) serves those services only to
+  authenticated clients and refuses everything else, tunnelled or not, with
+  the new reason `e2e_peer_required`. A client may pin the instance's key
+  itself instead of taking the issuer's copy. Every refused handshake reads
+  the same (`e2e_handshake_failed`). NK stays as it was for clients without
+  a key. New test vectors (`noise_ik…`, `noise_ikpsk2…`, `e2e_handshakes.json`)
+  and conformance scenarios cover every runtime.
 - **Instance-bound registration credentials**: `instance_ids` on accounts, API
   keys and token scopes (`RouterScope(instance_ids=[…])`) restricts the ids a
   credential may register under.
@@ -163,10 +234,6 @@ matching `meshcall-go/vX.Y.Z` tag.
   "Connection was lost".
 - `meshcall --tunnel … call` reports the Router's `tunnel_scope` for a method
   outside the tunnel instead of its own `method_not_found`.
-- TypeScript: a unary or client-stream call whose signal aborted or whose
-  local deadline passed while its `call.open` frame was still being written
-  (a busy socket) left an unhandled promise rejection, which takes down
-  processes that exit on those. The caller still receives the same error.
 
 ## [0.3.0] - 2026-10-18
 
@@ -462,7 +529,8 @@ runtimes, the standalone Go Router, and the unified `meshcall` CLI.
   - `meshcall-conformance` runner in Go with reference fixtures for Python and
     TypeScript.
 
-[Unreleased]: https://github.com/t4wefan/meshcall/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/t4wefan/meshcall/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/t4wefan/meshcall/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/t4wefan/meshcall/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/t4wefan/meshcall/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/t4wefan/meshcall/compare/v0.1.0...v0.2.0

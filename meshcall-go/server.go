@@ -49,6 +49,12 @@ type ServerOptions struct {
 	// E2EPrivateKey (base64url X25519) lets the instance accept end-to-end
 	// sealed tunnels whose issuer pinned its public key.
 	E2EPrivateKey string
+	// AuthorizeE2EPeer decides which authenticated end-to-end clients the
+	// instance accepts (see WithAuthorizeE2EPeer); nil accepts any key.
+	AuthorizeE2EPeer func(context.Context, E2EPeer) bool
+	// E2EPairingPSK looks up a pairing's PSK by its id (see
+	// WithE2EPairingPSK); nil pairs no client.
+	E2EPairingPSK func(context.Context, string) (string, bool)
 }
 
 // Server runs services in Router mode (ConnectRouter) or direct mode (Listen).
@@ -99,11 +105,24 @@ func NewServer(opts ServerOptions) (*Server, error) {
 		opts.MaxFrameSize = DefaultMaxFrameSize
 	}
 	for _, policy := range opts.TunnelPolicies {
-		if policy != nil && policy.RequireE2E && opts.E2EPrivateKey == "" {
+		if policy == nil {
+			continue
+		}
+		if policy.RequireE2E && opts.E2EPrivateKey == "" {
 			return nil, errors.New("meshcall: WithRequireE2E needs WithE2EPrivateKey")
+		}
+		if policy.RequireE2EPeer && opts.E2EPrivateKey == "" {
+			return nil, errors.New("meshcall: WithRequireE2EPeer needs WithE2EPrivateKey")
+		}
+		if policy.RequireE2EPeer && opts.AuthorizeE2EPeer == nil {
+			// Otherwise any client key would do: the Router alone would decide.
+			return nil, errors.New("meshcall: WithRequireE2EPeer needs WithAuthorizeE2EPeer")
 		}
 	}
 	tunnels := newTunnelHost(opts.TunnelPolicies)
+	tunnels.instanceID = opts.InstanceID
+	tunnels.authorize = opts.AuthorizeE2EPeer
+	tunnels.pairingPSK = opts.E2EPairingPSK
 	if opts.E2EPrivateKey != "" {
 		key, err := parsePrivateKey(opts.E2EPrivateKey)
 		if err != nil {
@@ -155,10 +174,12 @@ func (s *Server) registrations() []registration {
 // --- Router mode -----------------------------------------------------------
 
 type routerLink struct {
-	endpoint endpoint
-	conn     *conn // set only while registered
-	session  *session
-	refused  bool // the Router refused the credentials; no more attempts
+	configured endpoint
+	endpoint   endpoint
+	discovered []endpoint
+	conn       *conn // set only while registered
+	session    *session
+	refused    bool // the Router refused the credentials; no more attempts
 }
 
 // ConnectRouter registers with one or more Routers (ws://, unix://, pipe://)
@@ -174,7 +195,7 @@ func (s *Server) ConnectRouter(ctx context.Context, urls ...string) error {
 		if err != nil {
 			return err
 		}
-		links = append(links, &routerLink{endpoint: e})
+		links = append(links, &routerLink{configured: e, endpoint: e})
 	}
 	s.mu.Lock()
 	s.links = append(s.links, links...)
@@ -205,11 +226,15 @@ func (s *Server) ConnectRouter(ctx context.Context, urls ...string) error {
 }
 
 func (s *Server) register(ctx context.Context, link *routerLink) error {
+	return s.registerEndpoint(ctx, link, link.endpoint)
+}
+
+func (s *Server) registerEndpoint(ctx context.Context, link *routerLink, ep endpoint) error {
 	header := http.Header{}
 	if s.opts.Authorization != "" {
 		header.Set("Authorization", s.opts.Authorization)
 	}
-	c, err := link.endpoint.connect(ctx, header, s.opts.MaxFrameSize)
+	c, err := ep.connect(ctx, header, s.opts.MaxFrameSize)
 	if err != nil {
 		return err
 	}
@@ -245,9 +270,12 @@ func (s *Server) register(ctx context.Context, link *routerLink) error {
 		s.mu.Unlock()
 		return fail(errors.New("meshcall: server is stopping"))
 	}
-	link.conn, link.session = c, sess
+	link.endpoint, link.conn, link.session = ep, c, sess
 	s.mu.Unlock()
 	go c.keepAlive(s.opts.PingInterval, s.opts.PingTimeout)
+	if isWSURL(ep.text) {
+		go s.refreshEndpointsLoop(link, sess, ep.text)
+	}
 	return nil
 }
 
@@ -329,11 +357,27 @@ func (s *Server) supervise(link *routerLink, startDown bool) {
 			case <-s.ctx.Done():
 				return
 			}
-			ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
-			err := s.register(ctx, link)
-			cancel()
+			s.mu.Lock()
+			discovered := link.discovered
+			configured := link.configured
+			activeURL := link.endpoint.text
+			s.mu.Unlock()
+			candidates := buildFailoverCandidates(discovered, []endpoint{configured}, 0, activeURL)
+			var err error
+			for _, ep := range candidates {
+				ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+				err = s.registerEndpoint(ctx, link, ep)
+				cancel()
+				if err == nil {
+					s.logger.Info("Router connection restored", "router", ep.text)
+					break
+				}
+				if refusal := credentialRefusal(err); refusal != nil {
+					s.refuseLink(link, refusal)
+					return
+				}
+			}
 			if err == nil {
-				s.logger.Info("Router connection restored", "router", link.endpoint.text)
 				break
 			}
 			s.mu.Lock()
@@ -342,11 +386,7 @@ func (s *Server) supervise(link *routerLink, startDown bool) {
 			if stopping {
 				return
 			}
-			if refusal := credentialRefusal(err); refusal != nil {
-				s.refuseLink(link, refusal)
-				return
-			}
-			s.logger.Warn("Router re-registration failed", "router", link.endpoint.text, "error", err)
+			s.logger.Warn("Router re-registration failed", "router", activeURL, "error", err)
 		}
 	}
 }
@@ -535,15 +575,16 @@ type session struct {
 	server *Server
 	// fromRouter: only a Router offers tunnels and sets tunnel metadata, so
 	// a direct caller can do neither.
-	fromRouter bool
-	conn       *conn
-	mu         sync.Mutex
-	calls      map[string]*serverCall
-	drainAcks  []chan struct{}
+	fromRouter    bool
+	conn          *conn
+	mu            sync.Mutex
+	calls         map[string]*serverCall
+	internalCalls map[string]chan frame
+	drainAcks     []chan struct{}
 }
 
 func (s *Server) newSession(c *conn) *session {
-	sess := &session{server: s, conn: c, calls: map[string]*serverCall{}}
+	sess := &session{server: s, conn: c, calls: map[string]*serverCall{}, internalCalls: map[string]chan frame{}}
 	s.mu.Lock()
 	s.sessions[sess] = struct{}{}
 	s.mu.Unlock()
@@ -604,6 +645,19 @@ func (sess *session) handle(f frame) {
 			return
 		}
 		sess.open(f)
+	case "call.result", "call.error":
+		sess.mu.Lock()
+		ch := sess.internalCalls[f.CallID]
+		if ch != nil {
+			delete(sess.internalCalls, f.CallID)
+		}
+		sess.mu.Unlock()
+		if ch != nil {
+			select {
+			case ch <- f:
+			default:
+			}
+		}
 	case "call.cancel", "stream.item", "stream.end", "stream.window":
 		sess.mu.Lock()
 		call := sess.calls[f.CallID]
@@ -614,8 +668,89 @@ func (sess *session) handle(f frame) {
 	}
 }
 
+func (s *Server) callInternal(ctx context.Context, sess *session, service, method string, payload json.RawMessage) (frame, error) {
+	id := randomID()
+	ch := make(chan frame, 1)
+	sess.mu.Lock()
+	sess.internalCalls[id] = ch
+	sess.mu.Unlock()
+	defer func() {
+		sess.mu.Lock()
+		delete(sess.internalCalls, id)
+		sess.mu.Unlock()
+	}()
+	timeoutMS := int64(5000)
+	if err := sess.conn.send(frame{Kind: "call.open", CallID: id, Service: service, Method: method, Payload: payload, TimeoutMS: &timeoutMS}); err != nil {
+		return frame{}, err
+	}
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case f := <-ch:
+		return f, nil
+	case <-sess.conn.closed:
+		return frame{}, sess.conn.lost()
+	case <-ctx.Done():
+		return frame{}, ctx.Err()
+	case <-s.ctx.Done():
+		return frame{}, s.ctx.Err()
+	case <-timer.C:
+		return frame{}, detailed(CodeDeadlineExceeded, "Endpoints request timed out", "client", "", true)
+	}
+}
+
+func (s *Server) refreshEndpointsLoop(link *routerLink, sess *session, activeURL string) {
+	for {
+		f, err := s.callInternal(sess.conn.ctx, sess, routerEndpointsService, "list", json.RawMessage("{}"))
+		if err != nil {
+			return
+		}
+		if f.Kind == "call.error" {
+			if f.Error != nil && f.Error.Code == CodeMethodNotFound {
+				return
+			}
+			select {
+			case <-sess.conn.closed:
+				return
+			case <-s.ctx.Done():
+				return
+			case <-time.After(5 * time.Second):
+				continue
+			}
+		}
+		others, refreshAfter, ok := filterDiscoveredEndpoints(activeURL, f.Payload)
+		if ok {
+			s.mu.Lock()
+			if link.session == sess {
+				link.discovered = others
+			}
+			s.mu.Unlock()
+		} else {
+			refreshAfter = 60 * time.Second
+		}
+		timer := time.NewTimer(refreshAfter)
+		select {
+		case <-sess.conn.closed:
+			timer.Stop()
+			return
+		case <-s.ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
 func (sess *session) tunnelCall(f frame) {
-	result, err := sess.server.tunnels.handle(sess.server.ctx, f.Method, f.Payload, f.Metadata)
+	// Hooks the call runs (offers, client authorization, pairings) see the
+	// call's own deadline; this runs off the receive loop.
+	ctx := sess.server.ctx
+	if f.TimeoutMS != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(*f.TimeoutMS)*time.Millisecond)
+		defer cancel()
+	}
+	result, err := sess.server.tunnels.handle(ctx, f.Method, f.Payload, f.Metadata)
 	if err != nil {
 		sess.server.logger.Warn("tunnel request failed", "method", f.Method, "error", err)
 		e, ok := AsError(err)
@@ -661,6 +796,12 @@ func (sess *session) open(f frame) {
 		sess.reject(f, &Error{Code: CodeMethodNotFound, Message: "Unknown method " + f.Service + "." + f.Method})
 		return
 	}
+	// Checked here, whatever the Router allowed: not through a plain tunnel,
+	// an NK session, or without a tunnel at all.
+	if s.tunnels.requiresPeer(f.Service) && (sealed == nil || sealed.session.peerKey == "") {
+		sess.reject(f, detailed(CodePermissionDenied, f.Service+" serves authenticated end-to-end clients only", "server", "e2e_peer_required", false))
+		return
+	}
 	// Targeting, applied the way the Router does (docs/protocol.md → Targeted calls).
 	switch {
 	case f.InstanceID != "" && f.InstanceID != s.opts.InstanceID:
@@ -677,6 +818,10 @@ func (sess *session) open(f frame) {
 	}
 	call := newServerCall(sess, f, m)
 	call.e2e = sealed
+	if sealed != nil {
+		peer := sealed.session.peer(call.ctx.Tunnel)
+		call.ctx.E2E = &peer
+	}
 	sess.mu.Lock()
 	sess.calls[f.CallID] = call
 	sess.mu.Unlock()
@@ -778,6 +923,12 @@ func newServerCall(sess *session, f frame, m *method) *serverCall {
 				return sess.server.tunnels.lookup(metadata)
 			}
 			return nil
+		}(),
+		TokenPrincipal: func() string {
+			if sess.fromRouter {
+				return metadata[tokenPrincipalKey]
+			}
+			return ""
 		}(),
 		Logger: sess.server.logger.With("service", f.Service, "method", f.Method, "call_id", f.CallID),
 	}

@@ -35,6 +35,9 @@ type User struct {
 	expires     time.Time
 	tokenID     string
 	tokenDigest [32]byte
+	// principal is an optional issuer-chosen caller identity for a temporary
+	// token, injected by the Router as meshcall-token-principal on routed calls.
+	principal string
 	// connections counts the live connections (and HTTP requests) on a
 	// token, so an expired token holding some is kept for revoke_token.
 	connections int
@@ -72,10 +75,21 @@ type APIKey struct {
 	InstanceIDs []string `json:"instance_ids,omitempty"`
 }
 
-const apiKeyPrefix = "mk_"
+const (
+	apiKeyPrefix = "mk_"
+	tokenPrefix  = "mt_"
+)
 
 // mayIssueTokens: tokens, API keys and anonymous callers cannot delegate.
 func (u *User) mayIssueTokens() bool { return u != nil && u.kind == identityAccount }
+
+// tokenPrincipal returns the issuer-chosen principal of a temporary token, or "".
+func (u *User) tokenPrincipal() string {
+	if u == nil || u.kind != identityToken {
+		return ""
+	}
+	return u.principal
+}
 
 // Accounts are immutable after startup; temporary tokens are synchronized separately.
 type Auth struct {
@@ -90,14 +104,24 @@ type Auth struct {
 	tokenDigests map[[32]byte]string
 	verified     map[[32]byte]verifiedBasic // successful Basic checks, a cache
 	// Token limits, set by the Router (Config.TokenMaxTTL, MaxTokens).
-	tokenMaxTTL time.Duration
-	maxTokens   int
+	tokenMaxTTL    time.Duration
+	maxTokens      int
+	clusterManaged bool
 }
 
 func (a *Auth) setTokenLimits(maxTTL time.Duration, maxTokens int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.tokenMaxTTL, a.maxTokens = maxTTL, maxTokens
+}
+
+func (a *Auth) setClusterManaged(enabled bool) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.clusterManaged = enabled
+	a.mu.Unlock()
 }
 
 type apiKeyEntry struct {

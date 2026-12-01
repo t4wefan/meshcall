@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import time
 import uuid
 from collections.abc import Sequence
@@ -28,13 +27,22 @@ from meshcall.drivers.local import (
     pipe_serve,
 )
 from meshcall.e2e import (
-    NKInitiator,
+    CONFIRM_TIMEOUT_MS,
+    IK,
+    IKPSK2,
+    NK,
+    E2EIdentity,
+    Handshake,
     Session,
     b64decode,
     b64encode,
+    confirm_ad,
     handshake_failed,
     is_e2e_credential,
+    load_private_key,
     load_public_key,
+    peer_prologue,
+    psk_bytes,
     tunnel_prologue,
 )
 from meshcall.errors import (
@@ -57,11 +65,16 @@ from meshcall.protocol import (
 from meshcall.router_auth import RouterCredentials
 from meshcall.transport import (
     DEFAULT_MAX_FRAME_SIZE,
+    ENDPOINTS_SERVICE,
     FrameConnection,
     PeerClosedError,
+    build_failover_uris,
+    filter_discovered_endpoints,
     handshake_error,
+    is_ws_uri,
 )
 from meshcall.tunnel import TUNNEL_CAPABILITY, TUNNEL_HOST_SERVICE
+from meshcall.worker import cancel_and_wait
 
 if TYPE_CHECKING:
     from meshcall.server import ServerRuntime
@@ -103,9 +116,16 @@ class WebSocketClientDriver(ClientDriver):
         ping_interval: float | None = DEFAULT_PING_INTERVAL,
         ping_timeout: float = DEFAULT_PING_TIMEOUT,
         e2e_key: str | None = None,
+        e2e_identity: E2EIdentity | None = None,
     ) -> None:
         #: Pinned instance public key: handshake on every connection and seal.
         self.e2e_key = e2e_key
+        #: This client's own key: it authenticates itself (IK / IKpsk2).
+        self.e2e_identity = e2e_identity
+        # Set once the instance confirmed the pairing: later handshakes use IK.
+        self._paired = False
+        if e2e_identity is not None and e2e_key is None:
+            raise ValueError("e2e_identity needs the instance's e2e_key")
         bearer = auth.token if auth is not None else None
         if bearer is not None and is_e2e_credential(bearer) and e2e_key is None:
             raise ValueError(
@@ -124,6 +144,8 @@ class WebSocketClientDriver(ClientDriver):
             raise ValueError("uri list must not be empty")
         self.uri = self.uris[0] if self.uris else None
         self._cursor = 0
+        self._active_uri: str | None = None
+        self._discovered_other: tuple[str, ...] = ()
         self.peer_id = peer_id or uuid.uuid4().hex
         self.max_frame_size = max_frame_size
         self.auth = auth
@@ -134,7 +156,15 @@ class WebSocketClientDriver(ClientDriver):
     @property
     def endpoint(self) -> str | None:
         """The URI of the current (or most recently used) connection."""
+        if self._active_uri is not None:
+            return self._active_uri
         return self.uris[self._cursor % len(self.uris)] if self.uris else None
+
+    def update_discovered_endpoints(
+        self, active_uri: str, other_uris: tuple[str, ...]
+    ) -> None:
+        if self._active_uri == active_uri:
+            self._discovered_other = other_uris
 
     async def connect(self) -> FrameConnection:
         if self._connection is not None:
@@ -142,16 +172,25 @@ class WebSocketClientDriver(ClientDriver):
         if not self.uris:  # a Unix socket or a named pipe
             self._connection = await self._connect_one(None)
             return self._connection
-        # One pass over the endpoints, starting from the last good one.
+        if self._discovered_other:
+            candidates = build_failover_uris(
+                self._discovered_other, self.uris, self._cursor, self._active_uri
+            )
+        else:
+            candidates = [
+                self.uris[(self._cursor + offset) % len(self.uris)]
+                for offset in range(len(self.uris))
+            ]
         last: BaseException | None = None
-        for offset in range(len(self.uris)):
-            index = (self._cursor + offset) % len(self.uris)
+        for uri in candidates:
             try:
-                connection = await self._connect_one(self.uris[index])
+                connection = await self._connect_one(uri)
             except (OSError, ConnectionError, MeshCallError) as exc:
                 last = exc
                 continue
-            self._cursor = index
+            self._active_uri = uri
+            if uri in self.uris:
+                self._cursor = self.uris.index(uri)
             self._connection = connection
             return connection
         assert last is not None
@@ -180,10 +219,7 @@ class WebSocketClientDriver(ClientDriver):
             if response.protocol != PROTOCOL_VERSION:
                 raise ProtocolError(f"Unsupported protocol: {response.protocol}")
             if self.e2e_key is not None:
-                assert self.auth is not None and self.auth.token is not None
-                connection.e2e = await _e2e_handshake(
-                    connection, self.e2e_key, tunnel_prologue(self.auth.token)
-                )
+                connection.e2e = await self._e2e_handshake(connection)
         except PeerClosedError as exc:
             await connection.close()
             raise exc.error from exc
@@ -191,6 +227,53 @@ class WebSocketClientDriver(ClientDriver):
             await connection.close()
             raise
         return connection
+
+    async def _e2e_handshake(self, connection: FrameConnection) -> Session:
+        """Noise with the pinned instance key, bound to this tunnel's
+        credential, before any call; never falls back to plain calls or to a
+        weaker handshake (docs/protocol.md → End-to-end encryption)."""
+        assert self.e2e_key is not None
+        assert self.auth is not None and self.auth.token is not None
+        identity = self.e2e_identity
+        pairing = (
+            identity.pairing if identity is not None and not self._paired else None
+        )
+        if identity is None:
+            protocol, prologue = NK, tunnel_prologue(self.auth.token)
+        else:
+            protocol = IKPSK2 if pairing is not None else IK
+            prologue = peer_prologue(self.auth.token, identity.instance_id)
+        handshake = Handshake(
+            protocol,
+            initiator=True,
+            prologue=prologue,
+            s=load_private_key(identity.private_key) if identity is not None else None,
+            rs=load_public_key(self.e2e_key),
+            psk=psk_bytes(pairing.psk) if pairing is not None else None,
+        )
+        request: dict[str, Any] = {"message": b64encode(handshake.write_message())}
+        if protocol != NK:
+            request["protocol"] = protocol
+        if pairing is not None:
+            request["pairing_id"] = pairing.id
+        answer = await _tunnel_host_call(connection, request, 10_000)
+        try:
+            handshake.read_message(b64decode(str(answer.get("message", ""))))
+        except Exception as exc:
+            raise handshake_failed(
+                "message 2 is not from the pinned instance key", "client"
+            ) from exc
+        session = handshake.split()
+        if pairing is not None:
+            # Prove the PSK; the instance accepts this client only then.
+            confirm = session.seal(b"{}", confirm_ad(session.id))
+            await _tunnel_host_call(
+                connection,
+                {"session": session.id, "confirm": confirm},
+                CONFIRM_TIMEOUT_MS,
+            )
+            self._paired = True
+        return session
 
     async def close(self) -> None:
         if self._connection is not None:
@@ -454,13 +537,16 @@ class _RouterLink:
         self, driver: WebSocketRouterServerDriver, endpoint: str | None
     ) -> None:
         self.driver = driver
+        self.configured_endpoint = endpoint
         self.endpoint = endpoint
         self.connection: FrameConnection | None = None
         self.task: asyncio.Task[None] | None = None
+        self._endpoints_task: asyncio.Task[None] | None = None
+        self._discovered_other: tuple[str, ...] = ()
         self.refused = False
 
     async def register(self, runtime: ServerRuntime) -> None:
-        self.connection = await self._open(runtime)
+        self.connection = await self._open(runtime, self.endpoint)
 
     def refuse(self, runtime: ServerRuntime, error: UnauthenticatedError) -> None:
         """The same credentials fail the same way again: stop reconnecting."""
@@ -473,10 +559,13 @@ class _RouterLink:
         self.refused = True
         self.driver._link_refused(error)
 
-    async def _open(self, runtime: ServerRuntime) -> FrameConnection:
+    async def _open(
+        self, runtime: ServerRuntime, uri: str | None = None
+    ) -> FrameConnection:
         driver = self.driver
+        target_uri = uri if uri is not None else self.endpoint
         websocket = await _connect_endpoint(
-            uri=self.endpoint,
+            uri=target_uri,
             unix_path=driver.unix_path,
             pipe=driver.pipe,
             max_frame_size=driver.max_frame_size,
@@ -557,20 +646,45 @@ class _RouterLink:
                 initial_failure = False
                 for delay in driver.reconnect.delays():
                     await asyncio.sleep(delay)
-                    try:
-                        self.connection = await self._open(runtime)
-                    except UnauthenticatedError as exc:
-                        self.refuse(runtime, exc)
-                        return
-                    except (OSError, ConnectionError, MeshCallError) as exc:
-                        runtime.logger.warning(  # noqa: PLE1205
-                            "Router re-registration failed for {}: {}", where, exc
-                        )
-                        continue
-                    runtime.logger.info(  # noqa: PLE1205
-                        "Router connection restored for {}", where
+                    configured = (
+                        (self.configured_endpoint,)
+                        if self.configured_endpoint is not None
+                        else ()
                     )
-                    break
+                    candidates: list[str | None]
+                    if self._discovered_other and configured:
+                        candidates = list(
+                            build_failover_uris(
+                                self._discovered_other,
+                                configured,
+                                0,
+                                self.endpoint,
+                            )
+                        )
+                    else:
+                        candidates = [self.endpoint]
+                    last_exc: Exception | None = None
+                    for candidate in candidates:
+                        try:
+                            self.connection = await self._open(runtime, candidate)
+                        except UnauthenticatedError as exc:
+                            self.refuse(runtime, exc)
+                            return
+                        except (OSError, ConnectionError, MeshCallError) as exc:
+                            last_exc = exc
+                            continue
+                        self.endpoint = candidate
+                        runtime.logger.info(  # noqa: PLE1205
+                            "Router connection restored for instance {} at {}",
+                            driver.instance_id,
+                            candidate,
+                        )
+                        break
+                    if self.connection is not None:
+                        break
+                    runtime.logger.warning(  # noqa: PLE1205
+                        "Router re-registration failed for {}: {}", where, last_exc
+                    )
                 else:
                     runtime.logger.error(  # noqa: PLE1205
                         "Giving up on Router reconnection for {}", where
@@ -578,7 +692,21 @@ class _RouterLink:
                     return
             connection = self.connection
             assert connection is not None
-            await runtime.serve_connection(connection, from_router=True)
+            endpoints_task: asyncio.Task[None] | None = None
+            if is_ws_uri(self.endpoint):
+                assert self.endpoint is not None
+                endpoints_task = asyncio.create_task(
+                    self._refresh_endpoints_loop(connection, self.endpoint),
+                    name=f"meshcall-server-endpoints-{driver.instance_id}",
+                )
+                self._endpoints_task = endpoints_task
+            try:
+                await runtime.serve_connection(connection, from_router=True)
+            finally:
+                if self._endpoints_task is endpoints_task:
+                    self._endpoints_task = None
+                if endpoints_task is not None and not endpoints_task.done():
+                    await cancel_and_wait(endpoints_task)
             if self.connection is not connection:
                 return  # stop() took the connection away
             self.connection = None
@@ -588,32 +716,53 @@ class _RouterLink:
                 self.refuse(runtime, refusal)  # the Router closed it with 4401
                 return
 
+    async def _refresh_endpoints_loop(
+        self, connection: FrameConnection, active_uri: str
+    ) -> None:
+        while self.connection is connection:
+            try:
+                response = await connection.call_router(ENDPOINTS_SERVICE, "list", {})
+            except (OSError, ConnectionError, MeshCallError, TimeoutError):
+                return
+            if isinstance(response, CallErrorFrame):
+                if response.error.code == "method_not_found":
+                    return
+                await asyncio.sleep(5.0)
+                continue
+            assert isinstance(response, CallResultFrame)
+            filtered = filter_discovered_endpoints(active_uri, response.payload)
+            if filtered is None:
+                refresh_after = 60.0
+            else:
+                others, refresh_after = filtered
+                if self.connection is connection and self.endpoint == active_uri:
+                    self._discovered_other = others
+            await asyncio.sleep(refresh_after)
+
     async def close(self) -> None:
+        endpoints_task, self._endpoints_task = self._endpoints_task, None
         connection, self.connection = self.connection, None
         task, self.task = self.task, None
+        if endpoints_task is not None:
+            await cancel_and_wait(endpoints_task)
         if connection is not None:
             await connection.close()
         if task is not None:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            await cancel_and_wait(task)
 
 
-async def _e2e_handshake(
-    connection: FrameConnection, pinned: str, prologue: bytes
-) -> Session:
-    """Noise NK with the pinned instance key, bound to this tunnel's
-    credential, before any call; never falls back to plain calls
-    (docs/protocol.md → End-to-end encryption)."""
-    initiator = NKInitiator(load_public_key(pinned), prologue=prologue)
+async def _tunnel_host_call(
+    connection: FrameConnection, payload: dict[str, Any], timeout_ms: int
+) -> dict[str, Any]:
+    """One TunnelHost/handshake call before any other call on the connection."""
     call_id = uuid.uuid4().hex
     await connection.send(
         CallOpenFrame(
             call_id=call_id,
             service=TUNNEL_HOST_SERVICE,
             method="handshake",
-            payload={"message": b64encode(initiator.write_message_1())},
-            timeout_ms=10_000,
+            payload=payload,
+            timeout_ms=timeout_ms,
         )
     )
     while True:
@@ -623,21 +772,13 @@ async def _e2e_handshake(
         if isinstance(frame, CallErrorFrame):
             details = frame.error.details or {}
             if details.get("reason") == "e2e_handshake_failed":
-                # The instance's own answer: it could not open message 1.
+                # The instance's own answer: it refused the handshake.
                 raise UnauthenticatedError(frame.error.message, details=details)
             raise handshake_failed(
                 f"{frame.error.code}: {frame.error.message}", "client"
             )
-        if not isinstance(frame, CallResultFrame):
-            continue
-        try:
-            message = b64decode(str((frame.payload or {}).get("message", "")))
-            _, session = initiator.read_message_2(message)
-        except Exception as exc:
-            raise handshake_failed(
-                "message 2 is not from the pinned instance key", "client"
-            ) from exc
-        return session
+        if isinstance(frame, CallResultFrame):
+            return frame.payload if isinstance(frame.payload, dict) else {}
 
 
 async def _connect_endpoint(**options: Any) -> ClientConnection:

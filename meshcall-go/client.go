@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -40,7 +41,18 @@ type ClientOptions struct {
 	// E2EKey is the pinned public key of a tunnel's instance: every call is
 	// sealed end to end after a handshake on each connection.
 	E2EKey string
+	// E2EIdentity is this client's own key: it authenticates itself to the
+	// instance (IK, or IKpsk2 to pair first). It needs E2EKey.
+	E2EIdentity *E2EIdentity
+
+	// e2ePaired is set once the instance confirmed the pairing; a Mesh
+	// shares it across the clients it makes.
+	e2ePaired *atomic.Bool
 }
+
+// e2eConfirmTimeout bounds a pairing confirmation, which may wait for a
+// person at the instance.
+const e2eConfirmTimeout = 120 * time.Second
 
 // RetryPolicy is the built-in unary retry (docs/protocol.md → Idempotency keys).
 type RetryPolicy struct {
@@ -162,9 +174,12 @@ type clientState struct {
 	closed        bool
 	// refused is the Router's 4401 answer (revoked or expired credentials):
 	// later calls fail with it, reason included, instead of reconnecting.
-	refused *Error
-	calls   map[string]*clientCall
-	onClose func()
+	refused       *Error
+	calls         map[string]*clientCall
+	internalCalls map[string]chan frame
+	activeURL     string
+	discovered    []endpoint
+	onClose       func()
 }
 
 // Client connects lazily to a Router or direct server and makes calls.
@@ -183,7 +198,7 @@ func NewClient(opts ClientOptions, endpoints ...string) (*Client, error) {
 	if len(endpoints) == 0 {
 		return nil, errors.New("meshcall: NewClient needs an endpoint")
 	}
-	c := &Client{opts: opts, clientState: &clientState{calls: map[string]*clientCall{}}}
+	c := &Client{opts: opts, clientState: &clientState{calls: map[string]*clientCall{}, internalCalls: map[string]chan frame{}}}
 	for _, raw := range endpoints {
 		e, err := parseEndpoint(raw)
 		if err != nil {
@@ -211,6 +226,22 @@ func NewClient(opts ClientOptions, endpoints ...string) (*Client, error) {
 		return nil, errors.New("meshcall: this is an end-to-end tunnel credential: pass the instance's e2e key the issuer gave you (WithE2EKey)")
 	case c.opts.E2EKey != "" && !isE2ECredential(credential):
 		return nil, errors.New("meshcall: an e2e key needs the credential of an end-to-end tunnel (mtun_e2e.…)")
+	case c.opts.E2EIdentity != nil && c.opts.E2EKey == "":
+		return nil, errors.New("meshcall: an E2EIdentity authenticates this client to the instance whose key you pinned: pass E2EKey too")
+	}
+	if c.opts.E2EIdentity != nil {
+		if err := checkE2EIdentity(*c.opts.E2EIdentity); err != nil {
+			return nil, err
+		}
+		identity := *c.opts.E2EIdentity // the caller's copy may change; this one does not
+		if identity.Pairing != nil {
+			pairing := *identity.Pairing
+			identity.Pairing = &pairing
+		}
+		c.opts.E2EIdentity = &identity
+	}
+	if c.opts.e2ePaired == nil {
+		c.opts.e2ePaired = new(atomic.Bool)
 	}
 	if c.opts.HandshakeTimeout == 0 {
 		c.opts.HandshakeTimeout = 10 * time.Second
@@ -314,9 +345,11 @@ func (c *Client) connection(ctx context.Context) (*conn, error) {
 		c.mu.Lock()
 		close(c.connecting)
 		c.connecting = nil
+		var activeURL string
 		if err == nil {
 			c.conn = conn
 			c.everConnected = true
+			activeURL = c.activeURL
 		}
 		c.mu.Unlock()
 		if err != nil {
@@ -324,6 +357,9 @@ func (c *Client) connection(ctx context.Context) (*conn, error) {
 		}
 		go c.readLoop(conn)
 		go conn.keepAlive(c.opts.PingInterval, c.opts.PingTimeout)
+		if isWSURL(activeURL) {
+			go c.refreshEndpointsLoop(conn, activeURL)
+		}
 		return conn, nil
 	}
 }
@@ -354,17 +390,38 @@ func (c *Client) connectWithBackoff(ctx context.Context, retry bool) (*conn, err
 	}
 }
 
-// connectAny makes one pass over the endpoints, starting from the last good one.
+// connectAny makes one pass over candidate endpoints: discovered alternate edges
+// first after a loss, then configured endpoints starting from the last good one.
 func (c *Client) connectAny(ctx context.Context) (*conn, error) {
+	c.mu.Lock()
+	cursor := c.cursor
+	discovered := c.discovered
+	activeURL := c.activeURL
+	useDiscovered := c.everConnected && len(discovered) > 0
+	c.mu.Unlock()
+
+	var candidates []endpoint
+	if useDiscovered {
+		candidates = buildFailoverCandidates(discovered, c.endpoints, cursor, activeURL)
+	} else {
+		candidates = make([]endpoint, len(c.endpoints))
+		for offset := range c.endpoints {
+			candidates[offset] = c.endpoints[(cursor+offset)%len(c.endpoints)]
+		}
+	}
+
 	var last error
-	for offset := range c.endpoints {
-		c.mu.Lock()
-		index := (c.cursor + offset) % len(c.endpoints)
-		c.mu.Unlock()
-		conn, err := c.handshake(ctx, c.endpoints[index])
+	for _, ep := range candidates {
+		conn, err := c.handshake(ctx, ep)
 		if err == nil {
 			c.mu.Lock()
-			c.cursor = index
+			c.activeURL = ep.text
+			for i, cfgEp := range c.endpoints {
+				if cfgEp.text == ep.text {
+					c.cursor = i
+					break
+				}
+			}
 			c.mu.Unlock()
 			return conn, nil
 		}
@@ -405,9 +462,10 @@ func (c *Client) handshake(ctx context.Context, e endpoint) (*conn, error) {
 	return conn, nil
 }
 
-// e2eHandshake runs Noise NK with the pinned instance key over a new
-// connection, before any call: TunnelHost/handshake, routed by the Router to
-// the tunnel's instance. It never falls back to plain calls.
+// e2eHandshake runs the Noise handshake with the pinned instance key over a
+// new connection, before any call: TunnelHost/handshake, routed by the
+// Router to the tunnel's instance, then a pairing's confirmation. It never
+// falls back to plain calls or to a weaker handshake.
 func (c *Client) e2eHandshake(conn *conn) (*e2eSession, error) {
 	failed := func(why string) *Error {
 		return detailed(CodeUnauthenticated, "End-to-end handshake failed: "+why, "client", "e2e_handshake_failed", false)
@@ -416,45 +474,70 @@ func (c *Client) e2eHandshake(conn *conn) (*e2eSession, error) {
 	if err != nil {
 		return nil, failed(err.Error())
 	}
-	// The prologue binds the session to this credential's tunnel.
-	prologue := e2eTunnelPrologue(e2eCredentialDigest(strings.TrimPrefix(c.opts.Authorization, "Bearer ")))
-	initiator, msg1, err := nkInitiate(pinned, nil, prologue, nil)
+	// The prologue binds the session to this credential's tunnel (and, for
+	// IK and IKpsk2, to the instance whose key was pinned).
+	credential := strings.TrimPrefix(c.opts.Authorization, "Bearer ")
+	hs, request, pairing, err := startE2EHandshake(credential, pinned, c.opts.E2EIdentity, c.opts.e2ePaired.Load(), nil)
 	if err != nil {
 		return nil, failed(err.Error())
 	}
+	answer, err := c.tunnelHostCall(conn, request, c.opts.HandshakeTimeout)
+	if err != nil {
+		return nil, err
+	}
+	var reply struct {
+		Message string `json:"message"`
+	}
+	_ = json.Unmarshal(answer, &reply)
+	msg2, err := b64.DecodeString(reply.Message)
+	if err != nil {
+		return nil, failed("malformed message 2")
+	}
+	if _, err := hs.readMessage(msg2); err != nil {
+		return nil, failed("message 2 is not from the pinned instance key")
+	}
+	sess := hs.split()
+	if pairing != nil {
+		// Prove the PSK; the instance accepts this client only then.
+		if _, err := c.tunnelHostCall(conn, e2eConfirmRequest(sess), e2eConfirmTimeout); err != nil {
+			return nil, err
+		}
+		c.opts.e2ePaired.Store(true)
+	}
+	return sess, nil
+}
+
+// tunnelHostCall makes one TunnelHost/handshake call on a connection before
+// any other call, and returns its result.
+func (c *Client) tunnelHostCall(conn *conn, payload map[string]string, timeout time.Duration) (json.RawMessage, error) {
+	failed := func(why string) *Error {
+		return detailed(CodeUnauthenticated, "End-to-end handshake failed: "+why, "client", "e2e_handshake_failed", false)
+	}
 	id := randomID()
-	request, _ := json.Marshal(map[string]string{"message": b64.EncodeToString(msg1)})
-	timeout := c.opts.HandshakeTimeout.Milliseconds()
-	if err := conn.send(frame{Kind: "call.open", CallID: id, Service: tunnelHostService, Method: "handshake", Payload: request, TimeoutMS: &timeout}); err != nil {
+	request, _ := json.Marshal(payload)
+	timeoutMS := timeout.Milliseconds()
+	if err := conn.send(frame{Kind: "call.open", CallID: id, Service: tunnelHostService, Method: "handshake", Payload: request, TimeoutMS: &timeoutMS}); err != nil {
 		return nil, failed(err.Error())
 	}
+	deadline := time.Now().Add(timeout)
 	for {
-		f, err := receiveWithin(conn, c.opts.HandshakeTimeout)
+		f, err := receiveWithin(conn, max(time.Millisecond, time.Until(deadline)))
 		if err != nil {
 			return nil, failed(err.Error())
 		}
 		if f.CallID != id {
 			continue
 		}
-		if f.Kind == "call.error" {
+		switch f.Kind {
+		case "call.error":
 			e := errorFromPayload(f.Error)
 			if e.Reason() == "e2e_handshake_failed" {
-				return nil, e // the instance's own answer: message 1 did not open
+				return nil, e // the instance's own answer: it refused the handshake
 			}
 			return nil, failed(e.Code + ": " + e.Message)
+		case "call.result":
+			return f.Payload, nil
 		}
-		var answer struct {
-			Message string `json:"message"`
-		}
-		_ = json.Unmarshal(f.Payload, &answer)
-		msg2, err := b64.DecodeString(answer.Message)
-		if err != nil {
-			return nil, failed("malformed message 2")
-		}
-		if _, sess, err := initiator.finish(msg2); err == nil {
-			return sess, nil
-		}
-		return nil, failed("message 2 is not from the pinned instance key")
 	}
 }
 
@@ -468,6 +551,15 @@ func (c *Client) readLoop(conn *conn) {
 			break
 		}
 		c.mu.Lock()
+		if ch := c.internalCalls[f.CallID]; ch != nil {
+			delete(c.internalCalls, f.CallID)
+			c.mu.Unlock()
+			select {
+			case ch <- f:
+			default:
+			}
+			continue
+		}
 		call := c.calls[f.CallID]
 		c.mu.Unlock()
 		if call != nil {
@@ -488,6 +580,72 @@ func (c *Client) readLoop(conn *conn) {
 	}
 	c.mu.Unlock()
 	c.failAll(conn.lost(), conn)
+}
+
+func (c *Client) callInternal(ctx context.Context, conn *conn, service, method string, payload json.RawMessage) (frame, error) {
+	id := randomID()
+	ch := make(chan frame, 1)
+	c.mu.Lock()
+	c.internalCalls[id] = ch
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.internalCalls, id)
+		c.mu.Unlock()
+	}()
+	timeoutMS := int64(5000)
+	if err := conn.send(frame{Kind: "call.open", CallID: id, Service: service, Method: method, Payload: payload, TimeoutMS: &timeoutMS}); err != nil {
+		return frame{}, err
+	}
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case f := <-ch:
+		return f, nil
+	case <-conn.closed:
+		return frame{}, conn.lost()
+	case <-ctx.Done():
+		return frame{}, ctx.Err()
+	case <-timer.C:
+		return frame{}, detailed(CodeDeadlineExceeded, "Endpoints request timed out", "client", "", true)
+	}
+}
+
+func (c *Client) refreshEndpointsLoop(conn *conn, activeURL string) {
+	for {
+		f, err := c.callInternal(conn.ctx, conn, routerEndpointsService, "list", json.RawMessage("{}"))
+		if err != nil {
+			return
+		}
+		if f.Kind == "call.error" {
+			if f.Error != nil && f.Error.Code == CodeMethodNotFound {
+				return
+			}
+			select {
+			case <-conn.closed:
+				return
+			case <-time.After(5 * time.Second):
+				continue
+			}
+		}
+		others, refreshAfter, ok := filterDiscoveredEndpoints(activeURL, f.Payload)
+		if ok {
+			c.mu.Lock()
+			if c.conn == conn {
+				c.discovered = others
+			}
+			c.mu.Unlock()
+		} else {
+			refreshAfter = 60 * time.Second
+		}
+		timer := time.NewTimer(refreshAfter)
+		select {
+		case <-conn.closed:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
 }
 
 func (c *Client) failAll(e *Error, only ...*conn) {

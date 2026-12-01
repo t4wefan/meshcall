@@ -83,15 +83,20 @@ Router 在内存中仅维护四张轻量表：客户端连接表、服务实例�
 
 ---
 
-## 4. 无状态多 Router 高可用部署（Multi-Router HA）
+## 4. Router 集群高可用部署（Multi-Router Cluster）
 
-MeshCall 不需要复杂的分布式共识（Raft/Etcd）即可实现 Router 层高可用：
+多个边缘 `meshcall-router` 节点可通过共享 **etcd** 组成集群，共享成员状态与实例目录，并在节点之间保持经过认证的长连接链路转发调用：
 
-直接部署多个相互独立的 `meshcall-router` 进程，并将端点列表传入 `Router`：Python `Router(["ws://r1:8765", "ws://r2:8765"])`、TypeScript `new Router(["ws://r1:8765", "ws://r2:8765"])`、Go `meshcall.NewRouter("ws://r1:8765", "ws://r2:8765")`，然后传给 `Mesh(router)`：
-- **挂载服务时**：`Mesh` 会为列表中的每个 Router 建立独立的注册连接与重连循环，只要任意一个 Router 接受即启动成功。
-- **发起客户端调用时**：`Mesh` 优先使用当前活跃 Router，一旦连接失败立即切换到列表中的下一个 Router，并在重连时从最近健康的节点恢复。
-
-由于每个 Router 都能看到每个实例，且不持有对端无法重建的状态，Router 之间无需协调。负载均衡、去重与熔断都是按 Router 独立进行的：发往两个不同 Router 的重复幂等调用可能执行两次，遵守幂等键的 Handler 可以容忍这一点。
+- **单引导地址接入**：服务与客户端只需向 `Router(...)` 配置一个引导地址（或边缘节点前的 DNS / 负载均衡器）。边缘节点可通过 `--cluster-public-url` 广播集群公网地址，Go、Python 与 TypeScript 运行时会自动调用 `meshcall.router.v1.Endpoints/list` 发现集群其余边缘并在断线重连时自动故障转移。本机 Router（`--unix-socket` / `--pipe` 或 `LocalRouter`）始终独立运行，不加入集群。
+- **已实现集群范围与后续规划**：现已支持集群成员租约、共享实例目录、跨节点定向实例调用（`instance_id`）、跨节点无目标负载均衡（`round_robin` / `least_inflight` / `random` 优先本机并在满载或熔断时跨节点溢出，`sticky` 与 `disabled` 全集群一致）、基于一致性哈希去重归属节点的跨节点幂等去重、跨节点共享临时 Token（`AuthService`）、共享隧道（`TunnelService`/`TunnelHost`，含端到端加密与跨节点宿主故障转移）、全局吊销与全集群视图（`Registry` / `GET /v1/services` / `router inspect`），以及内置 `meshcall.router.v1.Endpoints` 服务和 Go / Python / TypeScript 客户端与服务端的自动边缘故障转移（Swift 与 JVM 运行时将在 #88 后续跟进）。
+- **集群配置参数**（均支持 `MESHCALL_ROUTER_<FLAG>` 环境变量）：
+  - `--cluster-etcd`：逗号分隔的 etcd 端点，设置即开启集群模式（不可与 `--unix-socket` 或 `--pipe` 同用）。
+  - `--cluster-public-url`：逗号分隔的 `ws://` / `wss://` 公网接入地址，经由 `meshcall.router.v1.Endpoints/list` 对外广播。
+  - `--cluster-listen`：节点间私网链路监听地址；若其他节点需要拨号不同地址，另设 `--cluster-advertise`。
+  - `--cluster-key-file`（或内联环境变量 `MESHCALL_ROUTER_CLUSTER_KEY`）：节点间链路共享密钥（至少 16 字节）；可选配 `--cluster-tls-cert`、`--cluster-tls-key`、`--cluster-tls-ca` 开启双向 TLS。
+  - `--cluster-name`（默认 `meshcall`）、`--node-id`（默认随机）、`--cluster-lease-ttl`（默认 `10s`）、`--cluster-offline-grace`（默认 `60s`）、`--cluster-store-grace`（默认 `5m`），以及 etcd TLS/账密参数（`--cluster-etcd-ca`、`--cluster-etcd-cert`、`--cluster-etcd-key`、`MESHCALL_ROUTER_CLUSTER_ETCD_USERNAME`、`MESHCALL_ROUTER_CLUSTER_ETCD_PASSWORD`）。
+- **etcd 不可用时的降级语义**：需要写入存储的操作（如新实例注册、Token 签发/续期/吊销、隧道签发/吊销）会返回可重试的 `4503` / `cluster_store_unavailable`。在 `--cluster-store-grace` 宽限期内，已缓存的临时 Token 与隧道仍允许新连接接入；超时后新的临时 Token/隧道握手将返回 HTTP `503` / `cluster_store_unavailable`（避免存储长期失联时绕过吊销），但静态 Basic/API Key 与已建立连接、在途调用不受影响；`/readyz` 保持返回 `200` 并在响应中报告 `"cluster_store":"unavailable"`（避免负载均衡器在存储抖动时摘除全部边缘节点），同时在指标与 `meshcall router inspect` 中体现。
+- **节点丢失与重连**：边缘节点退出或租约过期后，其他节点在 `--cluster-offline-grace` 宽限期内对发往其原实例的定向调用返回可重试的 `instance_offline`（链路中断的在途转发调用返回可重试的 `node_lost`）；若原实例在旧租约过期前抢先重连到新边缘，新边缘会返回可重试的 `4503` `instance_id_held`，让实例退避重试而非永久放弃。
 
 ### 发送队列与背压
 
@@ -202,6 +207,10 @@ meshcall call demo.v1.Counter.add '{"a": 1, "b": 2}' --http   # 通过 HTTP 调�
 | `meshcall_router_instance_inflight` | gauge | `service`, `instance` |
 | `meshcall_router_instance_breaker_open` | gauge | `service`, `instance` |
 | `meshcall_router_outbox_drops_total` | counter | |
+| `meshcall_router_cluster_store_up` | gauge | |
+| `meshcall_router_cluster_nodes` | gauge | |
+| `meshcall_router_cluster_links` | gauge | |
+| `meshcall_router_cluster_forwarded_calls_total` | counter | `direction`（`out`, `in`） |
 
 调用在结束时计数（实例应答、客户端取消、Router 超时或随实例丢失）；在 `call.open` 时被 Router 拒绝的调用以拒绝的错误码计数。调用无人注册的服务或方法时，`service` 与 `method` 标签为空，调用方无法借此制造标签值。时长从 Router 看到 `call.open` 计到终止帧。所有指标随进程重置。
 
@@ -225,7 +234,7 @@ printf '{"value":1}\n{"value":2}\n' | meshcall call demo.v1.Sum.sum '{}' --stdin
 
 `meshcall init [dir] [--force]`（也可用 `uv run meshcall init`、`npx meshcall init`）默认安装 `.agents/skills/meshcall/SKILL.md` 与 `AGENTS.md` 中带标记的 MeshCall 段落，让该项目中的编码 Agent 使用上述命令；`--agent claude|cursor|copilot|windsurf|all` 改为写入对应工具的位置（见[实战指南第 10 节](guide.md#10-ai-编程助手集成meshcall-init)）。重复执行是幂等的；被修改过的技能文件会保留，除非加 `--force`。
 
-`meshcall generate <contract.json | module:Class> --output PATH [--language python|typescript|go] [--single-file] [--service NAME] [--package-name N] [--package-version V] [--class-name N] [--runtime-import M] [--runtime-version V] [--meshcall-requirement R]` 生成类型化的客户端包（或单个文件）；`meshcall export module:Class --output contract.json` 导出 Python 服务的契约。`module:Class` 形式的来源通过 `MESHCALL_PYTHON` 指定的解释器导出，`uv run meshcall` 会自动将其设为项目自身的解释器。Go 服务用 `meshcall.WriteContract` 导出契约，TypeScript 服务用 `writeContract`。
+`meshcall generate <contract.json | module:Class> --output PATH [--language python|typescript|go|swift|kotlin] [--single-file] [--service NAME] [--package-name N] [--package-version V] [--class-name N] [--runtime-import M] [--runtime-version V] [--meshcall-requirement R]` 生成类型化的客户端包（或单个文件；Kotlin 总是单个文件：写到以 `.kt` 结尾的 `PATH`，否则写到 `PATH/<Client>.kt`，包名取 `--package-name`）；`meshcall export module:Class --output contract.json` 导出 Python 服务的契约。`module:Class` 形式的来源通过 `MESHCALL_PYTHON` 指定的解释器导出，`uv run meshcall` 会自动将其设为项目自身的解释器。Go 服务用 `meshcall.WriteContract` 导出契约，TypeScript 服务用 `writeContract`。
 
 ---
 
@@ -236,12 +245,12 @@ printf '{"value":1}\n{"value":2}\n' | meshcall call demo.v1.Sum.sum '{}' --stdin
 | 方法 | 请求参数 | 所需权限 |
 | --- | --- | --- |
 | `whoami` | `{}` | 任何已认证的客户端身份（含临时 Token） |
-| `issue_token` | `ttl_seconds`（1 到 `--token-max-ttl`）, `scopes` | `call` 列表包含 `meshcall.router.v1.AuthService/issue_token` 的账号 |
+| `issue_token` | `ttl_seconds`（1 到 `--token-max-ttl`）, `scopes`, `principal?` | `call` 列表包含 `meshcall.router.v1.AuthService/issue_token` 的账号 |
 | `renew_token` | `token_id`, `ttl_seconds` | `call` 列表包含 `renew_token` 的账号（仅可续期自己签发的 Token） |
 | `revoke_token` | `token_id` | `call` 列表包含 `revoke_token` 的账号（仅可吊销自己签发的 Token） |
 | `list_tokens` | `{}` | `call` 列表包含 `list_tokens` 的账号；列出自己签发的 Token，从不返回密钥 |
 
-身份绑定了实例 id 时 `whoami` 还会返回 `instance_ids`，在隧道连接上返回 `tunnel`。
+身份绑定了实例 id 时 `whoami` 还会返回 `instance_ids`，带有自定义身份的临时 Token 返回 `principal`，在隧道连接上返回 `tunnel`。签发临时 Token 时传入 `principal`（最多 512 UTF-8 字节）后，Router 会在该 Token 路由的每个调用（含 WebSocket 与 HTTP）上剥离客户端自带的 `meshcall-token-*` 并注入 `meshcall-token-principal`。
 
 `scopes` 中每项为 `{"service": …, "methods": [...]}`；`methods: ["*"]` 允许该服务全部方法，省略 `methods` 不授予调用权限；`register: true`（Python 为 `RouterScope(register_service=True)`）授予注册该服务的权限，适合短生命周期的 Worker；此类 scope 上的 `instance_ids` 把它限制在这些实例 id 上（受 `instance_ids` 限制的签发方只能收窄自己的列表，未指定的 scope 继承签发方的列表）。Scope 中的服务名必须是具体且不重复的，不接受命名空间通配符与 Router 保留命名空间。
 
@@ -298,7 +307,7 @@ await issuerMesh.auth.revokeToken(issued.token_id);
 
 `open {instance_id, scopes, principal, ttl_seconds, max_connections?}` 把隧道 offer 给实例；实例必须已选择加入（Python `mesh.mount(svc, accept_tunnels=True)`，TypeScript `{ acceptTunnels: true }`，Go `mesh.Mount(svc, meshcall.WithAcceptTunnels(decide))`），接受后才返回 `mtun_…` 凭据。用它连接的客户端只能看到该实例在 scope 内的方法，调用时无需指定实例，也无法伪造 Router 在每次调用上设置的 `meshcall-tunnel-id` / `meshcall-tunnel-principal` 元数据。凭据的 TTL（1–86400 秒）只限制新连接；`revoke` 立即关闭隧道的所有连接。隧道与 Token 一样保存在内存中：Router 重启会丢失它们，实例重连时会再次收到其隧道的 offer。开发模式下任何人都可以开启隧道。
 
-`open` 时带上 `e2e_key`（实例的 X25519 公钥，签发方在部署实例时就已知道）即开启端到端隧道：实例必须持有对应的私钥（Python `mount(..., e2e_private_key=…)`，TypeScript `{ e2ePrivateKey }`，Go `meshcall.WithE2EPrivateKey(priv)`），否则拒绝 offer；客户端固定同一个公钥（`e2e_key=` / `{ e2eKey }` / `meshcall.WithE2EKey(pub)`）。此后 Router 转发的是它读不了的密封 payload、元数据与错误消息；它仍负责路由、校验 scope、超时与流控，能看到方法、大小、时间与错误码。这类隧道的凭据以 `mtun_e2e.` 开头，没有公钥的客户端会在发送任何内容之前拒绝；它的 offer 带有 `credential_digest`（凭据的 SHA-256，绝不是凭据本身），把每次握手绑定到该隧道。在这类隧道上 Router 拒绝未密封的调用（包括所有 HTTP 调用，`permission_denied` / `tunnel_e2e_required`），以明文应答自身服务（`AuthService`、`Registry`），把 `meshcall.router.v1.TunnelHost/handshake` 路由到目标实例，且从不对密封调用去重。实例因端到端原因拒绝时（`e2e_key_mismatch`，或以 `require_e2e` 挂载的实例给出 `e2e_required`），签发方收到的 `tunnel_rejected` 消息会说明原因；密钥更换后被拒绝的重新 offer 会以 `key_changed` 关闭隧道。`list` 与 `whoami` 会显示固定的 `e2e_key`。详见[协议规范](protocol.md#端到端加密)。
+`open` 时带上 `e2e_key`（实例的 X25519 公钥，签发方在部署实例时就已知道）即开启端到端隧道：实例必须持有对应的私钥（Python `mount(..., e2e_private_key=…)`，TypeScript `{ e2ePrivateKey }`，Go `meshcall.WithE2EPrivateKey(priv)`），否则拒绝 offer；客户端固定同一个公钥（`e2e_key=` / `{ e2eKey }` / `meshcall.WithE2EKey(pub)`）。此后 Router 转发的是它读不了的密封 payload、元数据与错误消息；它仍负责路由、校验 scope、超时与流控，能看到方法、大小、时间与错误码。这类隧道的凭据以 `mtun_e2e.` 开头，没有公钥的客户端会在发送任何内容之前拒绝；它的 offer 带有 `credential_digest`（凭据的 SHA-256，绝不是凭据本身），把每次握手绑定到该隧道。在这类隧道上 Router 拒绝未密封的调用（包括所有 HTTP 调用，`permission_denied` / `tunnel_e2e_required`），以明文应答自身服务（`AuthService`、`Registry`），把 `meshcall.router.v1.TunnelHost/handshake` 路由到目标实例，且从不对密封调用去重。实例因端到端原因拒绝时（`e2e_key_mismatch`，或以 `require_e2e` 挂载的实例给出 `e2e_required`），签发方收到的 `tunnel_rejected` 消息会说明原因；密钥更换后被拒绝的重新 offer 会以 `key_changed` 关闭隧道。`list` 与 `whoami` 会显示固定的 `e2e_key`。客户端认证（客户端自有密钥、配对）与 Router 无关：它像转发其他握手一样转发这些握手，由实例自己决定，因此 Router 无法让实例不认识的客户端进来。详见[协议规范](protocol.md#端到端加密)。
 
 ---
 

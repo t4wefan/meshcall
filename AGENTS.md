@@ -7,9 +7,13 @@ Read this before changing anything. It is short on purpose; follow the links.
 A typed, streaming RPC framework whose runtimes must behave identically:
 `meshcall-py/` (Python), `meshcall-ts/` (TypeScript) and `meshcall-go/` (Go),
 plus `meshcall-router/` (Go; the standalone Router that all peers connect
-to, the `meshcall` CLI, the client generators and the conformance suite).
+to, the `meshcall` CLI, the client generators and the conformance suite),
+`meshcall-swift/` (Swift; a client-only runtime for iOS and macOS apps)
+and `meshcall-jvm/` (Kotlin, callable from Java; a client-only runtime for
+Android and the JVM).
 `docs/protocol.md` is the contract between them; `docs/architecture.md`
-explains the runtime design; `docs/router.md` the Router.
+explains the runtime design; `docs/router.md` the Router;
+`docs/client-runtimes.md` what a new client runtime (such as the JVM) needs.
 
 ## Invariants
 
@@ -97,6 +101,10 @@ for you. When running tools directly:
 - Build the Router first: `go -C meshcall-router build -o bin/meshcall-router ./cmd/meshcall-router`
   and export `MESHCALL_ROUTER_BINARY=$PWD/meshcall-router/bin/meshcall-router`.
 - Python interop tests are skipped unless `MESHCALL_RUN_INTEROP=1`.
+- An async Python test fails after 60s (`MESHCALL_TEST_DEADLINE`, or
+  `@pytest.mark.deadline(seconds)`) and prints every asyncio task's stack;
+  read those stacks rather than raising the limit. Bound every subprocess
+  wait in tests too, and start launched peers in their own process group.
 - Demos are uv projects with `meshcall` as a path dependency; uv caches that
   build, so after editing `meshcall-py` run them with
   `uv run --locked --reinstall-package meshcall demo`.
@@ -144,7 +152,7 @@ Tests: `meshcall-py/tests/test_*.py` (one topic per file; `test_timing.py`,
   `<type>/<domain>/<topic>`. `type` matches the commit type (`feat`, `fix`,
   `docs`, `test`, `build`, `refactor`, `chore`); `domain` is where the change
   lives: `go` (`meshcall-router/`: Router, CLI, codegen, conformance), `py`
-  (`meshcall-py/`), `ts` (`meshcall-ts/`), `gort` (`meshcall-go/`), `docs`, `ci` (workflows,
+  (`meshcall-py/`), `ts` (`meshcall-ts/`), `gort` (`meshcall-go/`), `swift` (`meshcall-swift/`), `jvm` (`meshcall-jvm/`), `docs`, `ci` (workflows,
   `scripts/`, release), `demo` (`demo/`, `best-practice/`), `skill`; join
   several with `+`. Examples: `feat/go+py+ts/windows-pipes`,
   `fix/ts/reconnect-race`, `docs/docs/http-calls`.
