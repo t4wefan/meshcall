@@ -638,7 +638,7 @@ A targeted service's generated client takes its instance when it is constructed 
 
 ### Calling from a Browser, an Edge Runtime or curl
 
-Generated TypeScript clients accept a `Mesh` from `meshcall/web` (no Node dependency). The Router URL picks the transport: `wss://` speaks the WebSocket protocol through the browser's own `WebSocket`, so every call shape works, duplex included; browsers cannot set headers on a WebSocket, so the credentials travel in the first (`hello`) frame, never in the URL. `https://` uses the Router's HTTP API (same port, under `/v1/`) over `fetch`: unary and streaming calls, no duplex.
+Generated TypeScript clients accept a `Mesh` from `meshcall/web` (no Node dependency). The Router URL picks the transport: `wss://` speaks the WebSocket protocol through the browser's own `WebSocket`, so every call shape works, duplex included — and `mesh.mount(...)` / `await mesh.startServing()` can also register and serve `@service` instances (including tunnels and E2E) directly from a browser; browsers cannot set headers on a WebSocket, so the credentials travel in the first (`hello`) frame, never in the URL. `https://` uses the Router's HTTP API (same port, under `/v1/`) over `fetch`: unary and streaming calls, no duplex and no serving.
 
 ```typescript
 import { Mesh, Router } from "meshcall/web";

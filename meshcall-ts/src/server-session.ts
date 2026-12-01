@@ -1,20 +1,20 @@
-import { randomUUID } from "node:crypto";
 import { ROUTER_SERVICE_PREFIX, SealedCall } from "./e2e.js";
 import {
   CallCancelledError, DeadlineExceededError, ErrorCode, InvalidArgumentError, MeshCallError, PermissionDeniedError,
   ProtocolError, UnauthenticatedError, UnavailableError,
 } from "./errors.js";
 import { AsyncQueue, CreditWindow, INITIAL_STREAM_CREDIT } from "./flow.js";
+import { isFrameTooLarge, randomId, type FrameSink } from "./frame-sink.js";
 import type { Liveness } from "./liveness.js";
 import { isReservedKey } from "./policy.js";
-import { safelyLog, type LogLevel, type RpcLogger } from "./logging.js";
-import type {
-  CallOpenFrame, ErrorPayload, Frame, Metadata, StreamEndFrame, StreamItemFrame, StreamWindowFrame,
+import { safelyLog, type LogLevel, type RpcLogger } from "./log.js";
+import {
+  TOKEN_PRINCIPAL_KEY,
+  type CallOpenFrame, type ErrorPayload, type Frame, type Metadata, type StreamEndFrame,
+  type StreamItemFrame, type StreamWindowFrame,
 } from "./protocol.js";
 import type { DuplexChannel, RpcContext, ServerCallNext, ServerInterceptor, ServiceMethod } from "./service.js";
-import { isFrameTooLarge, type FrameWriter } from "./transport.js";
 import { TUNNEL_HOST_SERVICE, type TunnelHost } from "./tunnel.js";
-import { TOKEN_PRINCIPAL_KEY } from "./router-auth.js";
 import { InvalidOutputError, validatePayload, type MethodValidators } from "./validation.js";
 
 export interface RuntimeMethod {
@@ -61,7 +61,7 @@ export class ServerSession {
 
   public constructor(
     private readonly services: RuntimeServices,
-    public readonly writer: FrameWriter,
+    public readonly writer: FrameSink,
     public readonly options: SessionOptions,
     private readonly liveness?: Liveness,
   ) {}
@@ -293,7 +293,7 @@ export class ServerSession {
     if (this.closed) {
       return Promise.reject(new UnavailableError("Server session is closed"));
     }
-    const callId = randomUUID().replaceAll("-", "");
+    const callId = randomId();
     return new Promise<Frame>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.routerCalls.delete(callId);

@@ -2,6 +2,7 @@ import type { RawData } from "ws";
 import { Ajv2020 } from "ajv/dist/2020.js";
 
 export const PROTOCOL_VERSION = "meshcall/1" as const;
+export const TOKEN_PRINCIPAL_KEY = "meshcall-token-principal";
 
 export type StreamKind =
   | "unary"
@@ -29,6 +30,8 @@ export interface HelloFrame {
   instance_id?: string | null;
   /** Reserved for negotiating optional features without a protocol bump. */
   capabilities?: string[] | null;
+  /** Bearer or Basic credentials for peers that cannot set upgrade headers. */
+  authorization?: string | null;
 }
 
 /** Instance → Router: leave every pool, keep serving routed calls. */
@@ -187,10 +190,12 @@ export class FrameDecodeError extends Error {
   }
 }
 
-export function decodeFrame(data: RawData | string): Frame {
+export function decodeFrame(data: RawData | string | ArrayBuffer | ArrayBufferView): Frame {
   const text = typeof data === "string" ? data
+    : data instanceof ArrayBuffer ? new TextDecoder().decode(data)
+    : ArrayBuffer.isView(data) ? new TextDecoder().decode(data)
     : Array.isArray(data) ? Buffer.concat(data).toString()
-    : data instanceof ArrayBuffer ? Buffer.from(data).toString() : data.toString();
+    : String(data);
   let value: unknown;
   try {
     value = JSON.parse(text);
@@ -264,6 +269,7 @@ const validators = new Map([
   ["hello", frame("hello", {
     protocol: string, role: { enum: ["client", "server"] }, peer_id: string,
     instance_id: nullableString, capabilities: { type: ["array", "null"], items: string },
+    authorization: nullableString,
   }, ["protocol", "role", "peer_id"])],
   ["server.drain", frame("server.drain", {}, [])],
   ["server.drain.ack", frame("server.drain.ack", { instance_id: nullableString }, [])],

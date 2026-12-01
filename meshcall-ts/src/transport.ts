@@ -1,15 +1,10 @@
 import WebSocket from "ws";
 
 import { CallCancelledError, closeError, type MeshCallError, ResourceExhaustedError, UnavailableError } from "./errors.js";
+import { DEFAULT_MAX_FRAME_SIZE, isFrameTooLarge, type FrameSink } from "./frame-sink.js";
 import { encodeFrame, type Frame } from "./protocol.js";
 
-/** Largest encoded frame, sent or received, unless configured smaller; also the Router's ceiling. */
-export const DEFAULT_MAX_FRAME_SIZE = 64 * 1024 * 1024;
-
-/** Whether `error` is a frame `FrameWriter.send` did not send because it was over the size limit. */
-export function isFrameTooLarge(error: unknown): error is ResourceExhaustedError {
-  return error instanceof ResourceExhaustedError && error.details?.reason === "frame_too_large";
-}
+export { DEFAULT_MAX_FRAME_SIZE, isFrameTooLarge, type FrameSink };
 
 interface PendingFrame {
   kind: Frame["kind"];
@@ -19,7 +14,7 @@ interface PendingFrame {
 }
 
 /** Control priority and round-robin scheduling shared by direct/routed sessions. */
-export class FrameWriter {
+export class FrameWriter implements FrameSink {
   private readonly controls: PendingFrame[] = [];
   private readonly calls = new Map<string, PendingFrame[]>();
   private readonly order: string[] = [];

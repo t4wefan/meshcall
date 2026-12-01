@@ -2,7 +2,7 @@ import { Ajv2020, type ErrorObject, type ValidateFunction } from "ajv/dist/2020.
 import addFormats from "ajv-formats";
 import type { z } from "zod";
 
-import type { JsonSchema, MethodSpec } from "./contract.js";
+import type { JsonSchema, MethodSpec } from "./contract-core.js";
 import { InternalError, InvalidArgumentError, ProtocolError, type Violation } from "./errors.js";
 
 /** The zod schemas a server validates one method's payloads with. */

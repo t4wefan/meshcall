@@ -1,10 +1,6 @@
-import { randomUUID } from "node:crypto";
-
-import type WebSocket from "ws";
-
 import { UnavailableError } from "./errors.js";
+import { randomId, type ClosableSocket, type FrameSink } from "./frame-sink.js";
 import type { Frame } from "./protocol.js";
-import type { FrameWriter } from "./transport.js";
 
 export const DEFAULT_PING_INTERVAL_MS = 15_000;
 export const DEFAULT_PING_TIMEOUT_MS = 10_000;
@@ -38,8 +34,8 @@ export class Liveness {
   private stopped = false;
 
   public constructor(
-    private readonly socket: WebSocket,
-    private readonly writer: FrameWriter,
+    private readonly socket: ClosableSocket,
+    private readonly writer: FrameSink,
     private readonly options: LivenessOptions,
   ) {}
 
@@ -90,13 +86,13 @@ export class Liveness {
     this.pingTimer = setTimeout(() => {
       this.pingTimer = undefined;
       if (this.stopped) return;
-      const nonce = randomUUID();
+      const nonce = randomId();
       this.pendingNonce = nonce;
       this.pongTimer = setTimeout(
         () => this.fail("keepalive timeout"),
         this.options.pingTimeoutMs ?? DEFAULT_PING_TIMEOUT_MS,
       );
-      this.pongTimer.unref?.();
+      (this.pongTimer as { unref?: () => void }).unref?.();
       void this.writer.send({ kind: "ping", nonce }).catch(() => this.fail("keepalive send failed"));
     }, interval);
     this.pingTimer.unref?.();
@@ -108,8 +104,14 @@ export class Liveness {
     this.writer.close(new UnavailableError("Connection was lost: " + reason, { retryable: true }));
     this.socket.close(1001, reason);
     // A peer that is truly gone never completes the close handshake.
-    const force = setTimeout(() => this.socket.terminate(), 1000);
-    force.unref?.();
-    this.socket.once("close", () => clearTimeout(force));
+    if (typeof this.socket.terminate === "function") {
+      const force = setTimeout(() => this.socket.terminate?.(), 1000);
+      force.unref?.();
+      if (typeof this.socket.once === "function") {
+        this.socket.once("close", () => clearTimeout(force));
+      } else {
+        this.socket.addEventListener?.("close", () => clearTimeout(force), { once: true });
+      }
+    }
   }
 }

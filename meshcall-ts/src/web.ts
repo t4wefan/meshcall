@@ -15,7 +15,15 @@
  * Duplex is WebSocket-only.
  * Calling from another origin needs `--http-cors-origin` on the Router.
  */
+import { z } from "zod";
+
 import type { CallOptions, DuplexCallOptions } from "./client.js";
+import {
+  bindService, isService, method, mutates, normalizeServiceName, query, renderContract, service, serviceSpec,
+  stream, contractEntry, type JsonSchema, type MethodSpec, type ServiceOptions, type ServiceSpec,
+} from "./contract-core.js";
+import { dependency, meta, type Injectable } from "./di.js";
+import { contractWarnings, lintService, renderWarning, type ContractWarning } from "./diagnostics.js";
 import { CallCancelledError, DeadlineExceededError, MeshCallError, ProtocolError, UnavailableError } from "./errors.js";
 import type { RpcLogger } from "./log.js";
 import {
@@ -23,16 +31,38 @@ import {
 } from "./policy.js";
 import type { Metadata } from "./protocol.js";
 import { mergeCallOptions, type MeshCallRpc, type RpcDuplex, type RpcStream } from "./rpc.js";
+import type { DuplexChannel, RpcContext, ServerCallNext, ServerInterceptor } from "./service.js";
 import { askCredentialSource, kindedSource, type CredentialOption, type CredentialSource } from "./credentials.js";
-// Types only: importing router-auth's values would pull contract.ts (and Node's
-// crypto/fs/path) into browser bundles.
+// Types only: importing router-auth's values would pull Node-only Buffer usage into browser bundles.
 import type {
   IssuedToken, RegistryService, RenewedToken, RouterIdentity, RouterScope, TokenInfo,
 } from "./router-auth.js";
-import { checkTunnelCredential, normalizeScopeService, TUNNEL_CREDENTIAL_PREFIX, TunnelsClient } from "./tunnel.js";
-import { checkE2EAgreement, checkE2EIdentity, checkE2EKey, type E2EIdentity } from "./e2e.js";
+import {
+  checkTunnelCredential, normalizeScopeService, TUNNEL_CREDENTIAL_PREFIX, TunnelsClient,
+  type E2EPairingPskHook, type E2EPeerHook, type Tunnel, type TunnelClosed,
+  type TunnelClosedHook, type TunnelOffer, type TunnelOfferHook, type TunnelPolicy,
+} from "./tunnel.js";
+import {
+  checkE2EAgreement, checkE2EIdentity, checkE2EKey, checkE2EPrivateKey, type E2EIdentity, type E2EPeer,
+} from "./e2e.js";
 import { WebSocketTransport } from "./web-socket.js";
+import {
+  WebMeshCallServer, WebRunningServer, type WebMountOptions, type WebServeOptions, type WebServerOptions,
+} from "./web-server.js";
 import { checkReceived } from "./validation.js";
+
+export { z };
+export {
+  contractEntry, isService, method, mutates, normalizeServiceName, query, renderContract, service, serviceSpec,
+  stream, type JsonSchema, type MethodSpec, type ServiceOptions, type ServiceSpec,
+};
+export { dependency, meta, type Injectable };
+export { contractWarnings, lintService, renderWarning, type ContractWarning };
+export type { DuplexChannel, RpcContext, ServerCallNext, ServerInterceptor };
+export type {
+  E2EPairingPskHook, E2EPeer, E2EPeerHook, Tunnel, TunnelClosed, TunnelClosedHook, TunnelOffer, TunnelOfferHook,
+};
+export { WebMeshCallServer, WebRunningServer, type WebMountOptions, type WebServeOptions, type WebServerOptions };
 
 export type { CallOptions } from "./client.js";
 export {
@@ -249,13 +279,19 @@ export interface MeshWebOptions {
   /** Extra time past `timeoutMs` before failing locally. Defaults to `max(1s, 10%)`. */
   readonly deadlineGraceMs?: number;
   readonly logger?: RpcLogger;
+  /** Defaults to the global `WebSocket`. */
+  readonly WebSocket?: typeof WebSocket;
+  readonly maxFrameSize?: number;
+  readonly handshakeTimeoutMs?: number;
+  readonly pingTimeoutMs?: number;
 }
 
 /** A plain-JS typo must not leave the Mesh quietly anonymous; keeping this
  * table a `Record` makes the compiler insist on every option. */
 const WEB_OPTIONS: Readonly<Record<keyof MeshWebOptions, true>> = {
   token: true, tunnel: true, e2eKey: true, e2eIdentity: true, pingIntervalMs: true, headers: true, fetch: true,
-  retry: true, reconnect: true, deadlineGraceMs: true, logger: true,
+  retry: true, reconnect: true, deadlineGraceMs: true, logger: true, WebSocket: true, maxFrameSize: true,
+  handshakeTimeoutMs: true, pingTimeoutMs: true,
 };
 
 function checkWebOptions(options: MeshWebOptions): void {
@@ -627,11 +663,35 @@ export class AuthClient {
   }
 }
 
+function splitServicesAndOptions(
+  args: ReadonlyArray<object | WebServeOptions>,
+): { services: ReadonlyArray<object>; options: WebServeOptions } {
+  if (args.length === 0) {
+    throw new RangeError("At least one @service instance is required");
+  }
+  const last = args[args.length - 1]!;
+  if (
+    args.length > 1 &&
+    typeof last === "object" &&
+    last !== null &&
+    !isService(last) &&
+    Object.getPrototypeOf(last) === Object.prototype
+  ) {
+    return {
+      services: args.slice(0, -1),
+      options: last as WebServeOptions,
+    };
+  }
+  return { services: args as ReadonlyArray<object>, options: {} };
+}
+
 /**
  * Browser-safe `Mesh` participant. The Router URL picks the transport:
- * `wss://` / `ws://` is a WebSocket (every call shape, duplex included; the
- * credentials travel in `hello`), `https://` / `http://` the HTTP v1 API over
- * `fetch` (no duplex). Pass a `Router` instance
+ * `wss://` / `ws://` is a WebSocket (every call shape, duplex included, plus
+ * serving `@service` instances with `mesh.mount(...)` and
+ * `mesh.startServing()`; the credentials travel in `hello`), `https://` /
+ * `http://` the HTTP v1 API over `fetch` (no duplex, no serving). Pass a
+ * `Router` instance
  * (`new Mesh(new Router("wss://router.example"), { tunnel })`) and share
  * `mesh` across generated clients (`new ChatClient(mesh)`), `mesh.registry`,
  * `mesh.auth` and `mesh.tunnels`.
@@ -643,6 +703,15 @@ export class Mesh implements MeshCallRpc {
   /** The Router's `TunnelService`: open, revoke and list tunnels. */
   public readonly tunnels: TunnelsClient;
   private readonly transport: HttpTransport | WebSocketTransport;
+  private readonly meshOptions: MeshWebOptions;
+  private readonly authorization: string | undefined;
+  private readonly authSource: CredentialSource | undefined;
+  private readonly isTunnelMesh: boolean;
+  private readonly tunnelPolicies = new Map<string, TunnelPolicy>();
+  private readonly mountedServices: object[] = [];
+  private mountOptions: WebServeOptions = {};
+  private activeServer: WebRunningServer | undefined;
+  private root: Mesh;
 
   public constructor(router: Router, options: MeshWebOptions = {}) {
     if (!(router instanceof Router)) {
@@ -682,6 +751,11 @@ export class Mesh implements MeshCallRpc {
       checkE2EIdentity(options.e2eIdentity);
     }
     this.router = router;
+    this.meshOptions = options;
+    this.authorization = bearer === undefined ? undefined : "Bearer " + bearer;
+    this.authSource = authSource;
+    this.isTunnelMesh = tunnel !== undefined;
+    this.root = this;
     if (router.isHttp) {
       const { token: _token, tunnel: _tunnel, ...rest } = options;
       this.transport = new HttpTransport(router.url, {
@@ -698,6 +772,10 @@ export class Mesh implements MeshCallRpc {
         ...(options.retry === undefined ? {} : { retry: options.retry }),
         ...(options.deadlineGraceMs === undefined ? {} : { deadlineGraceMs: options.deadlineGraceMs }),
         ...(options.pingIntervalMs === undefined ? {} : { pingIntervalMs: options.pingIntervalMs }),
+        ...(options.pingTimeoutMs === undefined ? {} : { pingTimeoutMs: options.pingTimeoutMs }),
+        ...(options.handshakeTimeoutMs === undefined ? {} : { handshakeTimeoutMs: options.handshakeTimeoutMs }),
+        ...(options.maxFrameSize === undefined ? {} : { maxFrameSize: options.maxFrameSize }),
+        ...(options.WebSocket === undefined ? {} : { WebSocket: options.WebSocket }),
         ...(options.logger === undefined ? {} : { logger: options.logger }),
         ...(options.e2eKey === undefined ? {} : { e2eKey: options.e2eKey }),
         ...(options.e2eIdentity === undefined ? {} : { e2eIdentity: options.e2eIdentity }),
@@ -720,11 +798,116 @@ export class Mesh implements MeshCallRpc {
     Object.assign(clone, {
       router: this.router,
       transport,
+      meshOptions: this.meshOptions,
+      authorization: this.authorization,
+      authSource: this.authSource,
+      isTunnelMesh: this.isTunnelMesh,
+      tunnelPolicies: this.tunnelPolicies,
+      mountedServices: this.mountedServices,
+      mountOptions: this.mountOptions,
+      root: this.root,
       registry: new RegistryClient(clone),
       auth: new AuthClient(clone),
       tunnels: new TunnelsClient(clone),
     });
     return clone;
+  }
+
+  public mount(...args: [...ReadonlyArray<object>] | [...ReadonlyArray<object>, WebMountOptions]): this {
+    if (this.root !== this) {
+      this.root.mount(...args);
+      return this;
+    }
+    const { services, options } = splitServicesAndOptions(args);
+    const { acceptTunnels, onTunnelClosed, requireE2E, requireE2EPeer, ...serveOptions } = options as WebMountOptions;
+    if (onTunnelClosed !== undefined && (acceptTunnels === undefined || acceptTunnels === false)) {
+      throw new TypeError("onTunnelClosed needs acceptTunnels");
+    }
+    if (requireE2E === true && (acceptTunnels === undefined || acceptTunnels === false)) {
+      throw new TypeError("requireE2E needs acceptTunnels");
+    }
+    if (requireE2EPeer === true && (acceptTunnels === undefined || acceptTunnels === false)) {
+      throw new TypeError("requireE2EPeer needs acceptTunnels");
+    }
+    this.mountedServices.push(...services);
+    this.mountOptions = { ...this.mountOptions, ...serveOptions };
+    if (acceptTunnels !== undefined && acceptTunnels !== false) {
+      const policy: TunnelPolicy = {
+        accept: acceptTunnels,
+        ...(onTunnelClosed === undefined ? {} : { onClosed: onTunnelClosed }),
+        ...(requireE2E === true ? { requireE2E: true } : {}),
+        ...(requireE2EPeer === true ? { requireE2EPeer: true } : {}),
+      };
+      for (const svc of services) this.tunnelPolicies.set(bindService(svc).definition.name, policy);
+    }
+    return this;
+  }
+
+  public async startServing(options: WebServeOptions = {}): Promise<WebRunningServer> {
+    if (this.root !== this) {
+      return this.root.startServing(options);
+    }
+    if (this.router.isHttp) {
+      throw new TypeError(
+        "Cannot serve services on an HTTP(S) Router; server registration requires WebSocket (ws:// or wss://)",
+      );
+    }
+    if (this.isTunnelMesh) {
+      throw new TypeError("A tunnel Mesh cannot serve services; use a token or anonymous Mesh");
+    }
+    if (this.mountedServices.length === 0) {
+      throw new RangeError("No services mounted on Mesh; call mesh.mount(...) before serving");
+    }
+    if (this.activeServer !== undefined) {
+      throw new Error("Mesh is already serving");
+    }
+    const merged: WebServeOptions = { ...this.mountOptions, ...options };
+    const endpoints = this.router.urls;
+    const server = new WebMeshCallServer({
+      services: [...this.mountedServices],
+      endpoints,
+      ...(this.authorization === undefined ? {} : { authorization: this.authorization }),
+      ...(this.authSource === undefined ? {} : { authSource: this.authSource }),
+      ...(merged.instanceId === undefined ? {} : { instanceId: merged.instanceId }),
+      ...(this.meshOptions.maxFrameSize === undefined ? {} : { maxFrameSize: this.meshOptions.maxFrameSize }),
+      ...(merged.handshakeTimeoutMs !== undefined
+        ? { handshakeTimeoutMs: merged.handshakeTimeoutMs }
+        : this.meshOptions.handshakeTimeoutMs !== undefined
+          ? { handshakeTimeoutMs: this.meshOptions.handshakeTimeoutMs }
+          : {}),
+      ...(this.meshOptions.pingIntervalMs === undefined ? {} : { pingIntervalMs: this.meshOptions.pingIntervalMs }),
+      ...(this.meshOptions.pingTimeoutMs === undefined ? {} : { pingTimeoutMs: this.meshOptions.pingTimeoutMs }),
+      ...(this.meshOptions.reconnect === undefined ? {} : { reconnect: this.meshOptions.reconnect }),
+      ...(this.meshOptions.WebSocket === undefined ? {} : { WebSocket: this.meshOptions.WebSocket }),
+      ...(merged.maxInflight === undefined ? {} : { maxInflight: merged.maxInflight }),
+      ...(merged.strict === undefined ? {} : { strictContracts: merged.strict }),
+      ...(merged.accessLog === undefined ? {} : { accessLog: merged.accessLog }),
+      ...(merged.logLevel === undefined ? {} : { logLevel: merged.logLevel }),
+      ...(merged.logger !== undefined
+        ? { logger: merged.logger }
+        : this.meshOptions.logger !== undefined
+          ? { logger: this.meshOptions.logger }
+          : {}),
+      ...(merged.interceptors === undefined ? {} : { interceptors: merged.interceptors }),
+      tunnelPolicies: this.tunnelPolicies,
+      ...(merged.e2ePrivateKey === undefined ? {} : { e2ePrivateKey: checkE2EPrivateKey(merged.e2ePrivateKey) }),
+      ...(merged.authorizeE2EPeer === undefined ? {} : { authorizeE2EPeer: merged.authorizeE2EPeer }),
+      ...(merged.e2ePairingPsk === undefined ? {} : { e2ePairingPsk: merged.e2ePairingPsk }),
+    });
+    await server.start();
+    const running = new WebRunningServer(
+      server,
+      endpoints[0]!,
+      server.instanceId,
+      merged.drainTimeoutMs,
+      () => {
+        if (this.activeServer === running) {
+          this.activeServer = undefined;
+        }
+      },
+    );
+    this.activeServer = running;
+    return running;
   }
 
   public async connect(): Promise<this> {
@@ -733,6 +916,9 @@ export class Mesh implements MeshCallRpc {
   }
 
   public async close(): Promise<void> {
+    if (this.root === this && this.activeServer !== undefined) {
+      await this.activeServer.close();
+    }
     // fetch keeps no persistent connection.
     if (this.transport instanceof WebSocketTransport) await this.transport.close();
   }

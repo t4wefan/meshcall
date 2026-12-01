@@ -640,7 +640,7 @@ _, _ = chunk, err
 
 ### 从浏览器、边缘运行时或 curl 调用
 
-生成的 TypeScript 客户端可以直接接收来自 `meshcall/web`（不依赖 Node）的 `Mesh`。Router URL 决定传输方式：`wss://` 通过浏览器自带的 `WebSocket` 收发协议帧，全部调用形状（包括 duplex）都可用；浏览器无法在 WebSocket 上设置请求头，因此凭据放在第一帧（`hello`）中，绝不放进 URL。`https://` 则通过 `fetch` 调用 Router 的 HTTP API（同一端口，`/v1/` 路径下）：支持一元与流式调用，不支持 duplex。
+生成的 TypeScript 客户端可以直接接收来自 `meshcall/web`（不依赖 Node）的 `Mesh`。Router URL 决定传输方式：`wss://` 通过浏览器自带的 `WebSocket` 收发协议帧，全部调用形状（包括 duplex）都可用，也可以通过 `mesh.mount(...)` 与 `await mesh.startServing()` 直接在浏览器中向 Router 注册并提供 `@service` 服务（包括隧道与端到端加密）；浏览器无法在 WebSocket 上设置请求头，因此凭据放在第一帧（`hello`）中，绝不放进 URL。`https://` 则通过 `fetch` 调用 Router 的 HTTP API（同一端口，`/v1/` 路径下）：支持一元与流式调用，不支持 duplex 与服务端注册。
 
 ```typescript
 import { Mesh, Router } from "meshcall/web";
