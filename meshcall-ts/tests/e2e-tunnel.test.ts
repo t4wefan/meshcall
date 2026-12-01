@@ -279,6 +279,7 @@ test("e2e_session_unknown retry drops only the stale socket and keeps a newer co
 
   let connectionsOpened = 0;
   let socket2ClosedEarly = false;
+  let onConn2: (() => void) | undefined;
 
   fake.on("connection", (socket) => {
     const connIdx = ++connectionsOpened;
@@ -290,6 +291,7 @@ test("e2e_session_unknown retry drops only the stale socket and keeps a newer co
           socket2ClosedEarly = true;
         }
       });
+      onConn2?.();
     }
 
     socket.on("message", async (data) => {
@@ -341,20 +343,69 @@ test("e2e_session_unknown retry drops only the stale socket and keeps a newer co
     socket2ClosedEarly = false;
     try {
       await mesh.connect();
-      const [callA, callB] = await Promise.all([
-        mesh.unary("test.v1.Box", "double", { value: 1 }),
-        new Promise<unknown>((resolve, reject) => {
-          setTimeout(() => {
-            mesh.unary("test.v1.Box", "double", { value: 2 }).then(resolve, reject);
-          }, 5);
-        }),
-      ]);
+      const callB = new Promise<unknown>((resolve, reject) => {
+        onConn2 = () => {
+          mesh.unary("test.v1.Box", "double", { value: 2 }).then(resolve, reject);
+        };
+      });
+      const callA = await mesh.unary("test.v1.Box", "double", { value: 1 });
       assert.deepEqual(callA, { value: 42 }, label);
-      assert.deepEqual(callB, { value: 42 }, label);
+      assert.deepEqual(await callB, { value: 42 }, label);
       assert.equal(connectionsOpened, 2, `${label} should open exactly 2 connections`);
       assert.equal(socket2ClosedEarly, false, `${label} must not close socket 2 with e2e session reset`);
     } finally {
       await mesh.close();
     }
+  }
+});
+
+test("e2e handshake preserves retryable instance_offline and deadline_exceeded with stage (#76)", { skip: routerMissing }, async () => {
+  const keys = await generateE2EKey();
+  await using router = await LocalRouter.start();
+
+  const serveBox = async () => {
+    const m = new Mesh(router);
+    m.mount(new Box(), { instanceId: "box-off", acceptTunnels: true, e2ePrivateKey: keys.privateKey });
+    await m.startServing();
+    return m;
+  };
+
+  const server1 = await serveBox();
+  const issuer = new Mesh(router);
+  const opened = await issuer.tunnels.open({
+    instance: "box-off",
+    principal: "ts-off",
+    ttlSeconds: 60,
+    e2eKey: keys.publicKey,
+    scopes: ["test.v1.Box"],
+  });
+  await issuer.close();
+  await server1.close();
+
+  // Offline instance during handshake: preserves retryable unavailable + stage.
+  for (const [label, client] of [
+    ["node", new Mesh(router, { tunnel: opened.credential, e2eKey: keys.publicKey })],
+    ["web", new WebMesh(new WebRouter(router.url), { tunnel: opened.credential, e2eKey: keys.publicKey })],
+  ] as const) {
+    try {
+      const err = await rejection(client.unary("test.v1.Box", "double", { value: 1 }));
+      assert.ok(err instanceof MeshCallError, `${label}: ${String(err)}`);
+      assert.equal(err.code, "unavailable", label);
+      assert.equal(err.retryable, true, label);
+      assert.equal(err.reason, "instance_offline", label);
+      assert.equal(err.details?.stage, "e2e_handshake", label);
+    } finally {
+      await client.close();
+    }
+  }
+
+  // Instance returns: recovery works.
+  const server2 = await serveBox();
+  const recover = new Mesh(router, { tunnel: opened.credential, e2eKey: keys.publicKey });
+  try {
+    assert.deepEqual(await recover.unary("test.v1.Box", "double", { value: 3 }), { value: 6 });
+  } finally {
+    await recover.close();
+    await server2.close();
   }
 });

@@ -601,7 +601,14 @@ private func handshakeAnswer(_ reply: Frame) throws -> JSONValue {
             // The instance's own answer: it refused the handshake.
             throw MeshCallError(.unauthenticated, error["message"]?.stringValue ?? "", details: details)
         }
-        throw handshakeFailed((error["code"]?.stringValue ?? "") + ": " + (error["message"]?.stringValue ?? ""))
+        let code = error["code"]?.stringValue ?? ErrorCode.unavailable.rawValue
+        let message = error["message"]?.stringValue ?? ""
+        let retryable = error["retryable"]?.boolValue ?? false
+        throw MeshCallError(
+            ErrorCode(code),
+            message,
+            retryable: retryable,
+            details: details.merging(["stage": .string("e2e_handshake")]) { _, new in new })
     }
     guard reply.kind == "call.result" else { throw handshakeFailed("unexpected " + reply.kind) }
     return reply.payload

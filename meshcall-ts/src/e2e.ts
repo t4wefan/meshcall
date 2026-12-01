@@ -916,5 +916,8 @@ function handshakeError(frame: CallErrorFrame): MeshCallError {
     // The instance's own answer: it refused the handshake.
     return new UnauthenticatedError(frame.error.message, { details: frame.error.details });
   }
-  return handshakeFailed(frame.error.code + ": " + frame.error.message, "client");
+  return MeshCallError.fromCode(frame.error.code, frame.error.message, {
+    ...(frame.error.retryable === undefined ? {} : { retryable: frame.error.retryable }),
+    details: { ...(frame.error.details ?? {}), stage: "e2e_handshake" },
+  });
 }

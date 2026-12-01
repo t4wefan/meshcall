@@ -111,6 +111,9 @@ func (e *Env) startRouter() error {
 }
 
 func (e *Env) startFixture() error {
+	if e.fixture != nil {
+		return nil
+	}
 	cmd := exec.CommandContext(e.ctx, e.opts.Fixture[0], e.opts.Fixture[1:]...)
 	cmd.Env = append(os.Environ(),
 		fmt.Sprintf("MESHCALL_ROUTER_URL=ws://127.0.0.1:%d", e.port),
@@ -190,6 +193,11 @@ func (e *Env) Do(command string) error {
 	case "resume_router":
 		e.proxy.setPaused(false)
 		return nil
+	case "stop_fixture":
+		e.stopFixture()
+		return e.waitUnregistered()
+	case "start_fixture":
+		return e.startFixture()
 	case "restart_fixture":
 		// Stopped, not drained: it re-registers and has lost its E2E sessions.
 		// The old registration must be gone first, or the wait below would
@@ -209,6 +217,7 @@ func (e *Env) stopFixture() {
 	if e.fixture == nil || e.fixture.Process == nil {
 		return
 	}
+	defer func() { e.fixture = nil }()
 	if err := signalGroup(e.fixture.Process, os.Interrupt); err == nil {
 		select {
 		case <-e.exited:

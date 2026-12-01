@@ -913,13 +913,23 @@ export class MeshCallClient implements MeshCallRpc {
     try {
       await new Promise<void>((resolve, reject) => {
         let ready = false;
+        let handshaking = false;
+        const withStage = (error: unknown): unknown => {
+          if (!handshaking || !(error instanceof MeshCallError) || error.reason === "e2e_handshake_failed") {
+            return error;
+          }
+          return MeshCallError.fromCode(error.code, error.message, {
+            retryable: error.retryable,
+            details: { ...(error.details ?? {}), stage: "e2e_handshake" },
+          });
+        };
         const fail = (error: unknown) => {
           clearTimeout(timer);
-          reject(error);
+          reject(withStage(error));
           writer.close();
           socket.close();
         };
-        const expire = () => fail(new DeadlineExceededError("MeshCall handshake timed out"));
+        const expire = () => fail(new DeadlineExceededError(handshaking ? "End-to-end handshake timed out" : "MeshCall handshake timed out"));
         let timer = setTimeout(expire, timeout);
         socket.once("open", () => {
           void writer.send({
@@ -944,7 +954,6 @@ export class MeshCallClient implements MeshCallRpc {
         // After hello.ack on an E2E tunnel: the instance must answer the
         // handshake towards the pinned key before any call is made.
         let handshake: ClientHandshake | undefined;
-        let handshaking = false;
         socket.on("message", (data) => {
           if (ready) {
             this.handleMessage(data, socket);

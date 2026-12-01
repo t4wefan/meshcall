@@ -2,11 +2,16 @@ package meshcall_test
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
 
 	meshcall "github.com/t4wefan/meshcall/meshcall-go"
 )
@@ -175,5 +180,108 @@ func TestEndToEndSealedTunnel(t *testing.T) {
 	}
 	if doubled.Value != 4 {
 		t.Fatalf("after the restart: %+v", doubled)
+	}
+}
+
+func TestE2EHandshakePreservesRetryableAndDeadlineErrors(t *testing.T) {
+	if os.Getenv("MESHCALL_ROUTER_BINARY") == "" {
+		t.Skip("set MESHCALL_ROUTER_BINARY to run Router tests")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	router, err := meshcall.StartLocalRouter(ctx, meshcall.WithPort(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = router.Stop() }()
+
+	private, public, err := meshcall.GenerateE2EKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	serveBox := func() *meshcall.RunningServer {
+		box := meshcall.NewMesh(router).Mount(fixture(new(atomic.Int32)), meshcall.WithAcceptTunnels(nil))
+		running, err := box.StartServing(ctx, meshcall.WithInstanceID("box-off"), meshcall.WithE2EPrivateKey(private))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return running
+	}
+
+	running := serveBox()
+	issuer := meshcall.NewMesh(router)
+	defer func() { _ = issuer.Close() }()
+
+	opened, err := issuer.Tunnels().Open(ctx, meshcall.OpenTunnelRequest{
+		Instance:   "box-off",
+		Principal:  "off-check",
+		TTLSeconds: 60,
+		E2EKey:     public,
+		Scopes:     []meshcall.TunnelScope{{Service: "test.v1.Go"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Instance goes offline before handshake: retryable unavailable + stage=e2e_handshake.
+	_ = running.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	client := meshcall.NewMesh(meshcall.NewRouter(router.URL()), meshcall.WithTunnel(opened.Credential), meshcall.WithE2EKey(public))
+	defer func() { _ = client.Close() }()
+
+	for {
+		_, err = meshcall.Unary[Num, Num](ctx, client, "test.v1.Go", "double", Num{Value: 1})
+		e, ok := meshcall.AsError(err)
+		if ok && e.Code == meshcall.CodeUnavailable && e.Retryable && e.Reason() == "instance_offline" && e.Details["stage"] == "e2e_handshake" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected retryable unavailable/instance_offline with stage=e2e_handshake, got %#v", err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Instance comes back: next call succeeds.
+	running2 := serveBox()
+	defer func() { _ = running2.Close() }()
+	got, err := meshcall.Unary[Num, Num](ctx, client, "test.v1.Go", "double", Num{Value: 3})
+	if err != nil || got.Value != 6 {
+		t.Fatalf("recovery after offline handshake failed: got=%+v err=%v", got, err)
+	}
+
+	// Handshake timeout preserves deadline_exceeded with stage=e2e_handshake.
+	silent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.CloseNow()
+		for {
+			_, data, err := c.Read(r.Context())
+			if err != nil {
+				return
+			}
+			var f map[string]any
+			if json.Unmarshal(data, &f) == nil && f["kind"] == "hello" {
+				ack, _ := json.Marshal(map[string]any{"kind": "hello.ack", "protocol": "meshcall/1", "connection_id": "silent"})
+				_ = c.Write(r.Context(), websocket.MessageText, ack)
+			}
+		}
+	}))
+	defer silent.Close()
+	silentURL := "ws" + strings.TrimPrefix(silent.URL, "http")
+	timeoutClient := meshcall.NewMesh(
+		meshcall.NewRouter(silentURL),
+		meshcall.WithTunnel(opened.Credential),
+		meshcall.WithE2EKey(public),
+		meshcall.WithHandshakeTimeout(80*time.Millisecond),
+	)
+	defer func() { _ = timeoutClient.Close() }()
+	_, err = meshcall.Unary[Num, Num](ctx, timeoutClient, "test.v1.Go", "double", Num{Value: 1})
+	te, ok := meshcall.AsError(err)
+	if !ok || te.Code != meshcall.CodeDeadlineExceeded || te.Details["stage"] != "e2e_handshake" {
+		t.Fatalf("expected deadline_exceeded with stage=e2e_handshake, got %#v", err)
 	}
 }

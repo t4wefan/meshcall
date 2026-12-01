@@ -50,10 +50,12 @@ from meshcall.e2e import (
     tunnel_prologue,
 )
 from meshcall.errors import (
+    DeadlineExceededError,
     DriverStateError,
     MeshCallError,
     ProtocolError,
     UnauthenticatedError,
+    UnavailableError,
 )
 from meshcall.protocol import (
     PROTOCOL_VERSION,
@@ -230,7 +232,34 @@ class WebSocketClientDriver(ClientDriver):
             if response.protocol != PROTOCOL_VERSION:
                 raise ProtocolError(f"Unsupported protocol: {response.protocol}")
             if self.e2e_key is not None:
-                connection.e2e = await self._e2e_handshake(connection)
+                try:
+                    connection.e2e = await self._e2e_handshake(connection)
+                except PeerClosedError as exc:
+                    err = exc.error
+                    if err.reason != "e2e_handshake_failed":
+                        err = MeshCallError.from_code(
+                            err.code,
+                            err.message,
+                            retryable=err.retryable,
+                            details={**(err.details or {}), "stage": "e2e_handshake"},
+                        )
+                    raise err from exc
+                except MeshCallError as exc:
+                    details = exc.details or {}
+                    if exc.reason != "e2e_handshake_failed" and "stage" not in details:
+                        raise MeshCallError.from_code(
+                            exc.code,
+                            exc.message,
+                            retryable=exc.retryable,
+                            details={**details, "stage": "e2e_handshake"},
+                        ) from exc
+                    raise
+                except (OSError, ConnectionError) as exc:
+                    raise UnavailableError(
+                        f"End-to-end handshake interrupted: {exc}",
+                        retryable=True,
+                        details={"source": "client", "stage": "e2e_handshake"},
+                    ) from exc
         except PeerClosedError as exc:
             await connection.close()
             raise exc.error from exc
@@ -797,29 +826,42 @@ async def _tunnel_host_call(
 ) -> dict[str, Any]:
     """One TunnelHost/handshake call before any other call on the connection."""
     call_id = uuid.uuid4().hex
-    await connection.send(
-        CallOpenFrame(
-            call_id=call_id,
-            service=TUNNEL_HOST_SERVICE,
-            method="handshake",
-            payload=payload,
-            timeout_ms=timeout_ms,
-        )
-    )
-    while True:
-        frame = await connection.receive()
-        if getattr(frame, "call_id", None) != call_id:
-            continue
-        if isinstance(frame, CallErrorFrame):
-            details = frame.error.details or {}
-            if details.get("reason") == "e2e_handshake_failed":
-                # The instance's own answer: it refused the handshake.
-                raise UnauthenticatedError(frame.error.message, details=details)
-            raise handshake_failed(
-                f"{frame.error.code}: {frame.error.message}", "client"
+
+    async def _exchange() -> dict[str, Any]:
+        await connection.send(
+            CallOpenFrame(
+                call_id=call_id,
+                service=TUNNEL_HOST_SERVICE,
+                method="handshake",
+                payload=payload,
+                timeout_ms=timeout_ms,
             )
-        if isinstance(frame, CallResultFrame):
-            return frame.payload if isinstance(frame.payload, dict) else {}
+        )
+        while True:
+            frame = await connection.receive()
+            if getattr(frame, "call_id", None) != call_id:
+                continue
+            if isinstance(frame, CallErrorFrame):
+                details = frame.error.details or {}
+                if details.get("reason") == "e2e_handshake_failed":
+                    # The instance's own answer: it refused the handshake.
+                    raise UnauthenticatedError(frame.error.message, details=details)
+                raise MeshCallError.from_code(
+                    frame.error.code,
+                    frame.error.message,
+                    retryable=frame.error.retryable,
+                    details={**details, "stage": "e2e_handshake"},
+                )
+            if isinstance(frame, CallResultFrame):
+                return frame.payload if isinstance(frame.payload, dict) else {}
+
+    try:
+        return await asyncio.wait_for(_exchange(), timeout=timeout_ms / 1000.0)
+    except TimeoutError as exc:
+        raise DeadlineExceededError(
+            "End-to-end handshake timed out",
+            details={"source": "client", "stage": "e2e_handshake"},
+        ) from exc
 
 
 async def _connect_endpoint(**options: Any) -> ClientConnection:

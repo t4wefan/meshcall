@@ -88,8 +88,17 @@ class Connection {
     if (Socket === undefined) throw new UnavailableError("No WebSocket implementation is available", { retryable: false });
     this.socket = new Socket(url);
     this.ready = new Promise<void>((resolve, reject) => {
+      const withStage = (error: unknown): unknown => {
+        if (!this.handshaking || !(error instanceof MeshCallError) || error.reason === "e2e_handshake_failed") {
+          return error;
+        }
+        return MeshCallError.fromCode(error.code, error.message, {
+          retryable: error.retryable,
+          details: { ...(error.details ?? {}), stage: "e2e_handshake" },
+        });
+      };
       const expire = () => {
-        reject(new DeadlineExceededError("Router handshake timed out", { details: { source: "client" } }));
+        reject(withStage(new DeadlineExceededError("Router handshake timed out", { details: { source: "client" } })));
         this.close();
       };
       let timer = setTimeout(expire, options.handshakeTimeoutMs ?? 10_000);
@@ -159,7 +168,7 @@ class Connection {
       };
       this.socket.onclose = (event: CloseEvent) => {
         clearTimeout(timer);
-        const error = closeError(event.code, event.reason) ?? new UnavailableError("Connection was lost", { retryable: true });
+        const error = withStage(closeError(event.code, event.reason) ?? new UnavailableError("Connection was lost", { retryable: true })) as MeshCallError;
         reject(error);
         this.gone(error);
       };

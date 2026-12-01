@@ -537,17 +537,41 @@ func (c *Client) tunnelHostCall(conn *conn, payload map[string]string, timeout t
 	failed := func(why string) *Error {
 		return detailed(CodeUnauthenticated, "End-to-end handshake failed: "+why, "client", "e2e_handshake_failed", false)
 	}
+	withHandshakeStage := func(err error) *Error {
+		var base *Error
+		switch e, ok := AsError(err); {
+		case ok:
+			if e.Reason() == "e2e_handshake_failed" {
+				return e
+			}
+			cp := *e
+			base = &cp
+		case errors.Is(err, context.DeadlineExceeded) || err.Error() == "handshake timed out":
+			base = detailed(CodeDeadlineExceeded, "End-to-end handshake timed out", "client", "", false)
+		case errors.Is(err, context.Canceled):
+			base = detailed(CodeCancelled, err.Error(), "client", "", false)
+		default:
+			base = detailed(CodeUnavailable, "End-to-end handshake interrupted: "+err.Error(), "client", "", true)
+		}
+		details := make(map[string]any, len(base.Details)+1)
+		for k, v := range base.Details {
+			details[k] = v
+		}
+		details["stage"] = "e2e_handshake"
+		base.Details = details
+		return base
+	}
 	id := randomID()
 	request, _ := json.Marshal(payload)
 	timeoutMS := timeout.Milliseconds()
 	if err := conn.send(frame{Kind: "call.open", CallID: id, Service: tunnelHostService, Method: "handshake", Payload: request, TimeoutMS: &timeoutMS}); err != nil {
-		return nil, failed(err.Error())
+		return nil, withHandshakeStage(err)
 	}
 	deadline := time.Now().Add(timeout)
 	for {
 		f, err := receiveWithin(conn, max(time.Millisecond, time.Until(deadline)))
 		if err != nil {
-			return nil, failed(err.Error())
+			return nil, withHandshakeStage(err)
 		}
 		if f.CallID != id {
 			continue
@@ -558,9 +582,11 @@ func (c *Client) tunnelHostCall(conn *conn, payload map[string]string, timeout t
 			if e.Reason() == "e2e_handshake_failed" {
 				return nil, e // the instance's own answer: it refused the handshake
 			}
-			return nil, failed(e.Code + ": " + e.Message)
+			return nil, withHandshakeStage(e)
 		case "call.result":
 			return f.Payload, nil
+		default:
+			return nil, failed("unexpected " + f.Kind)
 		}
 	}
 }

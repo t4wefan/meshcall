@@ -20,7 +20,12 @@ from meshcall import (
     method,
     service,
 )
-from meshcall.errors import MeshCallError, PermissionDeniedError, UnauthenticatedError
+from meshcall.errors import (
+    MeshCallError,
+    PermissionDeniedError,
+    UnauthenticatedError,
+    UnavailableError,
+)
 
 
 class Num(BaseModel):
@@ -190,3 +195,46 @@ def test_e2e_key_needs_a_tunnel_and_a_websocket_router() -> None:
         Mesh(Router("http://127.0.0.1:1"), tunnel="mtun_e2e.x")
     with pytest.raises(ValueError, match="require_e2e needs accept_tunnels"):
         Mesh(Router("ws://127.0.0.1:1")).mount(Box(), require_e2e=True)
+
+
+async def test_e2e_handshake_preserves_retryable_and_deadline_errors() -> None:
+    keys = generate_e2e_key()
+
+    def make_box(router: LocalRouter) -> Mesh:
+        m = Mesh(router)
+        m.mount(
+            Box(),
+            instance_id="box-off",
+            accept_tunnels=True,
+            e2e_private_key=keys.private_key,
+        )
+        return m
+
+    async with LocalRouter(port=0) as router:
+        stack = contextlib.AsyncExitStack()
+        await stack.enter_async_context(make_box(router).serve(access_log=False))
+        async with Mesh(router) as issuer:
+            opened = await issuer.tunnels.open(
+                instance="box-off",
+                principal="py-off",
+                ttl_seconds=60,
+                e2e_key=keys.public_key,
+                scopes=["test.v1.Box"],
+            )
+        await stack.aclose()
+
+        client = Mesh(router, tunnel=opened.credential, e2e_key=keys.public_key)
+        try:
+            with pytest.raises(UnavailableError) as offline_exc:
+                await client.call_unary("test.v1.Box", "double", Num(value=1), Num)
+            assert offline_exc.value.retryable is True
+            assert offline_exc.value.reason == "instance_offline"
+            assert (offline_exc.value.details or {}).get("stage") == "e2e_handshake"
+
+            async with make_box(router).serve(access_log=False):
+                got = await client.call_unary(
+                    "test.v1.Box", "double", Num(value=3), Num
+                )
+                assert got == Num(value=6)
+        finally:
+            await client.close()

@@ -449,8 +449,15 @@ instance too. The Router routes this method only from a connection of an E2E
 tunnel, to its target, with the tunnel metadata set; to any other connection
 it is refused like any reserved method it may not call (`permission_denied`
 with `reason: "tunnel_scope"` on a plain tunnel; elsewhere `method_not_found`,
-or `permission_denied` first for a connection without call permission). The
-session id is the first 16 bytes of the handshake hash, hex; the instance
+or `permission_denied` first for a connection without call permission). Only
+key, verification, and instance handshake refusals (a malformed key, the
+instance's own `e2e_handshake_failed` answer, an unverifiable message 2, or an
+unexpected handshake frame) produce `unauthenticated` with
+`reason: "e2e_handshake_failed"`. Any other failure interrupting the handshake
+(`instance_offline`, `unavailable`, `deadline_exceeded`, `cancelled`, or
+transport loss) preserves its original `code` and `retryable` flag with
+`details.stage = "e2e_handshake"`, so retry and reconnect logic keep working.
+The session id is the first 16 bytes of the handshake hash, hex; the instance
 keeps the session under that tunnel. The two keys of the Noise `Split()` seal
 client → instance and instance → client. The instance keeps at most 16
 sessions per tunnel (the oldest is dropped) and drops them when the tunnel
