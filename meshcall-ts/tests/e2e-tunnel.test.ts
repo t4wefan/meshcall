@@ -279,6 +279,7 @@ test("e2e_session_unknown retry drops only the stale socket and keeps a newer co
 
   let connectionsOpened = 0;
   let socket2ClosedEarly = false;
+  let onConn2: (() => void) | undefined;
 
   fake.on("connection", (socket) => {
     const connIdx = ++connectionsOpened;
@@ -290,6 +291,7 @@ test("e2e_session_unknown retry drops only the stale socket and keeps a newer co
           socket2ClosedEarly = true;
         }
       });
+      onConn2?.();
     }
 
     socket.on("message", async (data) => {
@@ -341,16 +343,14 @@ test("e2e_session_unknown retry drops only the stale socket and keeps a newer co
     socket2ClosedEarly = false;
     try {
       await mesh.connect();
-      const [callA, callB] = await Promise.all([
-        mesh.unary("test.v1.Box", "double", { value: 1 }),
-        new Promise<unknown>((resolve, reject) => {
-          setTimeout(() => {
-            mesh.unary("test.v1.Box", "double", { value: 2 }).then(resolve, reject);
-          }, 5);
-        }),
-      ]);
+      const callB = new Promise<unknown>((resolve, reject) => {
+        onConn2 = () => {
+          mesh.unary("test.v1.Box", "double", { value: 2 }).then(resolve, reject);
+        };
+      });
+      const callA = await mesh.unary("test.v1.Box", "double", { value: 1 });
       assert.deepEqual(callA, { value: 42 }, label);
-      assert.deepEqual(callB, { value: 42 }, label);
+      assert.deepEqual(await callB, { value: 42 }, label);
       assert.equal(connectionsOpened, 2, `${label} should open exactly 2 connections`);
       assert.equal(socket2ClosedEarly, false, `${label} must not close socket 2 with e2e session reset`);
     } finally {

@@ -565,7 +565,7 @@ private fun handshakeAnswer(reply: Frame): JsonObject {
         throw MeshCallException.fromCode(
             reply.error.code,
             reply.error.message,
-            retryable = reply.error.retryable,
+            retryable = reply.error.retryable ?: false,
             details = details.plus("stage", JsonPrimitive("e2e_handshake")),
         )
     }
