@@ -87,8 +87,8 @@ Router 在内存中仅维护四张轻量表：客户端连接表、服务实例�
 
 多个边缘 `meshcall-router` 节点可通过共享 **etcd** 组成集群，共享成员状态与实例目录，并在节点之间保持经过认证的长连接链路转发调用：
 
-- **单引导地址接入**：服务与客户端只需向 `Router(...)` 配置一个引导地址（或边缘节点前的 DNS / 负载均衡器）。边缘节点可通过 `--cluster-public-url` 广播集群公网地址，Go、Python 与 TypeScript 运行时会自动调用 `meshcall.router.v1.Endpoints/list` 发现集群其余边缘并在断线重连时自动故障转移。本机 Router（`--unix-socket` / `--pipe` 或 `LocalRouter`）始终独立运行，不加入集群。
-- **已实现集群范围与后续规划**：现已支持集群成员租约、共享实例目录、跨节点定向实例调用（`instance_id`）、跨节点无目标负载均衡（`round_robin` / `least_inflight` / `random` 优先本机并在满载或熔断时跨节点溢出，`sticky` 与 `disabled` 全集群一致）、基于一致性哈希去重归属节点的跨节点幂等去重、跨节点共享临时 Token（`AuthService`）、共享隧道（`TunnelService`/`TunnelHost`，含端到端加密与跨节点宿主故障转移）、全局吊销与全集群视图（`Registry` / `GET /v1/services` / `router inspect`），以及内置 `meshcall.router.v1.Endpoints` 服务和 Go / Python / TypeScript 客户端与服务端的自动边缘故障转移（Swift 与 JVM 运行时将在 #88 后续跟进）。
+- **单引导地址接入**：服务与客户端只需向 `Router(...)` 配置一个引导地址（或边缘节点前的 DNS / 负载均衡器）。边缘节点可通过 `--cluster-public-url` 广播集群公网地址，Go、Python、TypeScript、Swift 与 JVM 运行时会自动调用 `meshcall.router.v1.Endpoints/list` 发现集群其余边缘并在断线重连时自动故障转移。本机 Router（`--unix-socket` / `--pipe` 或 `LocalRouter`）始终独立运行，不加入集群。
+- **已实现集群范围**：现已支持集群成员租约、共享实例目录、跨节点定向实例调用（`instance_id`）、跨节点无目标负载均衡（`round_robin` / `least_inflight` / `random` 优先本机并在满载或熔断时跨节点溢出，`sticky` 与 `disabled` 全集群一致）、基于一致性哈希去重归属节点的跨节点幂等去重、跨节点共享临时 Token（`AuthService`）、共享隧道（`TunnelService`/`TunnelHost`，含端到端加密与跨节点宿主故障转移）、全局吊销与全集群视图（`Registry` / `GET /v1/services` / `router inspect`），以及内置 `meshcall.router.v1.Endpoints` 服务和 Go / Python / TypeScript / Swift / JVM 运行时的自动边缘故障转移。
 - **集群配置参数**（均支持 `MESHCALL_ROUTER_<FLAG>` 环境变量）：
   - `--cluster-etcd`：逗号分隔的 etcd 端点，设置即开启集群模式（不可与 `--unix-socket` 或 `--pipe` 同用）。
   - `--cluster-public-url`：逗号分隔的 `ws://` / `wss://` 公网接入地址，经由 `meshcall.router.v1.Endpoints/list` 对外广播。

@@ -289,7 +289,6 @@ Router 拒绝凭据时（HTTP 401、关闭码 4401），配置了凭据函数的
 - **访问权限**：任意已认证的 WebSocket 对端——包括 `server` 角色账号/Token 与普通/端到端隧道连接——无需在 `call` ACL 中额外授权即可调用 `Endpoints/list`；与其它 Router 内置服务一样始终明文传输，绝不密封。
 - **存储故障降级**：即使集群存储（`etcd`）失联，各边缘仍继续返回最近缓存的端点列表并标记 `"stale": true`。
 - **运行时自动故障转移**：运行时在收到 `hello.ack` 后查询 `Endpoints/list`，并按 `refresh_after_seconds`（钳位在 `5s`–`300s`）周期刷新；断线重连时将已发现的非本节点 `ws://`/`wss://` 候选排在重连列表后续试拨，且配置为 `wss://` 时绝不降级到 `ws://`。
->>>>>>> origin/main
 
 ## 超时（Timeouts）
 

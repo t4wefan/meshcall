@@ -26,6 +26,10 @@ matching `meshcall-go/vX.Y.Z` tag.
   `unavailable` / `credential_source`; a credential of the wrong kind raises
   `CredentialSourceError`. Swift and the JVM do not have it yet. See
   docs/protocol.md → Credential sources.
+- **Swift and JVM cluster endpoint discovery and failover** (#88). Both
+  clients now query `meshcall.router.v1.Endpoints/list` after connecting and
+  refresh in the background, failing over to discovered alternate edge URLs on
+  reconnect without downgrading `wss://` to `ws://`.
 
 ### Changed
 

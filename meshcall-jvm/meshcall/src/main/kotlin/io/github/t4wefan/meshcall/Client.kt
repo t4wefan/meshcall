@@ -12,13 +12,17 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -41,9 +45,10 @@ internal class ClientOptions(
 )
 
 /** One established connection and, on an end-to-end tunnel, its session. */
-internal class Link(val connection: Connection) {
+internal class Link(val connection: Connection, val endpoint: String) {
     @Volatile var e2e: E2ESession? = null
     @Volatile var ready = false
+    @Volatile var endpointsJob: Job? = null
 
     /** Set before the link's calls are failed, so a call registered meanwhile sees it. */
     @Volatile var lost: MeshCallException? = null
@@ -67,6 +72,7 @@ internal class MeshCallClient(
     private val peerId: String,
     private val options: ClientOptions,
     val scope: CoroutineScope,
+    private val socketFactory: ((String, Request, WebSocketListener) -> WebSocket)? = null,
 ) {
     private val lock = Any()
     @Volatile private var current: Link? = null
@@ -82,15 +88,19 @@ internal class MeshCallClient(
     @Volatile private var refused: UnauthenticatedException? = null
     @Volatile private var closed = false
     private val calls = ConcurrentHashMap<String, ActiveCall>()
+    private val internalCalls = ConcurrentHashMap<String, Pair<Link, CompletableDeferred<Frame>>>()
 
     /** Index of the endpoint in use (or to try first); advances on failure. */
     @Volatile private var cursor = 0
+    @Volatile private var activeEndpoint: String? = null
+    @Volatile private var discoveredOther: List<String> = emptyList()
 
     init {
         require(endpoints.isNotEmpty()) { "At least one endpoint is required" }
     }
 
-    val endpoint: String get() = endpoints[cursor % endpoints.size]
+    val endpoint: String get() = activeEndpoint ?: endpoints[cursor % endpoints.size]
+    internal val discoveredEndpoints: List<String> get() = discoveredOther
 
     // --- connecting ---------------------------------------------------------------------
 
@@ -146,14 +156,21 @@ internal class MeshCallClient(
         }
     }
 
-    /** One pass over the endpoints, starting from the last good one. */
+    /** One pass over candidate endpoints: discovered alternate edges first after a loss. */
     private suspend fun openAnyEndpoint(): Link {
+        val discovered = discoveredOther
+        val candidates = if (everConnected && discovered.isNotEmpty()) {
+            buildFailoverEndpoints(discovered, endpoints, cursor, activeEndpoint)
+        } else {
+            List(endpoints.size) { offset -> endpoints[(cursor + offset) % endpoints.size] }
+        }
         var last: Throwable? = null
-        for (offset in endpoints.indices) {
-            val index = (cursor + offset) % endpoints.size
+        for (ep in candidates) {
             try {
-                val link = open(endpoints[index])
-                cursor = index
+                val link = open(ep)
+                activeEndpoint = ep
+                val idx = endpoints.indexOf(ep)
+                if (idx >= 0) cursor = idx
                 return link
             } catch (error: CancellationException) {
                 throw error
@@ -187,6 +204,7 @@ internal class MeshCallClient(
             link.ready = true
             synchronized(lock) { current = link }
             link.connection.startKeepalive()
+            startEndpointsRefresh(link)
             ready.complete(link)
         }
 
@@ -288,7 +306,7 @@ internal class MeshCallClient(
                 }
             },
         )
-        link = Link(connection)
+        link = Link(connection, endpoint)
         val request = try {
             Request.Builder().url(endpoint).apply {
                 options.credentials?.let { header("Authorization", it.authorization) }
@@ -302,7 +320,7 @@ internal class MeshCallClient(
             .pingInterval(0, TimeUnit.MILLISECONDS) // keepalive is protocol-level ping/pong
             .readTimeout(0, TimeUnit.MILLISECONDS)
             .build()
-        connection.attach(client.newWebSocket(request, connection))
+        connection.attach(socketFactory?.invoke(endpoint, request, connection) ?: client.newWebSocket(request, connection))
         try {
             while (true) {
                 val left = deadline.get() - nowMs()
@@ -337,6 +355,14 @@ internal class MeshCallClient(
 
     private fun route(link: Link, frame: Frame) {
         val callId = frame.callId ?: return
+        if (frame is Frame.CallResult || frame is Frame.CallError) {
+            val internal = internalCalls[callId]
+            if (internal != null && internal.first === link) {
+                internalCalls.remove(callId, internal)
+                internal.second.complete(frame)
+                return
+            }
+        }
         val call = calls[callId] ?: return
         if (call.link !== link) return
         var opened = frame
@@ -387,9 +413,79 @@ internal class MeshCallClient(
             if (current === link) current = null
         }
         link.lost = error
+        link.endpointsJob?.cancel()
         link.connection.close(error)
         for (call in calls.values) {
             if (call.link === link) call.fail(error)
+        }
+        val iterator = internalCalls.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (entry.value.first === link) {
+                iterator.remove()
+                entry.value.second.completeExceptionally(error)
+            }
+        }
+    }
+
+    private fun startEndpointsRefresh(link: Link) {
+        if (!isWebSocketUrl(link.endpoint)) return
+        link.endpointsJob?.cancel()
+        link.endpointsJob = scope.launch { refreshEndpointsLoop(link) }
+    }
+
+    private suspend fun refreshEndpointsLoop(link: Link) {
+        while (currentCoroutineContext().isActive && current === link && !closed && link.lost == null) {
+            val frame = try {
+                callInternal(link, ENDPOINTS_SERVICE, "list", JsonObject(emptyMap()))
+            } catch (_: Throwable) {
+                return
+            }
+            if (current !== link || closed || link.lost != null) return
+            val waitMs = when (frame) {
+                is Frame.CallError -> {
+                    if (frame.error.code == ErrorCode.METHOD_NOT_FOUND) return
+                    5_000L
+                }
+                is Frame.CallResult -> {
+                    val filtered = filterDiscoveredEndpoints(link.endpoint, frame.payload)
+                    if (filtered != null) {
+                        discoveredOther = filtered.others
+                        filtered.refreshAfterMs
+                    } else {
+                        60_000L
+                    }
+                }
+                else -> 60_000L
+            }
+            delay(waitMs)
+        }
+    }
+
+    private suspend fun callInternal(link: Link, service: String, method: String, payload: JsonElement): Frame {
+        if (current !== link || link.lost != null) {
+            throw UnavailableException("Client is not connected", retryable = true)
+        }
+        val callId = newCallId()
+        val response = CompletableDeferred<Frame>()
+        val entry = link to response
+        internalCalls[callId] = entry
+        try {
+            link.connection.enqueue(
+                Frame.CallOpen(
+                    callId = callId,
+                    service = service,
+                    method = method,
+                    payload = payload,
+                    timeoutMs = 5_000L,
+                ),
+            ).invokeOnCompletion { error ->
+                if (error != null) response.completeExceptionally(error)
+            }
+            return withTimeoutOrNull(5_000L) { response.await() }
+                ?: throw DeadlineExceededException("Endpoints request timed out")
+        } finally {
+            internalCalls.remove(callId, entry)
         }
     }
 
@@ -639,6 +735,12 @@ internal class MeshCallClient(
             link.connection.closeSocket(1000, null)
         }
         for (call in calls.values) call.fail(error)
+        val iterator = internalCalls.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            iterator.remove()
+            entry.value.second.completeExceptionally(error)
+        }
     }
 }
 

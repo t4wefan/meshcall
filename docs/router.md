@@ -153,12 +153,12 @@ instance's home node over persistent, authenticated node links:
 
 - **One bootstrap address per Mesh**: pass a single bootstrap URL (or DNS / load
   balancer in front of the edges) to `Router(...)`. Each edge can advertise
-  live cluster edge URLs via `--cluster-public-url` so Go, Python, and
-  TypeScript runtimes automatically discover peers via
+  live cluster edge URLs via `--cluster-public-url` so Go, Python,
+  TypeScript, Swift, and JVM runtimes automatically discover peers via
   `meshcall.router.v1.Endpoints/list` and fail over across healthy edges on
   reconnect. A local Router (`--unix-socket` / `--pipe`, or `LocalRouter`)
   always runs standalone and never joins a cluster.
-- **Cluster scope & #88 roadmap**: cluster membership, shared instance
+- **Cluster scope**: cluster membership, shared instance
   directory, targeted-call forwarding (`instance_id`), untargeted cross-node
   load balancing (local preference for `round_robin`/`least_inflight`/`random`;
   cluster-wide `sticky` and `disabled`), cluster-wide idempotency deduplication
@@ -166,8 +166,7 @@ instance's home node over persistent, authenticated node links:
   shared tunnels (`TunnelService`/`TunnelHost` including E2E and cross-node
   host failover), global token/tunnel revocations, and built-in
   `meshcall.router.v1.Endpoints` discovery with automatic edge failover in Go,
-  Python, and TypeScript clients and servers are active now (Swift and JVM
-  runtime failover follow in #88).
+  Python, TypeScript, Swift, and JVM runtimes are active now.
 - **Cluster flags** (`MESHCALL_ROUTER_<FLAG>`):
   - `--cluster-etcd ENDPOINTS`: comma-separated etcd endpoints; enables cluster
     mode (cannot be combined with `--unix-socket` or `--pipe`).

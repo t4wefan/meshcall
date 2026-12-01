@@ -143,16 +143,19 @@ final class StreamState: @unchecked Sendable {
 
 /// One established connection: socket, writer, keepalive and E2E session.
 final class Connection: @unchecked Sendable {
+    let endpoint: URL
     let socket: WebSocketConnection
     let writer: FrameWriter
     let e2e: E2ESession?
     var reader: Task<Void, Never>?
     var pingTask: Task<Void, Never>?
     var pongTask: Task<Void, Never>?
+    var endpointsTask: Task<Void, Never>?
     var pendingNonce: String?
     var probes: [CheckedContinuation<Bool, Never>] = []
 
-    init(socket: WebSocketConnection, writer: FrameWriter, e2e: E2ESession?) {
+    init(endpoint: URL, socket: WebSocketConnection, writer: FrameWriter, e2e: E2ESession?) {
+        self.endpoint = endpoint
         self.socket = socket
         self.writer = writer
         self.e2e = e2e
@@ -215,6 +218,8 @@ actor ClientCore {
 
     /// Index of the endpoint in use (or to try first); advances on failure.
     private var cursor = 0
+    private var activeEndpoint: URL?
+    private var discoveredOther: [URL] = []
     private var connection: Connection?
     private var connecting: Task<Void, Error>?
     private var everConnected = false
@@ -225,6 +230,7 @@ actor ClientCore {
     private var calls: [String: PendingCall] = [:]
     private var streams: [String: StreamState] = [:]
     private var sealedCalls: [String: SealedCall] = [:]
+    private var internalCalls: [String: Promise<Frame>] = [:]
     /// Set once the instance confirmed this client's pairing: every later
     /// handshake (reconnects, new connections) uses IK with the same key.
     private var paired = false
@@ -239,10 +245,12 @@ actor ClientCore {
     }
 
     deinit {
+        connection?.endpointsTask?.cancel()
         connection?.socket.close(code: 1000, reason: "client released")
     }
 
-    var endpoint: URL { endpoints[cursor % endpoints.count] }
+    var endpoint: URL { activeEndpoint ?? endpoints[cursor % endpoints.count] }
+    var discoveredEndpoints: [URL] { discoveredOther }
 
     var isConnected: Bool { connection != nil }
 
@@ -285,16 +293,22 @@ actor ClientCore {
         }
     }
 
-    /// One pass over the endpoints, starting from the last good one. A
+    /// One pass over candidate endpoints: discovered alternate edges first after a loss. A
     /// refusal from one Router does not stop the pass: the credentials may be
     /// good on the next (openWithRetry stops on a refusal after the pass).
     private func openAnyEndpoint() async throws {
+        let candidates: [URL] = if everConnected && !discoveredOther.isEmpty {
+            buildFailoverEndpoints(
+                discovered: discoveredOther, configured: endpoints, cursor: cursor, activeURL: activeEndpoint)
+        } else {
+            (0..<endpoints.count).map { endpoints[(cursor + $0) % endpoints.count] }
+        }
         var last: MeshCallError = .lost("Could not connect")
-        for offset in 0..<endpoints.count {
-            let index = (cursor + offset) % endpoints.count
+        for url in candidates {
             do {
-                try await open(endpoints[index])
-                cursor = index
+                try await open(url)
+                activeEndpoint = url
+                if let index = endpoints.firstIndex(of: url) { cursor = index }
                 return
             } catch let error as MeshCallError {
                 last = error
@@ -358,7 +372,7 @@ actor ClientCore {
                 e2eHandshaking = false
             }
             if closed { throw MeshCallError(.unavailable, "Client is closed") }
-            install(Connection(socket: socket, writer: writer, e2e: session))
+            install(Connection(endpoint: url, socket: socket, writer: writer, e2e: session))
         } catch {
             var failure =
                 timedOut.isSet
@@ -432,6 +446,83 @@ actor ClientCore {
             }
         }
         schedulePing(conn)
+        startEndpointsRefresh(conn)
+    }
+
+    private func startEndpointsRefresh(_ conn: Connection) {
+        conn.endpointsTask?.cancel()
+        conn.endpointsTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, let nextDelay = await self.refreshEndpointsOnce(conn) else { return }
+                do {
+                    try await Task.sleep(for: nextDelay)
+                } catch {
+                    return
+                }
+            }
+        }
+    }
+
+    private func refreshEndpointsOnce(_ conn: Connection) async -> Duration? {
+        guard connection === conn, !closed else { return nil }
+        let frame: Frame
+        do {
+            frame = try await callInternal(conn, service: endpointsService, method: "list", payload: [:])
+        } catch {
+            return nil
+        }
+        guard connection === conn, !closed else { return nil }
+        if frame.kind == "call.error" {
+            if frame["error"]?["code"]?.stringValue == ErrorCode.methodNotFound.rawValue {
+                return nil
+            }
+            return .seconds(5)
+        }
+        if frame.kind == "call.result",
+           let filtered = filterDiscoveredEndpoints(activeURL: conn.endpoint, payload: frame.payload)
+        {
+            discoveredOther = filtered.others
+            return filtered.refreshAfter
+        }
+        return .seconds(60)
+    }
+
+    private func callInternal(_ conn: Connection, service: String, method: String, payload: JSONValue)
+        async throws -> Frame
+    {
+        guard connection === conn else { throw MeshCallError(.unavailable, "Client is not connected", retryable: true) }
+        let callID = newID()
+        let promise = Promise<Frame>()
+        internalCalls[callID] = promise
+        let timeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            if Task.isCancelled { return }
+            await self?.failInternal(callID, MeshCallError(.deadlineExceeded, "Endpoints request timed out"))
+        }
+        defer {
+            timeout.cancel()
+            internalCalls.removeValue(forKey: callID)
+        }
+        do {
+            _ = try conn.writer.enqueue(
+                Frame(
+                    "call.open",
+                    [
+                        "call_id": .string(callID),
+                        "service": .string(service),
+                        "method": .string(method),
+                        "payload": payload,
+                        "timeout_ms": .int(5000),
+                    ]))
+        } catch {
+            failInternal(callID, error)
+            throw error
+        }
+        return try await withCheckedThrowingContinuation { promise.wait($0) }
+    }
+
+    private func failInternal(_ callID: String, _ error: Error) {
+        internalCalls.removeValue(forKey: callID)?.settle(.failure(error))
     }
 
     /// `connect()` bounded by the caller's local budget and its task's
@@ -540,8 +631,10 @@ actor ClientCore {
     private func stopLiveness(_ conn: Connection, alive: Bool) {
         conn.pingTask?.cancel()
         conn.pongTask?.cancel()
+        conn.endpointsTask?.cancel()
         conn.pingTask = nil
         conn.pongTask = nil
+        conn.endpointsTask = nil
         for probe in conn.probes { probe.resume(returning: alive) }
         conn.probes = []
     }
@@ -614,6 +707,12 @@ actor ClientCore {
 
     private func route(_ frame: Frame) {
         guard let callID = frame.callID else { return }
+        if (frame.kind == "call.result" || frame.kind == "call.error"),
+           let pending = internalCalls.removeValue(forKey: callID)
+        {
+            pending.settle(.success(frame))
+            return
+        }
         switch frame.kind {
         case "stream.window": receiveWindow(frame, callID)
         case "stream.item": receiveItem(frame, callID)
@@ -845,6 +944,7 @@ actor ClientCore {
     private func rejectAll(_ error: Error) {
         for callID in Array(calls.keys) { rejectPending(callID, error) }
         for stream in Array(streams.values) { fail(stream, error) }
+        for callID in Array(internalCalls.keys) { failInternal(callID, error) }
     }
 
     // MARK: server streams and duplex calls
