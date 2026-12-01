@@ -174,9 +174,12 @@ type clientState struct {
 	closed        bool
 	// refused is the Router's 4401 answer (revoked or expired credentials):
 	// later calls fail with it, reason included, instead of reconnecting.
-	refused *Error
-	calls   map[string]*clientCall
-	onClose func()
+	refused       *Error
+	calls         map[string]*clientCall
+	internalCalls map[string]chan frame
+	activeURL     string
+	discovered    []endpoint
+	onClose       func()
 }
 
 // Client connects lazily to a Router or direct server and makes calls.
@@ -195,7 +198,7 @@ func NewClient(opts ClientOptions, endpoints ...string) (*Client, error) {
 	if len(endpoints) == 0 {
 		return nil, errors.New("meshcall: NewClient needs an endpoint")
 	}
-	c := &Client{opts: opts, clientState: &clientState{calls: map[string]*clientCall{}}}
+	c := &Client{opts: opts, clientState: &clientState{calls: map[string]*clientCall{}, internalCalls: map[string]chan frame{}}}
 	for _, raw := range endpoints {
 		e, err := parseEndpoint(raw)
 		if err != nil {
@@ -342,9 +345,11 @@ func (c *Client) connection(ctx context.Context) (*conn, error) {
 		c.mu.Lock()
 		close(c.connecting)
 		c.connecting = nil
+		var activeURL string
 		if err == nil {
 			c.conn = conn
 			c.everConnected = true
+			activeURL = c.activeURL
 		}
 		c.mu.Unlock()
 		if err != nil {
@@ -352,6 +357,9 @@ func (c *Client) connection(ctx context.Context) (*conn, error) {
 		}
 		go c.readLoop(conn)
 		go conn.keepAlive(c.opts.PingInterval, c.opts.PingTimeout)
+		if isWSURL(activeURL) {
+			go c.refreshEndpointsLoop(conn, activeURL)
+		}
 		return conn, nil
 	}
 }
@@ -382,17 +390,38 @@ func (c *Client) connectWithBackoff(ctx context.Context, retry bool) (*conn, err
 	}
 }
 
-// connectAny makes one pass over the endpoints, starting from the last good one.
+// connectAny makes one pass over candidate endpoints: discovered alternate edges
+// first after a loss, then configured endpoints starting from the last good one.
 func (c *Client) connectAny(ctx context.Context) (*conn, error) {
+	c.mu.Lock()
+	cursor := c.cursor
+	discovered := c.discovered
+	activeURL := c.activeURL
+	useDiscovered := c.everConnected && len(discovered) > 0
+	c.mu.Unlock()
+
+	var candidates []endpoint
+	if useDiscovered {
+		candidates = buildFailoverCandidates(discovered, c.endpoints, cursor, activeURL)
+	} else {
+		candidates = make([]endpoint, len(c.endpoints))
+		for offset := range c.endpoints {
+			candidates[offset] = c.endpoints[(cursor+offset)%len(c.endpoints)]
+		}
+	}
+
 	var last error
-	for offset := range c.endpoints {
-		c.mu.Lock()
-		index := (c.cursor + offset) % len(c.endpoints)
-		c.mu.Unlock()
-		conn, err := c.handshake(ctx, c.endpoints[index])
+	for _, ep := range candidates {
+		conn, err := c.handshake(ctx, ep)
 		if err == nil {
 			c.mu.Lock()
-			c.cursor = index
+			c.activeURL = ep.text
+			for i, cfgEp := range c.endpoints {
+				if cfgEp.text == ep.text {
+					c.cursor = i
+					break
+				}
+			}
 			c.mu.Unlock()
 			return conn, nil
 		}
@@ -522,6 +551,15 @@ func (c *Client) readLoop(conn *conn) {
 			break
 		}
 		c.mu.Lock()
+		if ch := c.internalCalls[f.CallID]; ch != nil {
+			delete(c.internalCalls, f.CallID)
+			c.mu.Unlock()
+			select {
+			case ch <- f:
+			default:
+			}
+			continue
+		}
 		call := c.calls[f.CallID]
 		c.mu.Unlock()
 		if call != nil {
@@ -542,6 +580,72 @@ func (c *Client) readLoop(conn *conn) {
 	}
 	c.mu.Unlock()
 	c.failAll(conn.lost(), conn)
+}
+
+func (c *Client) callInternal(ctx context.Context, conn *conn, service, method string, payload json.RawMessage) (frame, error) {
+	id := randomID()
+	ch := make(chan frame, 1)
+	c.mu.Lock()
+	c.internalCalls[id] = ch
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.internalCalls, id)
+		c.mu.Unlock()
+	}()
+	timeoutMS := int64(5000)
+	if err := conn.send(frame{Kind: "call.open", CallID: id, Service: service, Method: method, Payload: payload, TimeoutMS: &timeoutMS}); err != nil {
+		return frame{}, err
+	}
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case f := <-ch:
+		return f, nil
+	case <-conn.closed:
+		return frame{}, conn.lost()
+	case <-ctx.Done():
+		return frame{}, ctx.Err()
+	case <-timer.C:
+		return frame{}, detailed(CodeDeadlineExceeded, "Endpoints request timed out", "client", "", true)
+	}
+}
+
+func (c *Client) refreshEndpointsLoop(conn *conn, activeURL string) {
+	for {
+		f, err := c.callInternal(conn.ctx, conn, routerEndpointsService, "list", json.RawMessage("{}"))
+		if err != nil {
+			return
+		}
+		if f.Kind == "call.error" {
+			if f.Error != nil && f.Error.Code == CodeMethodNotFound {
+				return
+			}
+			select {
+			case <-conn.closed:
+				return
+			case <-time.After(5 * time.Second):
+				continue
+			}
+		}
+		others, refreshAfter, ok := filterDiscoveredEndpoints(activeURL, f.Payload)
+		if ok {
+			c.mu.Lock()
+			if c.conn == conn {
+				c.discovered = others
+			}
+			c.mu.Unlock()
+		} else {
+			refreshAfter = 60 * time.Second
+		}
+		timer := time.NewTimer(refreshAfter)
+		select {
+		case <-conn.closed:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
 }
 
 func (c *Client) failAll(e *Error, only ...*conn) {

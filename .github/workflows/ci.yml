@@ -34,6 +34,31 @@ jobs:
             meshcall-router/bin/meshcall-router
             meshcall-router/bin/meshcall
 
+  router-etcd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      etcd:
+        image: quay.io/coreos/etcd:v3.5.17
+        ports:
+          - 2379:2379
+        env:
+          ETCD_NAME: ci-etcd
+          ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+          ETCD_ADVERTISE_CLIENT_URLS: http://127.0.0.1:2379
+    defaults:
+      run:
+        working-directory: meshcall-router
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: meshcall-router/go.mod
+          cache-dependency-path: meshcall-router/go.sum
+      - run: go test -race -v -run TestClusterOnEtcd ./internal/router/...
+        env:
+          MESHCALL_ETCD_ENDPOINTS: http://127.0.0.1:2379
+
   go-runtime:
     needs: router
     runs-on: ubuntu-latest
@@ -80,7 +105,10 @@ jobs:
       - run: uv sync --frozen
       - run: uv run ruff check src tests ../demo
       - run: uv run pyright src tests ../demo
+      # A hung test fails at its deadline (tests/conftest.py); the step
+      # timeout is the last resort, far below the job's.
       - run: uv run pytest -q
+        timeout-minutes: 10
 
   demos:
     needs: router
@@ -177,6 +205,7 @@ jobs:
         working-directory: meshcall-py
       - run: uv run --no-sync pytest -q tests/test_multilang_interop.py
         working-directory: meshcall-py
+        timeout-minutes: 10
         env:
           MESHCALL_RUN_INTEROP: "1"
 
@@ -222,6 +251,7 @@ jobs:
           cache-dependency-path: meshcall-ts/yarn.lock
       - name: Python and TypeScript runtimes pass the protocol conformance suite
         run: scripts/check.sh conformance
+        timeout-minutes: 10
 
   swift:
     # The Swift client runtime (iOS and macOS): its tests against a Router and
@@ -304,9 +334,11 @@ jobs:
         working-directory: meshcall-ts
       - run: uv sync --frozen && uv run --no-sync pytest -q
         working-directory: meshcall-py
+        timeout-minutes: 10
         env:
           MESHCALL_RUN_INTEROP: "1"
       - name: Conformance over a named pipe and over TCP
+        timeout-minutes: 10
         run: |
           for transport in local tcp; do
             meshcall-router/bin/meshcall-conformance.exe --transport $transport \
