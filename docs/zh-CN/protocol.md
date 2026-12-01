@@ -268,6 +268,15 @@ Router 内置的 `meshcall.router.v1.TunnelService`（一元方法）：
 
 **续期。** `renew_token` 把 `expires_at` 设为当前时间加 `ttl_seconds`（受同一上限约束）。密钥、scope 与 `instance_ids` 都不变，因此无需重新分发，也无需重连。无法续期的令牌——已过期、已吊销、未知或属于其他签发方：应答相同，签发方因此无从得知其他签发方的令牌——返回 `invalid_argument`，`details.reason: "token_expired"`；签发方应改为签发新令牌。
 
+## 集群端点发现（Cluster endpoint discovery）
+
+内置服务 `meshcall.router.v1.Endpoints`（一元方法 `list {}` → `{endpoints: [{url, node?}], refresh_after_seconds, stale?}`）向 WebSocket 客户端与服务实例通告所有健康边缘 Router 的公网 WebSocket 地址（`--cluster-public-url`）：
+
+- **排序策略**：应答节点始终把自己放在最前，其余在线集群边缘节点按当前连接的 ID 做一致性哈希（rendezvous hashing）排序，使大规模连接在当前边缘下线时均匀分散重连。
+- **访问权限**：任意已认证的 WebSocket 对端——包括 `server` 角色账号/Token 与普通/端到端隧道连接——无需在 `call` ACL 中额外授权即可调用 `Endpoints/list`；与其它 Router 内置服务一样始终明文传输，绝不密封。
+- **存储故障降级**：即使集群存储（`etcd`）失联，各边缘仍继续返回最近缓存的端点列表并标记 `"stale": true`。
+- **运行时自动故障转移**：运行时在收到 `hello.ack` 后查询 `Endpoints/list`，并按 `refresh_after_seconds`（钳位在 `5s`–`300s`）周期刷新；断线重连时将已发现的非本节点 `ws://`/`wss://` 候选排在重连列表后续试拨，且配置为 `wss://` 时绝不降级到 `ws://`。
+
 ## 超时（Timeouts）
 
 - **`timeout_ms`**：整个调用的总时间预算（相对时间，各节点使用本地单调时钟从处理 `call.open` 起独立计时，无需机器间时钟同步）。缺省表示不限。

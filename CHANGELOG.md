@@ -17,6 +17,14 @@ matching `meshcall-go/vX.Y.Z` tag.
   accepts `MeshCallClient`, `meshcall/web`'s `HttpTransport`, a `Mesh` or an
   application's own wrapper, and a duplex method throws a `TypeError` when the
   client it was given has no duplex calls.
+- **Python handlers run on the server's own event loop.** `RpcServer`,
+  `mesh.serve()` and `mesh.run()` now run handlers, validation and stream
+  iteration on the loop that started the server instead of a dedicated
+  worker thread, so handlers can use the application's async clients, pools
+  and locks (asyncpg, redis.asyncio, httpx, another `Mesh`) without bridging
+  back to that loop. Handlers must not block the loop synchronously; move
+  blocking work to `asyncio.to_thread`. `isolate_handlers=True` restores the
+  previous worker-thread behaviour.
 
 ### Fixed
 
@@ -36,6 +44,10 @@ matching `meshcall-go/vX.Y.Z` tag.
   mode reserves (`default`, `delete`, `this`, …) no longer produces a
   duplicate or invalid parameter; the parameter gets a `Value` suffix and the
   request still sends the field under its own name.
+- TypeScript: a unary or client-stream call whose signal aborted or whose
+  local deadline passed while its `call.open` frame was still being written
+  (a busy socket) left an unhandled promise rejection, which takes down
+  processes that exit on those. The caller still receives the same error.
 
 ## [0.4.0] - 2026-11-21
 
