@@ -43,6 +43,7 @@ var ClientScenarios = []ClientScenario{
 	{"tunnel.revoked", "revoking ends calls with unauthenticated / tunnel_revoked, and later calls fail the same way without reconnecting"},
 	{"e2e.all_shapes", "an end-to-end tunnel seals every shape; sealed error messages and details open on the client"},
 	{"e2e.wrong_key", "a pinned key the instance does not hold fails the handshake: unauthenticated / e2e_handshake_failed"},
+	{"e2e.handshake_instance_offline", "an offline instance during the E2E handshake preserves retryable unavailable (reason instance_offline, stage e2e_handshake), and recovers once the instance returns"},
 	{"e2e.required", "an instance requiring end-to-end refuses a plain tunnel at open: tunnel_rejected"},
 	{"e2e.agreement", "an end-to-end credential without its key (or a key without one) is refused before connecting"},
 	{"e2e.session_lost", "after the instance restarts, e2e_session_unknown makes the client handshake again and retry a unary call once"},

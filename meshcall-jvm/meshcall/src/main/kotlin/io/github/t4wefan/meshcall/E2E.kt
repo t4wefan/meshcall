@@ -562,7 +562,12 @@ private fun handshakeAnswer(reply: Frame): JsonObject {
             // The instance's own answer: it refused the handshake.
             throw UnauthenticatedException(reply.error.message, details = details)
         }
-        throw handshakeFailed(reply.error.code + ": " + reply.error.message)
+        throw MeshCallException.fromCode(
+            reply.error.code,
+            reply.error.message,
+            retryable = reply.error.retryable,
+            details = details.plus("stage", JsonPrimitive("e2e_handshake")),
+        )
     }
     if (reply !is Frame.CallResult) throw handshakeFailed("unexpected " + reply.kind)
     return reply.payload as? JsonObject ?: JsonObject(emptyMap())

@@ -46,6 +46,8 @@ ends or on an interrupt.
 | `pause_router` | every client connection through the proxy stalls: open, but no byte moves either way (what an app finds after the system suspended it) |
 | `resume_router` | bytes move again |
 | `restart_fixture` | the fixture is stopped and started again: it re-registers and has lost its end-to-end sessions; answered once it has registered |
+| `stop_fixture` | the fixture is stopped and unregistered (without starting a new one; useful for testing `instance_offline`) |
+| `start_fixture` | starts the fixture again after `stop_fixture`; answered once it has registered |
 | `stop` | stop now |
 
 ## The scenarios

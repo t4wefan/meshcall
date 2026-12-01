@@ -266,7 +266,17 @@ internal class MeshCallClient(
 
                 override fun onGone(connection: Connection, error: MeshCallException, upgradeRefused: Boolean) {
                     if (!link.ready) {
-                        fail(error)
+                        val wrapped = if (handshakeId != null && error.reason != "e2e_handshake_failed") {
+                            MeshCallException.fromCode(
+                                error.code,
+                                error.message ?: "",
+                                retryable = error.retryable,
+                                details = error.details.plus("stage", JsonPrimitive("e2e_handshake")),
+                            )
+                        } else {
+                            error
+                        }
+                        fail(wrapped)
                         return
                     }
                     if (error is UnauthenticatedException) refused = error
@@ -301,7 +311,15 @@ internal class MeshCallClient(
                     continue // the deadline may have moved on meanwhile
                 }
                 val error = if (confirmId.get() != null) {
-                    handshakeFailed("the instance did not confirm the pairing in time")
+                    DeadlineExceededException(
+                        "End-to-end pairing confirmation timed out",
+                        details = details("source" to "client", "stage" to "e2e_handshake"),
+                    )
+                } else if (handshakeId != null) {
+                    DeadlineExceededException(
+                        "End-to-end handshake timed out",
+                        details = details("source" to "client", "stage" to "e2e_handshake"),
+                    )
                 } else {
                     DeadlineExceededException("MeshCall handshake timed out")
                 }

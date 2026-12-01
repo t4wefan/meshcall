@@ -101,6 +101,25 @@
             XCTAssertEqual(error?.reason, "e2e_handshake_failed")
         }
 
+        // conformance-scenario: e2e.handshake_instance_offline
+        func testOfflineInstanceDuringHandshakePreservesRetryableUnavailable() async throws {
+            let grant = try await open(e2e: true)
+            try live.stopFixture()
+            defer { try? live.startFixture() }
+            let tunnel = try Mesh(tunnel: grant)
+            defer { Task { await tunnel.close() } }
+            let error = await meshError {
+                _ = try await tunnel.unary(fixture, "echo", Echo(value: 1, text: "x"), as: Echo.self)
+            }
+            XCTAssertEqual(error?.code, .unavailable)
+            XCTAssertEqual(error?.retryable, true)
+            XCTAssertEqual(error?.reason, "instance_offline")
+            XCTAssertEqual(error?.details["stage"]?.stringValue, "e2e_handshake")
+            try live.startFixture()
+            let ok = try await tunnel.unary(fixture, "echo", Echo(value: 2, text: "back"), as: Echo.self)
+            XCTAssertEqual(ok.value, 2)
+        }
+
         // conformance-scenario: e2e.required
         func testAPlainTunnelRequiredToBeSealedIsRefusedAtOpen() async throws {
             let error = await meshError { _ = try await self.open([vault]) }

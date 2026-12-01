@@ -317,6 +317,7 @@ actor ClientCore {
         }
         var watchdog = arm(options.handshakeTimeout)
         var confirming = false
+        var e2eHandshaking = false
         defer { watchdog.cancel() }
         do {
             try await socket.open()
@@ -335,6 +336,7 @@ actor ClientCore {
             if let key = options.e2eKey {
                 // On an E2E tunnel the instance must answer the handshake
                 // towards the pinned key before any call is made.
+                e2eHandshaking = true
                 let callID = newID()
                 let handshake = try ClientHandshake(
                     pinnedKey: key, callID: callID, credential: options.credentials?.token ?? "",
@@ -353,16 +355,20 @@ actor ClientCore {
                     paired = true
                 }
                 session = established
+                e2eHandshaking = false
             }
             if closed { throw MeshCallError(.unavailable, "Client is closed") }
             install(Connection(socket: socket, writer: writer, e2e: session))
         } catch {
-            let failure =
+            var failure =
                 timedOut.isSet
                 ? MeshCallError(
                     .deadlineExceeded,
                     confirming ? "End-to-end pairing confirmation timed out" : "MeshCall handshake timed out")
                 : Self.connectFailure(error)
+            if e2eHandshaking && failure.reason != "e2e_handshake_failed" {
+                failure = failure.with(details: ["stage": .string("e2e_handshake")])
+            }
             writer.close(failure)
             socket.close(code: 1000, reason: "")
             throw failure

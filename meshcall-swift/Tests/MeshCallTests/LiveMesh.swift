@@ -85,6 +85,8 @@
         func restartRouter() throws { try run("restart_router") }
         /// The fixture is killed and started again: it has lost its E2E sessions.
         func restartFixture() throws { try run("restart_fixture") }
+        func stopFixture() throws { try run("stop_fixture") }
+        func startFixture() throws { try run("start_fixture") }
         /// Client connections stall: open, but nothing arrives either way.
         func pauseRouter() { try? run("pause_router") }
         func resumeRouter() { try? run("resume_router") }

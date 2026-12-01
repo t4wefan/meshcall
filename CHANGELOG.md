@@ -80,6 +80,12 @@ matching `meshcall-go/vX.Y.Z` tag.
 - TypeScript: an `e2e_session_unknown` retry now drops only the stale
   socket that received the error instead of closing a newer connection
   opened concurrently by another call (#77).
+- E2E handshakes: transient failures during `TunnelHost/handshake`
+  (`instance_offline`, `unavailable`, `deadline_exceeded`, `cancelled`,
+  connection loss) now preserve their original `code`, `retryable` flag, and
+  `details` with `details.stage = "e2e_handshake"` across all five client
+  runtimes instead of collapsing into non-retryable `e2e_handshake_failed`
+  (#76).
 
 ## [0.4.0] - 2026-11-21
 
