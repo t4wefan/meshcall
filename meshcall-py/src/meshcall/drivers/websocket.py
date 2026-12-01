@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import time
 import uuid
 from collections.abc import Sequence
@@ -75,6 +74,7 @@ from meshcall.transport import (
     is_ws_uri,
 )
 from meshcall.tunnel import TUNNEL_CAPABILITY, TUNNEL_HOST_SERVICE
+from meshcall.worker import cancel_and_wait
 
 if TYPE_CHECKING:
     from meshcall.server import ServerRuntime
@@ -706,9 +706,7 @@ class _RouterLink:
                 if self._endpoints_task is endpoints_task:
                     self._endpoints_task = None
                 if endpoints_task is not None and not endpoints_task.done():
-                    endpoints_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await endpoints_task
+                    await cancel_and_wait(endpoints_task)
             if self.connection is not connection:
                 return  # stop() took the connection away
             self.connection = None
@@ -746,15 +744,11 @@ class _RouterLink:
         connection, self.connection = self.connection, None
         task, self.task = self.task, None
         if endpoints_task is not None:
-            endpoints_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await endpoints_task
+            await cancel_and_wait(endpoints_task)
         if connection is not None:
             await connection.close()
         if task is not None:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            await cancel_and_wait(task)
 
 
 async def _tunnel_host_call(
