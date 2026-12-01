@@ -116,8 +116,16 @@
             XCTAssertEqual(error?.reason, "instance_offline")
             XCTAssertEqual(error?.details["stage"]?.stringValue, "e2e_handshake")
             try live.startFixture()
-            let ok = try await tunnel.unary(fixture, "echo", Echo(value: 2, text: "back"), as: Echo.self)
-            XCTAssertEqual(ok.value, 2)
+            var ok: Echo?
+            for _ in 0..<40 {
+                do {
+                    ok = try await tunnel.unary(fixture, "echo", Echo(value: 2, text: "back"), as: Echo.self)
+                    break
+                } catch let err as MeshCallError where err.code == .unavailable && err.reason == "instance_offline" {
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+            }
+            XCTAssertEqual(ok?.value, 2)
         }
 
         // conformance-scenario: e2e.required

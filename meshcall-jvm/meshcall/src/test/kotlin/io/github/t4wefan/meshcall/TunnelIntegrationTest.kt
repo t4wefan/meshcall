@@ -156,7 +156,17 @@ class TunnelIntegrationTest {
                 assertEquals("instance_offline", error.reason)
                 assertEquals("e2e_handshake", (error.details?.get("stage") as? JsonPrimitive)?.content)
                 env.command("start_fixture")
-                val ok = mesh.unary(FIXTURE, "echo", buildJsonObject { put("value", 2); put("text", "back") })
+                // The Router re-offers open tunnels asynchronously after server.register.
+                var ok: JsonElement? = null
+                val deadline = System.currentTimeMillis() + 5_000L
+                while (ok == null) {
+                    try {
+                        ok = mesh.unary(FIXTURE, "echo", buildJsonObject { put("value", 2); put("text", "back") })
+                    } catch (retry: UnavailableException) {
+                        if (retry.reason != "instance_offline" || System.currentTimeMillis() >= deadline) throw retry
+                        kotlinx.coroutines.delay(50)
+                    }
+                }
                 assertEquals(2, (ok.jsonObject["value"] as? JsonPrimitive)?.content?.toInt())
             }
         } finally {
