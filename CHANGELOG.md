@@ -10,6 +10,8 @@ matching `meshcall-go/vX.Y.Z` tag.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-01
+
 ### Added
 
 - **Credential sources** (#83, item 3). `token` and `tunnel` accept a
@@ -26,10 +28,16 @@ matching `meshcall-go/vX.Y.Z` tag.
   `unavailable` / `credential_source`; a credential of the wrong kind raises
   `CredentialSourceError`. Swift and the JVM do not have it yet. See
   docs/protocol.md → Credential sources.
-- **Swift and JVM cluster endpoint discovery and failover** (#88). Both
-  clients now query `meshcall.router.v1.Endpoints/list` after connecting and
-  refresh in the background, failing over to discovered alternate edge URLs on
-  reconnect without downgrading `wss://` to `ws://`.
+- **Router cluster and automatic edge failover** (Closes #88). Multiple
+  `meshcall-router` nodes can form a cluster backed by etcd (`--cluster-etcd`,
+  `--cluster-node-id`, `--cluster-peer-url`, `--cluster-public-url`), sharing
+  instance directory membership, temporary tokens, revocations, and tunnels
+  across all edge Routers with targeted cross-node forwarding, untargeted
+  load-balancing, and consistent-hash idempotency deduplication owners. A new
+  built-in `meshcall.router.v1.Endpoints/list` service lets Python, TypeScript
+  (Node & `meshcall/web`), Go, Swift, and JVM clients and servers discover
+  live edge URLs from a single bootstrap address and fail over automatically
+  without downgrading `wss://` to `ws://`.
 - **Distinct `pairing_unknown` reason on invalid E2E pairings** (Part of #83).
   When `e2e_pairing_psk` returns no usable PSK for an IKpsk2 `pairing_id`
   (unknown, expired, or already spent), instances now refuse with
@@ -623,7 +631,8 @@ runtimes, the standalone Go Router, and the unified `meshcall` CLI.
   - `meshcall-conformance` runner in Go with reference fixtures for Python and
     TypeScript.
 
-[Unreleased]: https://github.com/t4wefan/meshcall/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/t4wefan/meshcall/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/t4wefan/meshcall/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/t4wefan/meshcall/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/t4wefan/meshcall/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/t4wefan/meshcall/compare/v0.2.0...v0.2.1
