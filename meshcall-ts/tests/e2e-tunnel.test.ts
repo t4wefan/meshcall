@@ -1,5 +1,17 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
 import test from "node:test";
+import { WebSocketServer } from "ws";
+
+import {
+  b64decode,
+  b64encode,
+  parseHandshakeRequest,
+  respondHandshake,
+  SealedCall,
+} from "../src/e2e.js";
+import { decodeFrame, encodeFrame, PROTOCOL_VERSION } from "../src/protocol.js";
 
 import {
   e2ePublicKey,
@@ -250,4 +262,99 @@ test("e2eKey needs a tunnel and a WebSocket Router", async () => {
   assert.throws(() => new WebMesh(new WebRouter("https://r.example"), { tunnel: "mtun_e2e.x", e2eKey: publicKey }), /HTTP/u);
   assert.throws(() => new WebMesh(new WebRouter("https://r.example"), { tunnel: "mtun_e2e.x" }), /end-to-end tunnel credential/u);
   assert.throws(() => new Mesh(new Router("ws://127.0.0.1:1")).mount(new Box(), { requireE2E: true }), /requireE2E needs acceptTunnels/u);
+});
+
+test("e2e_session_unknown retry drops only the stale socket and keeps a newer connection (#77)", async (t) => {
+  const keys = await generateE2EKey();
+  const privateKey = b64decode(keys.privateKey);
+  const credential = "mtun_e2e.test77";
+  const digest = createHash("sha256").update(credential).digest("hex");
+
+  const fake = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  await once(fake, "listening");
+  t.after(() => new Promise<void>((resolve) => {
+    for (const ws of fake.clients) ws.terminate();
+    fake.close(() => resolve());
+  }));
+
+  let connectionsOpened = 0;
+  let socket2ClosedEarly = false;
+
+  fake.on("connection", (socket) => {
+    const connIdx = ++connectionsOpened;
+    let session: Awaited<ReturnType<typeof respondHandshake>>["session"] | undefined;
+
+    if (connIdx === 2) {
+      socket.on("close", (code, reason) => {
+        if (code === 1000 && reason.toString() === "e2e session reset") {
+          socket2ClosedEarly = true;
+        }
+      });
+    }
+
+    socket.on("message", async (data) => {
+      const frame = decodeFrame(data);
+      if (frame.kind === "hello") {
+        socket.send(encodeFrame({ kind: "hello.ack", protocol: PROTOCOL_VERSION, connection_id: `c${connIdx}` }));
+        return;
+      }
+      if (frame.kind !== "call.open") return;
+      if (frame.service === "meshcall.router.v1.Endpoints") {
+        socket.send(encodeFrame({ kind: "call.error", call_id: frame.call_id, error: { code: "method_not_found", message: "none" } }));
+        return;
+      }
+      if (frame.service === "meshcall.router.v1.TunnelHost" && frame.method === "handshake") {
+        const res = await respondHandshake(parseHandshakeRequest(frame.payload), {
+          privateKey,
+          digest,
+          instanceId: "inst-77",
+        });
+        session = res.session;
+        socket.send(encodeFrame({ kind: "call.result", call_id: frame.call_id, payload: { message: b64encode(res.reply) } }));
+        return;
+      }
+      if (session === undefined) return;
+      const sealed = new SealedCall(session, frame.service, frame.method);
+      if (connIdx === 1) {
+        const err = await sealed.seal({
+          kind: "call.error",
+          call_id: frame.call_id,
+          error: { code: "unauthenticated", message: "session unknown", details: { source: "server", reason: "e2e_session_unknown" } },
+        });
+        socket.send(encodeFrame(err));
+        return;
+      }
+      const ok = await sealed.seal({ kind: "call.result", call_id: frame.call_id, payload: { value: 42 } });
+      socket.send(encodeFrame(ok));
+    });
+  });
+
+  const addr = fake.address();
+  assert.ok(addr && typeof addr === "object");
+  const url = `ws://127.0.0.1:${addr.port}`;
+
+  for (const [label, mesh] of [
+    ["node", new Mesh(new Router(url), { tunnel: credential, e2eKey: keys.publicKey })],
+    ["web", new WebMesh(new WebRouter(url), { tunnel: credential, e2eKey: keys.publicKey })],
+  ] as const) {
+    connectionsOpened = 0;
+    socket2ClosedEarly = false;
+    try {
+      await mesh.connect();
+      const [callA, callB] = await Promise.all([
+        mesh.unary("test.v1.Box", "double", { value: 1 }),
+        new Promise<unknown>((resolve, reject) => {
+          setTimeout(() => {
+            mesh.unary("test.v1.Box", "double", { value: 2 }).then(resolve, reject);
+          }, 5);
+        }),
+      ]);
+      assert.deepEqual(callA, { value: 42 }, label);
+      assert.deepEqual(callB, { value: 42 }, label);
+      assert.equal(connectionsOpened, 2, `${label} should open exactly 2 connections`);
+      assert.equal(socket2ClosedEarly, false, `${label} must not close socket 2 with e2e session reset`);
+    } finally {
+      await mesh.close();
+    }
+  }
 });

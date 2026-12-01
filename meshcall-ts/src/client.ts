@@ -410,8 +410,7 @@ export class MeshCallClient implements MeshCallRpc {
       } catch (error) {
         if (!(error instanceof UnauthenticatedError) || error.reason !== "e2e_session_unknown") throw error;
         // The instance lost the session (it reconnected): the call never ran.
-        // Handshake again on a new connection and retry once.
-        this.resetConnection();
+        // The stale socket was already dropped when the error arrived; retry once.
         return this.unaryAttempt<Response>(info, request);
       }
     }) as Promise<Response>;
@@ -440,9 +439,9 @@ export class MeshCallClient implements MeshCallRpc {
   }
 
   /** Drop the connection (its end-to-end session is stale); the next call reconnects. */
-  private resetConnection(): void {
+  private resetConnection(stale?: WebSocket): void {
     const socket = this.socket;
-    if (socket === undefined) return;
+    if (socket === undefined || (stale !== undefined && socket !== stale)) return;
     this.detach(socket, new UnavailableError("End-to-end session reset", { retryable: true }));
     socket.close(1000, "e2e session reset");
   }
@@ -948,7 +947,7 @@ export class MeshCallClient implements MeshCallRpc {
         let handshaking = false;
         socket.on("message", (data) => {
           if (ready) {
-            this.handleMessage(data);
+            this.handleMessage(data, socket);
             return;
           }
           try {
@@ -1025,7 +1024,7 @@ export class MeshCallClient implements MeshCallRpc {
     }
   }
 
-  private handleMessage(data: RawData): void {
+  private handleMessage(data: RawData, socket: WebSocket): void {
     let frame: Frame;
     try {
       frame = decodeFrame(data);
@@ -1072,9 +1071,9 @@ export class MeshCallClient implements MeshCallRpc {
         }
         this.route(opened);
         if (opened.kind === "call.error" && opened.error.details?.reason === "e2e_session_unknown") {
-          // The instance lost the session: whatever the call shape, the next
-          // call handshakes again on a new connection.
-          this.resetConnection();
+          // The instance lost the session: whatever the call shape, drop only
+          // this stale socket before a retry or new call can reuse it.
+          this.resetConnection(socket);
         }
       }).catch(() => undefined);
       return;
