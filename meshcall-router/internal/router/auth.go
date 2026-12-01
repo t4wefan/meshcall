@@ -34,6 +34,13 @@ type User struct {
 	key         []byte
 	expires     time.Time
 	tokenID     string
+	tokenDigest [32]byte
+	// principal is an optional issuer-chosen caller identity for a temporary
+	// token, injected by the Router as meshcall-token-principal on routed calls.
+	principal string
+	// connections counts the live connections (and HTTP requests) on a
+	// token, so an expired token holding some is kept for revoke_token.
+	connections int
 	kind        identityKind
 	// registerInstances restricts a token's registration per service.
 	registerInstances map[string][]string
@@ -68,10 +75,21 @@ type APIKey struct {
 	InstanceIDs []string `json:"instance_ids,omitempty"`
 }
 
-const apiKeyPrefix = "mk_"
+const (
+	apiKeyPrefix = "mk_"
+	tokenPrefix  = "mt_"
+)
 
 // mayIssueTokens: tokens, API keys and anonymous callers cannot delegate.
 func (u *User) mayIssueTokens() bool { return u != nil && u.kind == identityAccount }
+
+// tokenPrincipal returns the issuer-chosen principal of a temporary token, or "".
+func (u *User) tokenPrincipal() string {
+	if u == nil || u.kind != identityToken {
+		return ""
+	}
+	return u.principal
+}
 
 // Accounts are immutable after startup; temporary tokens are synchronized separately.
 type Auth struct {
@@ -81,8 +99,29 @@ type Auth struct {
 	slots     chan struct{}
 	dummy     *User
 	mu        sync.Mutex
-	tokens    map[string]*User
-	verified  map[[32]byte]verifiedBasic // successful Basic checks, a cache
+	tokens    map[string]*User // by token id
+	// tokenDigests finds a token's id from its secret's digest.
+	tokenDigests map[[32]byte]string
+	verified     map[[32]byte]verifiedBasic // successful Basic checks, a cache
+	// Token limits, set by the Router (Config.TokenMaxTTL, MaxTokens).
+	tokenMaxTTL    time.Duration
+	maxTokens      int
+	clusterManaged bool
+}
+
+func (a *Auth) setTokenLimits(maxTTL time.Duration, maxTokens int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.tokenMaxTTL, a.maxTokens = maxTTL, maxTokens
+}
+
+func (a *Auth) setClusterManaged(enabled bool) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.clusterManaged = enabled
+	a.mu.Unlock()
 }
 
 type apiKeyEntry struct {
@@ -143,7 +182,7 @@ func ParseAuth(data []byte) (*Auth, error) {
 	}
 	auth := &Auth{
 		users: make(map[string]*User), apiKeys: make(map[string]apiKeyEntry), slots: make(chan struct{}, 8),
-		tokens: make(map[string]*User), verified: make(map[[32]byte]verifiedBasic),
+		tokens: make(map[string]*User), tokenDigests: make(map[[32]byte]string), verified: make(map[[32]byte]verifiedBasic),
 		// Without an "anonymous" entry, callers without credentials may connect but call nothing.
 		anonymous: &User{Username: AnonymousUser, Roles: []string{"client"}, kind: identityAnonymous},
 	}
@@ -313,10 +352,8 @@ func (a *Auth) checkHeader(header string) (*User, *authFailure) {
 		return nil, &authFailure{status: http.StatusUnauthorized, message: "authentication failed"}
 	}
 	if scheme, token, ok := strings.Cut(header, " "); ok && strings.EqualFold(scheme, "Bearer") {
-		digest := sha256.Sum256([]byte(token))
-		id := hex.EncodeToString(digest[:])
 		a.mu.Lock()
-		user := a.tokens[id]
+		user := a.tokens[a.tokenDigests[sha256.Sum256([]byte(token))]]
 		valid := user != nil && time.Now().Before(user.expires)
 		a.mu.Unlock()
 		if valid {
@@ -374,13 +411,36 @@ func authenticate(w http.ResponseWriter, user *User, failure *authFailure) (*Use
 	return nil, false
 }
 
-func (a *Auth) valid(user *User) bool {
+// admits: a new connection or HTTP request may use this identity. An
+// expired token admits nothing new.
+func (a *Auth) admits(user *User) bool {
 	if user == nil || user.tokenID == "" {
 		return true
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.tokens[user.tokenID] == user && time.Now().Before(user.expires)
+}
+
+// live: a connection already admitted may go on. Only revocation ends it;
+// expiry does not (docs/protocol.md → Temporary tokens).
+func (a *Auth) live(user *User) bool {
+	if user == nil || user.tokenID == "" {
+		return true
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.tokens[user.tokenID] == user
+}
+
+// countConnection adjusts a token's live connections by delta.
+func (a *Auth) countConnection(user *User, delta int) {
+	if user == nil || user.tokenID == "" {
+		return
+	}
+	a.mu.Lock()
+	user.connections += delta
+	a.mu.Unlock()
 }
 
 func (u *User) allowsRole(role string) bool {

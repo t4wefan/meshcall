@@ -33,7 +33,14 @@ from meshcall.drivers.websocket import (
     WebSocketClientDriver,
     WebSocketRouterServerDriver,
 )
-from meshcall.errors import ContractError, DriverStateError
+from meshcall.e2e import (
+    E2EIdentity,
+    check_identity,
+    check_private_key,
+    check_public_key,
+    is_e2e_credential,
+)
+from meshcall.errors import ContractError, DriverStateError, MeshCallError
 from meshcall.logging import RpcLogger
 from meshcall.protocol import PROTOCOL_VERSION
 from meshcall.router_auth import (
@@ -41,14 +48,18 @@ from meshcall.router_auth import (
     REGISTRY_SERVICE,
     IssuedToken,
     RegistryService,
+    RenewedToken,
     RouterCredentials,
     RouterIdentity,
     RouterScope,
+    TokenInfo,
     _DescribeServiceRequest,
     _Empty,
     _IssueRequest,
     _ListServicesResult,
+    _ListTokensResult,
     _normalize_scope_service,
+    _RenewRequest,
     _RevokeRequest,
     _RevokeResult,
 )
@@ -58,6 +69,8 @@ from meshcall.streams import RpcDuplexClient, RpcServerStream
 from meshcall.transport import DEFAULT_MAX_FRAME_SIZE
 from meshcall.tunnel import (
     TUNNEL_CREDENTIAL_PREFIX,
+    E2EPairingPskHook,
+    E2EPeerHook,
     TunnelClosedHook,
     TunnelOfferHook,
     TunnelPolicy,
@@ -445,24 +458,42 @@ class AuthClient:
         )
 
     async def issue_token(
-        self, scopes: Sequence[RouterScope], ttl_seconds: int = 900
+        self,
+        scopes: Sequence[RouterScope],
+        ttl_seconds: int = 900,
+        *,
+        principal: str | None = None,
     ) -> IssuedToken:
-        """Issue a scoped, short-lived Bearer token."""
+        """Issue a scoped Bearer token.
+
+        ``ttl_seconds`` may reach the Router's maximum (``--token-max-ttl``,
+        30 days by default). Expiry bounds new connections only: one made
+        before it stays up until it closes or the token is revoked. When
+        ``principal`` (at most 512 UTF-8 bytes) is set, the Router injects
+        ``meshcall-token-principal`` on every call routed from the token."""
         normalized = [
             scope.model_copy(
                 update={"service": _normalize_scope_service(scope.service)}
             )
             for scope in scopes
         ]
+        request = (
+            _IssueRequest(
+                ttl_seconds=ttl_seconds, scopes=normalized, principal=principal
+            )
+            if principal is not None
+            else _IssueRequest(ttl_seconds=ttl_seconds, scopes=normalized)
+        )
         return await self._mesh.call_unary(
             AUTH_SERVICE,
             "issue_token",
-            _IssueRequest(ttl_seconds=ttl_seconds, scopes=normalized),
+            request,
             IssuedToken,
         )
 
     async def revoke_token(self, token_id: str) -> bool:
-        """Revoke a previously issued Bearer token by its ``token_id``."""
+        """Revoke a token you issued: every connection on it closes at once,
+        past its expiry too."""
         result = await self._mesh.call_unary(
             AUTH_SERVICE,
             "revoke_token",
@@ -470,6 +501,27 @@ class AuthClient:
             _RevokeResult,
         )
         return result.revoked
+
+    async def renew_token(self, token_id: str, *, ttl_seconds: int) -> RenewedToken:
+        """Move a token you issued to expire ``ttl_seconds`` from now.
+
+        The secret, scopes and instance ids stay, so its holder reconnects
+        nothing. An expired, revoked or unknown token raises
+        ``InvalidArgumentError`` (``reason: token_expired``): issue a new one."""
+        return await self._mesh.call_unary(
+            AUTH_SERVICE,
+            "renew_token",
+            _RenewRequest(token_id=token_id, ttl_seconds=ttl_seconds),
+            RenewedToken,
+        )
+
+    async def list_tokens(self) -> list[TokenInfo]:
+        """Your outstanding tokens (never their secrets), expired ones still
+        holding connections included."""
+        result = await self._mesh.call_unary(
+            AUTH_SERVICE, "list_tokens", _Empty(), _ListTokensResult
+        )
+        return result.tokens
 
 
 def _check_strict_services(services: Sequence[object]) -> None:
@@ -502,6 +554,9 @@ class RunningServer:
         logger: RpcLogger | None = None,
         interceptors: Sequence[ServerInterceptor] = (),
         tunnel_policies: Mapping[str, TunnelPolicy] | None = None,
+        e2e_private_key: str | None = None,
+        authorize_e2e_peer: E2EPeerHook | None = None,
+        e2e_pairing_psk: E2EPairingPskHook | None = None,
     ) -> None:
         self.mesh = mesh
         self.router = mesh.router
@@ -528,6 +583,9 @@ class RunningServer:
             interceptors=interceptors,
             max_inflight=max_inflight,
             tunnel_policies=tunnel_policies,
+            e2e_private_key=e2e_private_key,
+            authorize_e2e_peer=authorize_e2e_peer,
+            e2e_pairing_psk=e2e_pairing_psk,
         )
         self._stopped = False
 
@@ -558,6 +616,10 @@ class RunningServer:
 
     async def wait_closed(self) -> None:
         await self.server.wait_closed()
+
+    async def wait_refused(self) -> MeshCallError:
+        """Resolves once every Router refused the credentials."""
+        return await self.server.wait_refused()
 
 
 class _ServeHandle:
@@ -602,6 +664,9 @@ class _ServeHandle:
             logger=self._logger if self._logger is not None else self._mesh.logger,
             interceptors=self._mesh._server_interceptors,
             tunnel_policies=self._mesh._tunnel_policies,
+            e2e_private_key=self._mesh._e2e_private_key,
+            authorize_e2e_peer=self._mesh._authorize_e2e_peer,
+            e2e_pairing_psk=self._mesh._e2e_pairing_psk,
         )
         self._mesh._running_server = srv
         self._server = srv
@@ -647,12 +712,15 @@ class _ServeHandle:
         try:
             closed_task = asyncio.create_task(srv.wait_closed())
             signal_task = asyncio.create_task(stop_event.wait())
-            _done, pending = await asyncio.wait(
-                {closed_task, signal_task},
+            refused_task = asyncio.create_task(srv.wait_refused())
+            done, pending = await asyncio.wait(
+                {closed_task, signal_task, refused_task},
                 return_when=asyncio.FIRST_COMPLETED,
             )
             for task in pending:
                 await cancel_and_wait(task)
+            if refused_task in done:
+                raise refused_task.result()
         finally:
             await srv.stop(drain=True, drain_timeout=self._drain_timeout)
             if self._mesh._owns_local_router:
@@ -672,6 +740,8 @@ class Mesh:
         token: str | None = None,
         credentials: RouterCredentials | None = None,
         tunnel: str | None = None,
+        e2e_key: str | None = None,
+        e2e_identity: E2EIdentity | None = None,
         headers: Mapping[str, str] | None = None,
         peer_id: str | None = None,
         ping_interval: float | None = DEFAULT_PING_INTERVAL,
@@ -708,6 +778,39 @@ class Mesh:
             if tunnel is not None
             else None
         )
+        if tunnel is not None and is_e2e_credential(tunnel) and e2e_key is None:
+            # Refused here, before any payload goes towards the Router unsealed.
+            raise ValueError(
+                "This is an end-to-end tunnel credential: pass the instance's "
+                "e2e_key the issuer gave you, Mesh(router, tunnel=..., e2e_key=...)"
+            )
+        if e2e_key is not None:
+            if tunnel is not None and not is_e2e_credential(tunnel):
+                raise ValueError(
+                    "e2e_key needs the credential of an end-to-end tunnel (mtun_e2e.…)"
+                )
+            if tunnel is None:
+                raise ValueError(
+                    "e2e_key seals the calls of a tunnel: pass tunnel= too"
+                )
+            if router._is_http:
+                raise ValueError(
+                    "An end-to-end tunnel needs a ws:// or wss:// Router; "
+                    "HTTP calls cannot be sealed"
+                )
+        #: The instance public key the issuer pinned: every call on the tunnel
+        #: is sealed end to end. Take it from the issuer, never the Router.
+        self.e2e_key = check_public_key(e2e_key) if e2e_key is not None else None
+        if e2e_identity is not None and e2e_key is None:
+            raise ValueError(
+                "e2e_identity authenticates this client to the instance whose "
+                "key you pinned: pass e2e_key too"
+            )
+        #: This client's own key and, while pairing, its pairing: the client
+        #: authenticates itself to the instance (Noise IK / IKpsk2).
+        self.e2e_identity = (
+            check_identity(e2e_identity) if e2e_identity is not None else None
+        )
         self.headers = dict(headers or {})
         self.peer_id = peer_id
         self.ping_interval = ping_interval
@@ -726,6 +829,9 @@ class Mesh:
         self._instance_id: str | None = None
         self._max_inflight: int | None = None
         self._tunnel_policies: dict[str, TunnelPolicy] = {}
+        self._e2e_private_key: str | None = None
+        self._authorize_e2e_peer: E2EPeerHook | None = None
+        self._e2e_pairing_psk: E2EPairingPskHook | None = None
         self._server_interceptors: list[ServerInterceptor] = []
         self._running_server: RunningServer | None = None
         self._owns_local_router = False
@@ -785,6 +891,8 @@ class Mesh:
                     auth=self.credentials,
                     ping_interval=self.ping_interval,
                     ping_timeout=self.ping_timeout,
+                    e2e_key=self.e2e_key,
+                    e2e_identity=self.e2e_identity,
                 )
                 client = ClientBase(
                     driver,
@@ -871,8 +979,30 @@ class Mesh:
         strict: bool = False,
         accept_tunnels: bool | TunnelOfferHook = False,
         on_tunnel_closed: TunnelClosedHook | None = None,
+        e2e_private_key: str | None = None,
+        require_e2e: bool = False,
+        require_e2e_peer: bool = False,
+        authorize_e2e_peer: E2EPeerHook | None = None,
+        e2e_pairing_psk: E2EPairingPskHook | None = None,
     ) -> Self:
         """Register one or more ``@service`` objects to be served by this Mesh.
+
+        ``e2e_private_key`` (``generate_e2e_key().private_key``) lets the
+        instance accept end-to-end sealed tunnels whose issuer pinned its
+        public key; configure it as stably as ``instance_id``.
+        ``require_e2e=True`` refuses plain tunnels for these services, so the
+        instance never serves them in clear through a tunnel (it needs
+        ``accept_tunnels`` and ``e2e_private_key``).
+
+        Clients with a static key of their own authenticate themselves too
+        (Noise IK). ``authorize_e2e_peer`` (``(E2EPeer) -> bool``, sync or
+        async) decides which client keys this instance accepts;
+        ``e2e_pairing_psk`` (``(pairing_id) -> psk | None``) finds the secret
+        of a pairing the owner handed a new client, and the hook is asked
+        with ``peer.pairing_id`` set once the client proved it holds it.
+        ``require_e2e_peer=True`` serves these services only to clients the
+        hook accepted, refusing every other call (``e2e_peer_required``),
+        tunnelled or not. Handlers see the session as ``ctx.e2e``.
 
         ``accept_tunnels`` opts these services in to tunnels: ``True`` accepts
         every offer naming them, a callable ``(TunnelOffer) -> bool`` (sync or
@@ -889,6 +1019,10 @@ class Mesh:
             )
         if on_tunnel_closed is not None and accept_tunnels is False:
             raise ValueError("on_tunnel_closed needs accept_tunnels")
+        if require_e2e and accept_tunnels is False:
+            raise ValueError("require_e2e needs accept_tunnels")
+        if require_e2e_peer and accept_tunnels is False:
+            raise ValueError("require_e2e_peer needs accept_tunnels")
         if self.router._is_http:
             raise ContractError(
                 "Cannot mount or serve services over an HTTP(S) Router URL; "
@@ -905,12 +1039,20 @@ class Mesh:
             _check_strict_services(services)
         self._mounted_services.extend(services)
         if accept_tunnels is not False:
-            policy = TunnelPolicy(accept_tunnels, on_tunnel_closed)
+            policy = TunnelPolicy(
+                accept_tunnels, on_tunnel_closed, require_e2e, require_e2e_peer
+            )
             for svc in services:
                 svc_type = svc if inspect.isclass(svc) else type(svc)
                 self._tunnel_policies[get_service_contract(svc_type).name] = policy
         if instance_id is not None:
             self._instance_id = instance_id
+        if e2e_private_key is not None:
+            self._e2e_private_key = check_private_key(e2e_private_key)
+        if authorize_e2e_peer is not None:
+            self._authorize_e2e_peer = authorize_e2e_peer
+        if e2e_pairing_psk is not None:
+            self._e2e_pairing_psk = e2e_pairing_psk
         if max_inflight is not None:
             self._max_inflight = max_inflight
         if interceptors:

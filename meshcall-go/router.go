@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -114,8 +115,20 @@ type WhoamiResponse struct {
 	ExpiresAtUnixMS *int64   `json:"expires_at_unix_ms,omitempty"`
 	// InstanceIDs lists the instance ids the identity may register under, when bound.
 	InstanceIDs []string `json:"instance_ids,omitempty"`
+	// Principal is set on temporary tokens issued with an issuer-chosen principal.
+	Principal string `json:"principal,omitempty"`
 	// Tunnel is set on a tunnel connection.
 	Tunnel *TunnelInfo `json:"tunnel,omitempty"`
+}
+
+// IssueTokenRequest asks meshcall.router.v1.AuthService/issue_token for a
+// scoped temporary bearer token. TTLSeconds defaults to 900 when omitted or <= 0.
+type IssueTokenRequest struct {
+	Scopes     []RouterScope `json:"scopes"`
+	TTLSeconds int64         `json:"ttl_seconds"`
+	// Principal is an optional issuer-chosen caller identity (at most 512 UTF-8
+	// bytes) the Router injects as meshcall-token-principal on routed calls.
+	Principal string `json:"principal,omitempty"`
 }
 
 // IssuedToken is returned by Mesh.Auth().IssueToken() (meshcall.router.v1.AuthService/issue_token).
@@ -124,11 +137,32 @@ type IssuedToken struct {
 	TokenID         string        `json:"token_id"`
 	ExpiresAtUnixMS int64         `json:"expires_at_unix_ms"`
 	Scopes          []RouterScope `json:"scopes"`
+	Principal       string        `json:"principal,omitempty"`
 }
 
 // RevokeTokenResponse is returned by Mesh.Auth().RevokeToken() (meshcall.router.v1.AuthService/revoke_token).
 type RevokeTokenResponse struct {
 	Revoked bool `json:"revoked"`
+}
+
+// RenewedToken is returned by Mesh.Auth().RenewToken(): the same token with
+// its new expiry.
+type RenewedToken struct {
+	TokenID         string `json:"token_id"`
+	ExpiresAtUnixMS int64  `json:"expires_at_unix_ms"`
+}
+
+// TokenInfo is an outstanding temporary token as its issuer sees it (never
+// the secret), from Mesh.Auth().ListTokens().
+type TokenInfo struct {
+	TokenID         string   `json:"token_id"`
+	Issuer          string   `json:"issuer"`
+	Principal       string   `json:"principal,omitempty"`
+	InstanceIDs     []string `json:"instance_ids,omitempty"`
+	ExpiresAtUnixMS int64    `json:"expires_at_unix_ms"`
+	// Expired: it admits no new connection, but these stay up until revoked.
+	Expired     bool `json:"expired"`
+	Connections int  `json:"connections"`
 }
 
 // --- Layer 2: Router & LocalRouter -----------------------------------------
@@ -682,14 +716,38 @@ func (ac *AuthClient) Whoami(ctx context.Context, opts ...CallOption) (WhoamiRes
 	return whoami(ctx, ac.caller, opts...)
 }
 
-// IssueToken calls meshcall.router.v1.AuthService/issue_token to mint a scoped bearer token.
-func (ac *AuthClient) IssueToken(ctx context.Context, scopes []RouterScope, ttlSeconds int64, opts ...CallOption) (IssuedToken, error) {
-	return issueToken(ctx, ac.caller, scopes, ttlSeconds, opts...)
+// IssueToken calls meshcall.router.v1.AuthService/issue_token to mint a scoped
+// bearer token. TTLSeconds defaults to 900 when <= 0 and may reach the Router's
+// --token-max-ttl (30 days by default); expiry bounds new connections only.
+func (ac *AuthClient) IssueToken(ctx context.Context, request IssueTokenRequest, opts ...CallOption) (IssuedToken, error) {
+	return issueToken(ctx, ac.caller, request, opts...)
 }
 
-// RevokeToken calls meshcall.router.v1.AuthService/revoke_token to revoke a token by its ID.
+// RevokeToken calls meshcall.router.v1.AuthService/revoke_token: every
+// connection on the token closes at once, past its expiry too.
 func (ac *AuthClient) RevokeToken(ctx context.Context, tokenID string, opts ...CallOption) (RevokeTokenResponse, error) {
 	return revokeToken(ctx, ac.caller, tokenID, opts...)
+}
+
+// RenewToken calls meshcall.router.v1.AuthService/renew_token: the token
+// expires ttlSeconds from now; its secret, scopes and instance ids stay, so
+// its holder reconnects nothing. An expired, revoked or unknown token is
+// invalid_argument with reason token_expired.
+func (ac *AuthClient) RenewToken(ctx context.Context, tokenID string, ttlSeconds int64, opts ...CallOption) (RenewedToken, error) {
+	type renewReq struct {
+		TokenID    string `json:"token_id"`
+		TTLSeconds int64  `json:"ttl_seconds"`
+	}
+	return Unary[renewReq, RenewedToken](ctx, ac.caller, routerAuthService, "renew_token", renewReq{tokenID, ttlSeconds}, opts...)
+}
+
+// ListTokens calls meshcall.router.v1.AuthService/list_tokens: your
+// outstanding tokens, expired ones still holding connections included.
+func (ac *AuthClient) ListTokens(ctx context.Context, opts ...CallOption) ([]TokenInfo, error) {
+	resp, err := Unary[struct{}, struct {
+		Tokens []TokenInfo `json:"tokens"`
+	}](ctx, ac.caller, routerAuthService, "list_tokens", struct{}{}, append([]CallOption{IdempotentCall()}, opts...)...)
+	return resp.Tokens, err
 }
 
 func listServices(ctx context.Context, c Caller, opts ...CallOption) ([]RegistryService, error) {
@@ -719,15 +777,11 @@ func whoami(ctx context.Context, c Caller, opts ...CallOption) (WhoamiResponse, 
 	return Unary[struct{}, WhoamiResponse](ctx, c, routerAuthService, "whoami", struct{}{}, callOpts...)
 }
 
-func issueToken(ctx context.Context, c Caller, scopes []RouterScope, ttlSeconds int64, opts ...CallOption) (IssuedToken, error) {
-	if ttlSeconds <= 0 {
-		ttlSeconds = 900
+func issueToken(ctx context.Context, c Caller, request IssueTokenRequest, opts ...CallOption) (IssuedToken, error) {
+	if request.TTLSeconds <= 0 {
+		request.TTLSeconds = 900
 	}
-	type issueReq struct {
-		Scopes     []RouterScope `json:"scopes"`
-		TTLSeconds int64         `json:"ttl_seconds"`
-	}
-	return Unary[issueReq, IssuedToken](ctx, c, routerAuthService, "issue_token", issueReq{Scopes: scopes, TTLSeconds: ttlSeconds}, opts...)
+	return Unary[IssueTokenRequest, IssuedToken](ctx, c, routerAuthService, "issue_token", request, opts...)
 }
 
 func revokeToken(ctx context.Context, c Caller, tokenID string, opts ...CallOption) (RevokeTokenResponse, error) {
@@ -742,6 +796,8 @@ func revokeToken(ctx context.Context, c Caller, tokenID string, opts ...CallOpti
 type meshConfig struct {
 	token              string
 	tunnel             string
+	e2eKey             string
+	e2eIdentity        *E2EIdentity
 	auth               string
 	headers            map[string]string
 	httpTimeout        time.Duration
@@ -857,6 +913,9 @@ type Mesh struct {
 	registry   *RegistryClient
 	auth       *AuthClient
 	tunnels    *TunnelsClient
+	// e2ePaired: the instance confirmed this Mesh's pairing; every later
+	// handshake, on any connection, uses IK.
+	e2ePaired  atomic.Bool
 	mountedRaw []any
 	// mountedTunnels[i] is the tunnel policy of mountedRaw[i], or nil.
 	mountedTunnels  []*TunnelPolicy
@@ -900,6 +959,26 @@ func NewMesh(router RouterEndpoint, opts ...MeshOption) *Mesh {
 	if cfg.tunnel != "" {
 		checkTunnelCredential(cfg.tunnel)
 		authHeader = BearerToken(cfg.tunnel)
+	}
+	if cfg.tunnel != "" && isE2ECredential(cfg.tunnel) && cfg.e2eKey == "" {
+		panic("meshcall: this is an end-to-end tunnel credential: pass the instance's e2e key the issuer gave you with WithE2EKey")
+	}
+	if cfg.e2eKey != "" {
+		if cfg.tunnel != "" && !isE2ECredential(cfg.tunnel) {
+			panic("meshcall: WithE2EKey needs the credential of an end-to-end tunnel (mtun_e2e.…)")
+		}
+		if cfg.tunnel == "" {
+			panic("meshcall: WithE2EKey seals the calls of a tunnel: pass WithTunnel too")
+		}
+		if router.IsHTTP() {
+			panic("meshcall: an end-to-end tunnel needs a ws:// or wss:// Router; HTTP calls cannot be sealed")
+		}
+		if _, err := parsePublicKey(cfg.e2eKey); err != nil {
+			panic(err.Error())
+		}
+	}
+	if cfg.e2eIdentity != nil && cfg.e2eKey == "" {
+		panic("meshcall: WithE2EIdentity authenticates this client to the instance whose key you pinned: pass WithE2EKey too")
 	}
 	m := &Mesh{
 		router:     router,
@@ -955,6 +1034,9 @@ func (m *Mesh) ensureCaller() (Caller, error) {
 			Retry:            m.cfg.retry,
 			Interceptors:     m.cfg.clientInterceptors,
 			Logger:           m.cfg.logger,
+			E2EKey:           m.cfg.e2eKey,
+			E2EIdentity:      m.cfg.e2eIdentity,
+			e2ePaired:        &m.e2ePaired,
 		}
 		if m.cfg.reconnect != nil {
 			clientOpts.Reconnect = *m.cfg.reconnect
@@ -1142,16 +1224,19 @@ func (m *Mesh) Close() error {
 // --- Server Mounting & Lifecycle on Mesh -----------------------------------
 
 type serveConfig struct {
-	instanceID   string
-	maxInflight  int
-	interceptors []ServerInterceptor
-	logger       *slog.Logger
-	accessLog    bool
-	idleTimeout  time.Duration
-	strict       bool
-	drainTimeout time.Duration
-	listenAddr   string
-	dependencies []DependencyProvider
+	instanceID    string
+	maxInflight   int
+	interceptors  []ServerInterceptor
+	logger        *slog.Logger
+	accessLog     bool
+	idleTimeout   time.Duration
+	strict        bool
+	drainTimeout  time.Duration
+	listenAddr    string
+	dependencies  []DependencyProvider
+	e2ePrivateKey string
+	authorizePeer func(context.Context, E2EPeer) bool
+	pairingPSK    func(context.Context, string) (string, bool)
 }
 
 // ServeOption configures service mounting and serving on a Mesh.
@@ -1166,6 +1251,35 @@ func (f serveOptFunc) applyServe(s *serveConfig) { f(s) }
 // WithInstanceID sets the server's instance ID.
 func WithInstanceID(id string) ServeOption {
 	return serveOptFunc(func(s *serveConfig) { s.instanceID = id })
+}
+
+// WithE2EPrivateKey gives the instance its key for end-to-end sealed
+// tunnels (GenerateE2EKey; base64url). Configure it as stable as the
+// instance id: the issuer pins its public key.
+func WithE2EPrivateKey(privateKey string) ServeOption {
+	if _, err := parsePrivateKey(privateKey); err != nil {
+		panic(err.Error())
+	}
+	return serveOptFunc(func(s *serveConfig) { s.e2ePrivateKey = privateKey })
+}
+
+// WithAuthorizeE2EPeer decides which clients the instance accepts on its
+// end-to-end tunnels when they authenticate themselves (IK, or IKpsk2 once a
+// pairing is confirmed, with peer.PairingID set: record the client and spend
+// the pairing then). It runs off the connection's receive loop and may wait
+// for a person; a refusal, a panic or no answer before the handshake's
+// deadline all refuse the handshake alike. Without it any client key is
+// accepted (handlers still see it as ctx.E2E). WithRequireE2EPeer needs it.
+func WithAuthorizeE2EPeer(authorize func(ctx context.Context, peer E2EPeer) bool) ServeOption {
+	return serveOptFunc(func(s *serveConfig) { s.authorizePeer = authorize })
+}
+
+// WithE2EPairingPSK looks up the PSK (base64url, 32 bytes; GenerateE2EPSK)
+// of a pairing the instance's owner handed a new client out of band, by its
+// pairing id; ok false for an unknown or spent pairing. Without it the
+// instance pairs no client.
+func WithE2EPairingPSK(lookup func(ctx context.Context, pairingID string) (psk string, ok bool)) ServeOption {
+	return serveOptFunc(func(s *serveConfig) { s.pairingPSK = lookup })
 }
 
 // WithMaxInflight caps concurrent in-flight calls across all services on this server.
@@ -1255,7 +1369,7 @@ func (m *Mesh) Mount(args ...any) *Mesh {
 		}
 	}
 	if mount.tunnels != nil && mount.tunnels.Accept == nil {
-		panic("meshcall: WithTunnelClosed needs WithAcceptTunnels in the same Mount call")
+		panic("meshcall: WithTunnelClosed, WithRequireE2E and WithRequireE2EPeer need WithAcceptTunnels in the same Mount call")
 	}
 	for _, arg := range args {
 		switch v := arg.(type) {
@@ -1346,7 +1460,10 @@ func (m *Mesh) StartServing(ctx context.Context, opts ...ServeOption) (*RunningS
 		MaxFrameSize:  m.cfg.maxFrameSize,
 		Strict:        cfg.strict,
 
-		TunnelPolicies: tunnelPolicies,
+		TunnelPolicies:   tunnelPolicies,
+		E2EPrivateKey:    cfg.e2ePrivateKey,
+		AuthorizeE2EPeer: cfg.authorizePeer,
+		E2EPairingPSK:    cfg.pairingPSK,
 	}
 	if m.cfg.reconnect != nil {
 		serverOpts.Reconnect = *m.cfg.reconnect
@@ -1415,19 +1532,28 @@ func (m *Mesh) StartServing(ctx context.Context, opts ...ServeOption) (*RunningS
 	return running, nil
 }
 
-// Serve connects the Mesh's mounted services to the Router, blocks until ctx is done,
+// Serve connects the Mesh's mounted services to the Router, returns the error if every
+// Router refuses the credentials, otherwise blocks until ctx is done,
 // and then gracefully drains in-flight calls and closes the server.
 func (m *Mesh) Serve(ctx context.Context, opts ...ServeOption) error {
 	running, err := m.StartServing(ctx, opts...)
 	if err != nil {
 		return err
 	}
-	<-ctx.Done()
+	var refusal error
+	select {
+	case <-ctx.Done():
+	case <-running.Server.Refused():
+		refusal = running.Server.RefusalError()
+	}
 	closeErr := running.Close()
 	if m.ownsLocalRouter {
 		if err := m.Close(); err != nil && closeErr == nil {
 			closeErr = err
 		}
+	}
+	if refusal != nil {
+		return refusal
 	}
 	return closeErr
 }

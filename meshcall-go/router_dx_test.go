@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -175,8 +176,27 @@ func TestMeshAuthBuiltinsDX(t *testing.T) {
 	meshcall.HandleUnary(svc, "ping", func(_ *meshcall.Context, _ PingReq) (PingResp, error) {
 		return PingResp{OK: true}, nil
 	}, meshcall.Doc("Ping."), meshcall.Idempotent())
+	type CountReq struct {
+		N     int `json:"n"`
+		GapMs int `json:"gap_ms"`
+	}
+	meshcall.HandleServerStream(svc, "count", func(c *meshcall.Context, req CountReq, send func(PingResp) error) error {
+		for range req.N {
+			if req.GapMs > 0 {
+				select {
+				case <-time.After(time.Duration(req.GapMs) * time.Millisecond):
+				case <-c.Done():
+					return c.Err()
+				}
+			}
+			if err := send(PingResp{OK: true}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, meshcall.Doc("Yield n items."), meshcall.ReadOnly())
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	router, err := meshcall.StartLocalRouter(
@@ -213,10 +233,12 @@ func TestMeshAuthBuiltinsDX(t *testing.T) {
 		t.Fatalf("Auth().Whoami admin failed: %+v, err=%v", me, err)
 	}
 
-	issued, err := adminMesh.Auth().IssueToken(ctx, []meshcall.RouterScope{
-		{Service: "test.v1.Echo", Methods: []string{"ping"}},
-	}, 600)
-	if err != nil || !strings.HasPrefix(issued.Token, "mt_") || issued.TokenID == "" {
+	issued, err := adminMesh.Auth().IssueToken(ctx, meshcall.IssueTokenRequest{
+		Scopes:     []meshcall.RouterScope{{Service: "test.v1.Echo", Methods: []string{"ping"}}},
+		TTLSeconds: 600,
+		Principal:  "user:alice",
+	})
+	if err != nil || !strings.HasPrefix(issued.Token, "mt_") || issued.TokenID == "" || issued.Principal != "user:alice" {
 		t.Fatalf("Auth().IssueToken failed: %+v, err=%v", issued, err)
 	}
 
@@ -231,12 +253,133 @@ func TestMeshAuthBuiltinsDX(t *testing.T) {
 	defer func() { _ = scopedMesh.Close() }()
 
 	scopedMe, err := scopedMesh.Auth().Whoami(ctx)
-	if err != nil || scopedMe.Username != "admin" || len(scopedMe.Call) != 1 || scopedMe.Call[0] != "test.v1.Echo/ping" {
+	if err != nil || scopedMe.Username != "admin" || scopedMe.Principal != "user:alice" || len(scopedMe.Call) != 1 || scopedMe.Call[0] != "test.v1.Echo/ping" {
 		t.Fatalf("Auth().Whoami scoped failed: %+v, err=%v", scopedMe, err)
+	}
+
+	// Renewal moves expiry; the list shows the live connection, never the secret.
+	renewed, err := adminMesh.Auth().RenewToken(ctx, issued.TokenID, 30*24*3600)
+	if err != nil || renewed.ExpiresAtUnixMS <= issued.ExpiresAtUnixMS {
+		t.Fatalf("Auth().RenewToken failed: %+v, err=%v", renewed, err)
+	}
+	tokens, err := adminMesh.Auth().ListTokens(ctx)
+	if err != nil || len(tokens) != 1 || tokens[0].TokenID != issued.TokenID || tokens[0].Principal != "user:alice" || tokens[0].Connections != 1 || tokens[0].Expired {
+		t.Fatalf("Auth().ListTokens failed: %+v, err=%v", tokens, err)
+	}
+	_, err = adminMesh.Auth().RenewToken(ctx, issued.TokenID, 31*24*3600)
+	if e, _ := meshcall.AsError(err); e == nil || e.Code != meshcall.CodeInvalidArgument || e.Reason() != "ttl_too_long" {
+		t.Fatalf("a TTL above the maximum: %v", err)
 	}
 
 	revoked, err := adminMesh.Auth().RevokeToken(ctx, issued.TokenID)
 	if err != nil || !revoked.Revoked {
 		t.Fatalf("Auth().RevokeToken failed: %+v, err=%v", revoked, err)
+	}
+	_, err = adminMesh.Auth().RenewToken(ctx, issued.TokenID, 600)
+	if e, _ := meshcall.AsError(err); e == nil || e.Reason() != "token_expired" {
+		t.Fatalf("renewing a revoked token: %v", err)
+	}
+
+	// A stream in flight keeps the reason of the revocation, fast or slow: the
+	// client sends credit while the socket closes.
+	for round := range 16 {
+		token, err := adminMesh.Auth().IssueToken(ctx, meshcall.IssueTokenRequest{
+			Scopes:     []meshcall.RouterScope{{Service: "test.v1.Echo", Methods: []string{"count"}}},
+			TTLSeconds: 300,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		consumer, err := meshcall.ConnectMesh(ctx, meshcall.NewRouter(router.URL()), meshcall.WithToken(token.Token))
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream, err := meshcall.ServerStream[CountReq, PingResp](ctx, consumer, "test.v1.Echo", "count", CountReq{N: 100000, GapMs: round % 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stream.Recv(); err != nil {
+			t.Fatal(err)
+		}
+		if revoked, err := adminMesh.Auth().RevokeToken(ctx, token.TokenID); err != nil || !revoked.Revoked {
+			t.Fatalf("revoke: %+v %v", revoked, err)
+		}
+		for {
+			if _, err = stream.Recv(); err != nil {
+				break
+			}
+		}
+		if e, _ := meshcall.AsError(err); e == nil || e.Code != meshcall.CodeUnauthenticated || e.Reason() != "token_revoked" {
+			t.Fatalf("round %d: a stream in flight when its token was revoked: %v", round, err)
+		}
+		// It does not reconnect either: the next call gets the same answer.
+		if _, err := consumer.Auth().Whoami(ctx); err == nil {
+			t.Fatalf("round %d: a call after revocation succeeded", round)
+		} else if e, _ := meshcall.AsError(err); e == nil || e.Reason() != "token_revoked" {
+			t.Fatalf("round %d: a call after revocation: %v", round, err)
+		}
+		_ = consumer.Close()
+	}
+
+	// An instance whose token is revoked does not retry: serving ends, saying why.
+	serving, err := adminMesh.Auth().IssueToken(ctx, meshcall.IssueTokenRequest{
+		Scopes:     []meshcall.RouterScope{{Service: "test.v1.Other", Register: true}},
+		TTLSeconds: 300,
+	})
+	if err != nil {
+		t.Fatalf("issuing a registration token: %v", err)
+	}
+	type whoResp struct {
+		Principal string `json:"principal"`
+	}
+	other := meshcall.NewService("test.v1.Other", meshcall.Describe("Other service."))
+	meshcall.HandleUnary(other, "ping", func(c *meshcall.Context, _ PingReq) (whoResp, error) {
+		return whoResp{Principal: c.TokenPrincipal}, nil
+	}, meshcall.Doc("Ping."), meshcall.Idempotent())
+	instance := meshcall.NewMesh(meshcall.NewRouter(router.URL()), meshcall.WithToken(serving.Token),
+		meshcall.WithReconnect(meshcall.ReconnectPolicy{InitialDelay: 10 * time.Millisecond, MaxDelay: 50 * time.Millisecond}))
+	instance.Mount(other)
+	served := make(chan error, 1)
+	go func() { served <- instance.Serve(ctx, meshcall.WithStrict(true)) }()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		tokens, err := adminMesh.Auth().ListTokens(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slices.ContainsFunc(tokens, func(i meshcall.TokenInfo) bool { return i.TokenID == serving.TokenID && i.Connections == 1 }) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the instance did not connect: %+v", tokens)
+		}
+	}
+	// A token issued with a principal reaches the handler as ctx.TokenPrincipal.
+	callerTok, err := adminMesh.Auth().IssueToken(ctx, meshcall.IssueTokenRequest{
+		Scopes:     []meshcall.RouterScope{{Service: "test.v1.Other", Methods: []string{"ping"}}},
+		TTLSeconds: 300,
+		Principal:  "user:bob",
+	})
+	if err != nil {
+		t.Fatalf("issuing principal caller token: %v", err)
+	}
+	callerMesh, err := meshcall.ConnectMesh(ctx, meshcall.NewRouter(router.URL()), meshcall.WithToken(callerTok.Token))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = callerMesh.Close() }()
+	gotWho, err := meshcall.Unary[PingReq, whoResp](ctx, callerMesh, "test.v1.Other", "ping", PingReq{})
+	if err != nil || gotWho.Principal != "user:bob" {
+		t.Fatalf("ctx.TokenPrincipal = %+v, err=%v", gotWho, err)
+	}
+	if revoked, err := adminMesh.Auth().RevokeToken(ctx, serving.TokenID); err != nil || !revoked.Revoked {
+		t.Fatalf("revoking the instance's token: %+v %v", revoked, err)
+	}
+	select {
+	case err := <-served:
+		if e, _ := meshcall.AsError(err); e == nil || e.Code != meshcall.CodeUnauthenticated || e.Reason() != "token_revoked" {
+			t.Fatalf("Serve after its credentials were refused: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve kept retrying after its credentials were refused")
 	}
 }

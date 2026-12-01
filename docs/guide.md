@@ -61,7 +61,7 @@ MeshCall separates **where the Router is** (Layer 2) from **your connection and 
   - `LocalRouter(port=0)` explicitly spawns and owns a local `meshcall-router` child process for tests, demos, or single-machine orchestration.
 - **Layer 3 (`Mesh`)**:
   - `Mesh(router, ...)` holds your multiplexed connection, credentials, retry/reconnect policies, and client interceptors.
-  - `mesh.registry` (`list`, `describe`) and `mesh.auth` (`whoami`, `issue_token`, `revoke_token`) provide typed access to the Router's built-in discovery and token services.
+  - `mesh.registry` (`list`, `describe`) and `mesh.auth` (`whoami`, `issue_token`, `renew_token`, `revoke_token`, `list_tokens`) provide typed access to the Router's built-in discovery and token services.
 
 ```python
 from meshcall import Mesh, Router, RouterScope
@@ -112,8 +112,10 @@ me, err := mesh.Auth().Whoami(ctx)
 if err != nil {
     return err
 }
-issued, err := mesh.Auth().IssueToken(ctx,
-    []meshcall.RouterScope{{Service: "chat.v1.Chat", Methods: []string{"send"}}}, 900)
+issued, err := mesh.Auth().IssueToken(ctx, meshcall.IssueTokenRequest{
+    Scopes:     []meshcall.RouterScope{{Service: "chat.v1.Chat", Methods: []string{"send"}}},
+    TTLSeconds: 900,
+})
 if err != nil {
     return err
 }
@@ -561,9 +563,15 @@ meshcall generate contract.meshcall.json \
   --language go \
   --package-name textclient \
   --output internal/textclient
+
+# Kotlin client for meshcall-jvm (Android, JVM): one file, <output>/<Client>.kt
+meshcall generate contract.meshcall.json \
+  --language kotlin \
+  --package-name com.example.text \
+  --output app/src/main/kotlin/com/example/text
 ```
 
-Generated clients wrap a `Mesh` (`TextProcessorClient(mesh)` in Python, `new TextProcessorClient(mesh)` in TypeScript, `textclient.NewTextProcessorClient(mesh)` in Go). Multiple generated clients passed the same `Mesh` share its single multiplexed connection.
+Generated clients wrap a `Mesh` (`TextProcessorClient(mesh)` in Python, `new TextProcessorClient(mesh)` in TypeScript, `textclient.NewTextProcessorClient(mesh)` in Go, `TextProcessorClient(mesh)` in Kotlin and Java). Multiple generated clients passed the same `Mesh` share its single multiplexed connection.
 
 ```python
 from meshcall import Mesh, Router
@@ -948,7 +956,9 @@ downstream = Mesh(Router("ws://127.0.0.1:8765"), token=issued.token)
 chat = ChatClient(downstream)
 ```
 
-`mesh.auth.revoke_token(issued.token_id)` (TypeScript `mesh.auth.revokeToken(tokenId)`, Go `mesh.Auth().RevokeToken(ctx, issued.TokenID)`) invalidates a token before it expires.
+`mesh.auth.revoke_token(issued.token_id)` (TypeScript `mesh.auth.revokeToken(tokenId)`, Go `mesh.Auth().RevokeToken(ctx, issued.TokenID)`) invalidates a token before it expires and closes every connection using it.
+
+Expiry refuses *new* connections only: a connection made before it keeps working, calls and registrations included, so a long-running holder does not drop off the mesh on a timer. `ttl_seconds` may reach the Router's `--token-max-ttl` (30 days by default). To keep a token usable for reconnects, renew it before it expires: `mesh.auth.renew_token(issued.token_id, ttl_seconds=86400)` (TypeScript `renewToken(tokenId, ttlSeconds)`, Go `RenewToken(ctx, id, ttlSeconds)`) keeps the secret and scopes, so the holder changes nothing. `mesh.auth.list_tokens()` (and `meshcall router inspect`) shows your tokens with their expiry and live connections.
 
 ### Anonymous Callers and API Keys
 
@@ -1010,6 +1020,61 @@ await box.whoami({ instance: instanceId });   // targeted clients still name the
 On a tunnel connection only the scoped methods of that instance exist: other instances and services, the Registry and `/v1/openapi.json` show nothing else, and the connection cannot register or issue. `ttl_seconds` bounds *new* connections only; a connection lives until `revoke`, which ends it at once. While the instance reconnects, calls fail with retryable `unavailable` / `instance_offline` and resume when it accepts the Router's re-offer. Tunnels live in the Router's memory: after a Router restart the client asks the issuer again.
 
 Generated clients of `targeted` services keep `instance` required on tunnels too: pass the tunnel's `instance_id`. The Router checks it (`permission_denied` / `tunnel_scope`, naming the right one), and every ordinary `Mesh` keeps the compile-time check. TypeScript uses `{ tunnel }` / `acceptTunnels` / `onTunnelClosed`, Go `meshcall.WithTunnel(cred)` / `meshcall.WithAcceptTunnels(decide)` / `meshcall.WithTunnelClosed(fn)` and `ctx.Tunnel`. From the CLI: `meshcall --tunnel mtun_… call dev.v1.Workspace.whoami '{}'`; `meshcall router inspect` lists the tunnels you opened, never their credentials.
+
+#### End-to-end sealed tunnels
+
+When the Router must not read what flows through a tunnel (a relay run by someone else, a person's terminal session), open it with `e2e_key`: every payload, metadata entry and error message is then sealed between the client and the instance (`Noise_NK_25519_AESGCM_SHA256`). The Router still routes, checks scopes and deadlines, and sees service, method, sizes, timing and error codes. The issuer pins the instance's public key, which it knows because it provisioned the instance, and hands it to the client with the credential; the client never takes it from the Router, so a man in the middle cannot complete the handshake and there is no plaintext fallback.
+
+```python
+keys = generate_e2e_key()            # once, at provisioning: keep private_key with the instance
+mesh.mount(Workspace(), instance_id="box-a", accept_tunnels=allow,
+           e2e_private_key=keys.private_key, require_e2e=True)   # never served in clear through a tunnel
+
+opened = await control.tunnels.open(instance="box-a", scopes=["dev.v1.Workspace"],
+                                    principal="user:alice", e2e_key=keys.public_key)
+# Hand opened.credential and keys.public_key to the client.
+```
+
+```typescript
+const mesh = new Mesh(new Router("wss://relay.example"), { tunnel: credential, e2eKey: publicKey });
+```
+
+Calls through it look like any other; `ctx.tunnel.sealed` (Go `ctx.Tunnel.Sealed`) tells the service. The credential of an E2E tunnel starts with `mtun_e2e.`: a `Mesh` given one without `e2e_key` (or a key with a plain credential) refuses before connecting, so nothing leaves unsealed by mistake. Each session is bound to the tunnel whose credential the client holds, so a relay holding another credential cannot run the calls under another principal. Calls to the Router's own services (`mesh.auth`, `mesh.registry`) stay clear. On an E2E tunnel the Router refuses plain calls and every HTTP call (`permission_denied` / `tunnel_e2e_required`); an instance refuses an offer pinning a key it does not hold, and with `require_e2e` any plain offer (`tunnel_rejected`, the message says why); a client pinning the wrong key fails to connect (`unauthenticated` / `e2e_handshake_failed`). After the instance reconnects it has lost its sessions: whatever the call shape, the client is told once (`e2e_session_unknown`), handshakes again before its next call and retries a unary call itself. A frame altered on the way ends only its call (`e2e_frame_rejected`). Python needs the `meshcall[e2e]` extra (`cryptography`); TypeScript uses WebCrypto in Node and browsers (a secure context); Go uses the standard library: `meshcall.GenerateE2EKey()`, `meshcall.WithE2EPrivateKey(priv)` when serving, `meshcall.WithE2EKey(pub)` next to `WithTunnel`, `meshcall.WithRequireE2E()` at mount, and `OpenTunnelRequest.E2EKey`. TypeScript mounts with `{ e2ePrivateKey, requireE2E: true }`. The `meshcall` CLI does not seal calls, so it cannot call through an E2E tunnel.
+
+#### Clients that authenticate themselves
+
+By default the instance learns who calls only from the Router (`ctx.tunnel.principal`, set by the issuer). When the instance must decide for itself — a device that serves only the phones its owner paired with it, even if the service running the Router turned hostile — give each client a key of its own. The client then authenticates itself in the handshake (`Noise_IK_25519_AESGCM_SHA256`), the instance asks your hook whether it knows that key, and the handler sees it as `ctx.e2e.peer_key`. The Router still checks the credential: a connection needs both.
+
+A new client is introduced by **pairing**: the device shows, on its own screen and never through the Router (a QR code), its instance id, its public key, a `pairing_id` and a one-time secret (`generate_e2e_psk()`). The client's first handshake mixes that secret in (`Noise_IKpsk2_25519_AESGCM_SHA256`) and then proves it; only then is your hook asked, with `peer.pairing_id` set, so record the client and spend the pairing there. Someone who only saw the `pairing_id` on the wire cannot pair, and cannot spend it either. Later connections of the same `Mesh`, reconnects included, use IK by themselves; once the first call succeeded, store that the client is paired and leave `pairing` out the next time the app starts (the pairing is spent).
+
+```python
+paired: set[str] = load_paired_keys()
+pairings: dict[str, str] = {}          # pairing_id -> psk, shown as a QR code, expiring soon
+
+async def authorize(peer: E2EPeer) -> bool:
+    if peer.pairing_id is not None:    # the client proved it holds this pairing's PSK
+        if pairings.pop(peer.pairing_id, None) is None:
+            return False               # unknown, expired or already used
+        paired.add(peer.peer_key)
+        return True
+    return peer.peer_key in paired
+
+mesh.mount(Device(), instance_id="laptop-1", accept_tunnels=allow,
+           e2e_private_key=device_key, require_e2e_peer=True,
+           authorize_e2e_peer=authorize, e2e_pairing_psk=pairings.get)
+```
+
+```python
+# The client: its own key, kept by the app; the device's id, key and pairing from the QR code.
+me = load_or_generate_client_key()     # generate_e2e_key() once per install
+mesh = Mesh(Router("wss://relay.example"), tunnel=credential, e2e_key=qr.public_key,
+            e2e_identity=E2EIdentity(me.private_key, qr.instance_id,
+                                     pairing=E2EPairing(qr.pairing_id, qr.psk)))
+```
+
+Pin the device's key where you got it from — the QR code — not from whoever issued the credential: the issuer must still pass it to `tunnels.open(e2e_key=…)`, but the instance refuses an offer with a key that is not its own, and a client with its own pin never relies on the issuer's copy. The instance id is bound in the handshake too, so a key pinned for one instance does not open a session with another.
+
+`require_e2e_peer=True` (which implies `require_e2e`) makes the instance serve those services only to clients your hook accepted: a plain tunnel, a session of a client without a key (NK), an account's own targeted call and a direct connection are all refused before any handler runs (`permission_denied` / `e2e_peer_required`). The instance checks this itself, whatever the Router allows; it needs the hook. A refused handshake is `unauthenticated` / `e2e_handshake_failed` and never says why (an unknown key, a spent pairing, a wrong instance id all read alike). A client given an identity never falls back to a weaker handshake. TypeScript: `{ e2eIdentity: { privateKey, instanceId, pairing: { id, psk } } }`, mount options `{ requireE2EPeer, authorizeE2EPeer, e2ePairingPsk }`, `ctx.e2e.peerKey`, `generateE2EPsk()`. Go: `meshcall.WithE2EIdentity(meshcall.E2EIdentity{…})`, `meshcall.WithAuthorizeE2EPeer(fn)`, `meshcall.WithE2EPairingPSK(fn)`, `meshcall.WithRequireE2EPeer()`, `meshcall.GenerateE2EPSK()`, and `ctx.E2E.PeerKey` in handlers (empty for NK). Swift and the JVM take an `E2EIdentity` next to the tunnel grant (see their READMEs).
 
 ---
 

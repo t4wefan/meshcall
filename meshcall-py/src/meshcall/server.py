@@ -15,7 +15,12 @@ from typing import Any
 from loguru import logger as default_logger
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
-from meshcall.context import RpcContext, ServerCallNext, ServerInterceptor
+from meshcall.context import (
+    TOKEN_PRINCIPAL_KEY,
+    RpcContext,
+    ServerCallNext,
+    ServerInterceptor,
+)
 from meshcall.contract import (
     MethodBinding,
     get_service_contract,
@@ -25,6 +30,7 @@ from meshcall.contract import (
 from meshcall.di import DependencyScope, MetaPlan
 from meshcall.diagnostics import ContractWarning
 from meshcall.driver import DriverBinding, ServerDriver
+from meshcall.e2e import E2EPeer, SealedCall, SealingConnection
 from meshcall.errors import (
     CallCancelledError,
     ContractError,
@@ -34,8 +40,10 @@ from meshcall.errors import (
     InternalError,
     InvalidArgumentError,
     MeshCallError,
+    PermissionDeniedError,
     ProtocolError,
     ResourceExhaustedError,
+    UnauthenticatedError,
     UnavailableError,
     invalid_argument,
     invalid_response,
@@ -65,7 +73,13 @@ from meshcall.protocol import (
 )
 from meshcall.streams import RpcDuplex, RpcInputStream
 from meshcall.transport import FrameConnection, is_frame_too_large
-from meshcall.tunnel import TUNNEL_HOST_SERVICE, TunnelHost, TunnelPolicy
+from meshcall.tunnel import (
+    TUNNEL_HOST_SERVICE,
+    E2EPairingPskHook,
+    E2EPeerHook,
+    TunnelHost,
+    TunnelPolicy,
+)
 from meshcall.worker import WorkerLoop, submit_to_loop
 
 INITIAL_STREAM_CREDIT = 16
@@ -108,9 +122,27 @@ class ServerRuntime:
         max_inflight: int | None = None,
         instance_id: str = "",
         tunnel_policies: Mapping[str, TunnelPolicy] | None = None,
+        e2e_private_key: str | None = None,
+        authorize_e2e_peer: E2EPeerHook | None = None,
+        e2e_pairing_psk: E2EPairingPskHook | None = None,
     ) -> None:
         self.worker = worker
-        self.tunnels = TunnelHost(tunnel_policies or {}, worker)
+        policies = (tunnel_policies or {}).values()
+        if e2e_private_key is None and any(
+            p.require_e2e or p.require_e2e_peer for p in policies
+        ):
+            raise ContractError("require_e2e needs e2e_private_key")
+        if authorize_e2e_peer is None and any(p.require_e2e_peer for p in policies):
+            # Otherwise any client key would do: the Router alone would decide.
+            raise ContractError("require_e2e_peer needs authorize_e2e_peer")
+        self.tunnels = TunnelHost(
+            tunnel_policies or {},
+            worker,
+            e2e_private_key=e2e_private_key,
+            authorize_e2e_peer=authorize_e2e_peer,
+            e2e_pairing_psk=e2e_pairing_psk,
+            instance_id=instance_id,
+        )
         self.instance_id = instance_id
         self.access_log = access_log
         self.log_level = log_level
@@ -255,6 +287,13 @@ class ServerRuntime:
         return True
 
 
+def _frame_rejected(exc: Exception) -> UnauthenticatedError:
+    return UnauthenticatedError(
+        f"Sealed frame rejected: {exc}",
+        details={"source": "server", "reason": "e2e_frame_rejected"},
+    )
+
+
 class _ServerSession:
     def __init__(
         self,
@@ -301,6 +340,14 @@ class _ServerSession:
         if call is None:
             return
         if isinstance(frame, StreamItemFrame):
+            if call.sealed is not None:
+                try:
+                    opened = call.sealed.open(frame)
+                except ValueError as exc:
+                    await call._application_failure(_frame_rejected(exc))
+                    return
+                assert isinstance(opened, StreamItemFrame)
+                frame = opened
             await call.receive_item(frame)
         elif isinstance(frame, StreamEndFrame):
             await call.receive_end(frame)
@@ -311,6 +358,21 @@ class _ServerSession:
 
     async def _open(self, frame: CallOpenFrame) -> None:
         started_at = time.perf_counter()
+        sealed, frame, refusal = self._unseal(frame)
+        if refusal is not None:
+            with contextlib.suppress(ConnectionError):
+                await self.connection.send(
+                    CallErrorFrame(
+                        call_id=frame.call_id,
+                        error=ErrorPayload(
+                            code=refusal.code,
+                            message=refusal.message,
+                            retryable=refusal.retryable,
+                            details=refusal.details,
+                        ),
+                    )
+                )
+            return
         if frame.call_id in self.calls:
             try:
                 await self.connection.send(
@@ -372,22 +434,32 @@ class _ServerSession:
                     )
                 )
             finally:
-                _log_access(
-                    self.logger,
-                    enabled=self.access_log,
-                    call_id=frame.call_id,
-                    service=frame.service,
-                    method=frame.method,
-                    started_at=started_at,
-                    status=ErrorCode.METHOD_NOT_FOUND.value,
-                    level=self.log_level,
-                    colorize=self.colorize,
-                )
+                if not frame.service.startswith("meshcall.router."):
+                    _log_access(
+                        self.logger,
+                        enabled=self.access_log,
+                        call_id=frame.call_id,
+                        service=frame.service,
+                        method=frame.method,
+                        started_at=started_at,
+                        status=ErrorCode.METHOD_NOT_FOUND.value,
+                        level=self.log_level,
+                        colorize=self.colorize,
+                    )
             return
         # Targeting, applied the same way the Router does (protocol.md →
         # Targeted calls), so direct and routed services behave alike.
         rejection: MeshCallError | None = None
-        if (
+        if self.runtime.tunnels.requires_peer(frame.service) and (
+            sealed is None or sealed.session.peer_key is None
+        ):
+            # Checked here, whatever the Router allowed: not through a plain
+            # tunnel, an NK session or without a tunnel at all.
+            rejection = PermissionDeniedError(
+                f"{frame.service} serves authenticated end-to-end clients only",
+                details={"source": "server", "reason": "e2e_peer_required"},
+            )
+        elif (
             frame.instance_id is not None
             and frame.instance_id != self.runtime.instance_id
         ):
@@ -438,15 +510,66 @@ class _ServerSession:
                     colorize=self.colorize,
                 )
             return
-        call = _ServerCall(self, frame, method)
+        call = _ServerCall(self, frame, method, sealed)
         self.calls[frame.call_id] = call
         call.start()
 
+    def _unseal(
+        self, frame: CallOpenFrame
+    ) -> tuple[SealedCall | None, CallOpenFrame, MeshCallError | None]:
+        """Open an end-to-end sealed call.open; on a sealed tunnel a plain
+        call is refused here too, whatever the Router let through."""
+        if not self.from_router:
+            return None, frame, None
+        tunnel = self.runtime.tunnels.lookup(frame.metadata)
+        if not frame.e2e_session:
+            if tunnel is not None and tunnel.sealed:
+                return (
+                    None,
+                    frame,
+                    PermissionDeniedError(
+                        "This tunnel carries end-to-end sealed calls only",
+                        details={"source": "server", "reason": "tunnel_e2e_required"},
+                    ),
+                )
+            return None, frame, None
+        session = (
+            self.runtime.tunnels.sessions.find(tunnel.id, frame.e2e_session)
+            if tunnel is not None
+            else None
+        )
+        unknown = UnauthenticatedError(
+            "Unknown end-to-end session; handshake again",
+            details={"source": "server", "reason": "e2e_session_unknown"},
+        )
+        if session is None:
+            return None, frame, unknown
+        sealed = SealedCall(session, frame.service, frame.method)
+        try:
+            opened = sealed.open(frame)
+        except ValueError as exc:
+            # The session is good; this frame was changed on the way.
+            return None, frame, _frame_rejected(exc)
+        assert isinstance(opened, CallOpenFrame)
+        return sealed, opened, None
+
     async def _tunnel_call(self, frame: CallOpenFrame) -> None:
         try:
-            result = await self.runtime.tunnels.handle(frame.method, frame.payload)
+            result = await self.runtime.tunnels.handle(
+                frame.method, frame.payload, frame.metadata
+            )
             reply: CallResultFrame | CallErrorFrame = CallResultFrame(
                 call_id=frame.call_id, payload=result
+            )
+        except MeshCallError as exc:
+            reply = CallErrorFrame(
+                call_id=frame.call_id,
+                error=ErrorPayload(
+                    code=exc.code,
+                    message=exc.message,
+                    retryable=exc.retryable,
+                    details=exc.details,
+                ),
             )
         except Exception as exc:  # noqa: BLE001
             self.logger.warning(  # noqa: PLE1205
@@ -491,9 +614,15 @@ class _ServerCall:
         session: _ServerSession,
         open_frame: CallOpenFrame,
         method: RuntimeMethod,
+        sealed: SealedCall | None = None,
     ) -> None:
         self.session = session
-        self.connection = session.connection
+        self.sealed = sealed
+        self.connection: FrameConnection | SealingConnection = (
+            session.connection
+            if sealed is None
+            else SealingConnection(session.connection, sealed)
+        )
         self.open_frame = open_frame
         self.call_id = open_frame.call_id
         self.method = method
@@ -521,6 +650,11 @@ class _ServerCall:
             if open_frame.idle_timeout_ms is not None
             else None
         )
+        tunnel = (
+            session.runtime.tunnels.lookup(open_frame.metadata)
+            if session.from_router
+            else None
+        )
         self.context = RpcContext(
             call_id=self.call_id,
             service=method.service_name,
@@ -529,9 +663,21 @@ class _ServerCall:
             logger=self.logger,
             idempotency_key=open_frame.idempotency_key,
             instance_id=session.runtime.instance_id,
-            tunnel=(
-                session.runtime.tunnels.lookup(open_frame.metadata)
-                if session.from_router
+            tunnel=tunnel,
+            e2e=(
+                E2EPeer(
+                    protocol=sealed.session.protocol,
+                    session=sealed.session.id,
+                    tunnel=tunnel,
+                    peer_key=sealed.session.peer_key,
+                    pairing_id=sealed.session.pairing_id,
+                )
+                if sealed is not None
+                else None
+            ),
+            token_principal=(
+                open_frame.metadata.get(TOKEN_PRINCIPAL_KEY)
+                if session.from_router and open_frame.metadata
                 else None
             ),
             _deadline=(
@@ -936,11 +1082,17 @@ class RpcServer:
         interceptors: Sequence[ServerInterceptor] = (),
         max_inflight: int | None = None,
         tunnel_policies: Mapping[str, TunnelPolicy] | None = None,
+        e2e_private_key: str | None = None,
+        authorize_e2e_peer: E2EPeerHook | None = None,
+        e2e_pairing_psk: E2EPairingPskHook | None = None,
     ) -> None:
         if max_inflight is not None and max_inflight < 1:
             raise ValueError("max_inflight must be positive")
         self.max_inflight = max_inflight
         self.tunnel_policies = dict(tunnel_policies or {})
+        self.e2e_private_key = e2e_private_key
+        self.authorize_e2e_peer = authorize_e2e_peer
+        self.e2e_pairing_psk = e2e_pairing_psk
         self._services = list(services)
         self.driver = driver
         self.access_log = access_log
@@ -993,6 +1145,9 @@ class RpcServer:
                     max_inflight=self.max_inflight,
                     instance_id=self.driver.instance_id,
                     tunnel_policies=self.tunnel_policies,
+                    e2e_private_key=self.e2e_private_key,
+                    authorize_e2e_peer=self.authorize_e2e_peer,
+                    e2e_pairing_psk=self.e2e_pairing_psk,
                 )
                 await self.driver.start(binding, runtime)
             except BaseException:
@@ -1051,9 +1206,26 @@ class RpcServer:
     async def wait_closed(self) -> None:
         await self._closed.wait()
 
+    async def wait_refused(self) -> MeshCallError:
+        """Resolves once every Router refused this instance's credentials, so
+        it can no longer register anywhere; the links stopped reconnecting."""
+        return await self.driver.wait_refused()
+
     async def run(self) -> None:
+        """Serve until stopped; raises when every Router refuses the credentials."""
         await self.start()
-        await self.wait_closed()
+        closed = asyncio.create_task(self.wait_closed())
+        refused = asyncio.create_task(self.wait_refused())
+        try:
+            done, _ = await asyncio.wait(
+                {closed, refused}, return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            closed.cancel()
+            refused.cancel()
+        if refused in done:
+            await self.stop()
+            raise refused.result()
 
 
 def _log_contract_warnings(logger: Any, services: Sequence[object]) -> None:

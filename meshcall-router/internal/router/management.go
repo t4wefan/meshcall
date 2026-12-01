@@ -2,15 +2,16 @@ package router
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"github.com/t4wefan/meshcall/meshcall-router/internal/contract"
 	"io"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -18,6 +19,11 @@ import (
 const AuthService = "meshcall.router.v1.AuthService"
 const RegistryService = "meshcall.router.v1.Registry"
 const reservedPrefix = "meshcall.router."
+
+const (
+	tokenPrincipalKey = "meshcall-token-principal"
+	tokenMetaPrefix   = "meshcall-token-"
+)
 
 type Scope struct {
 	Service  string   `json:"service"`
@@ -32,6 +38,9 @@ type Scope struct {
 type IssueTokenRequest struct {
 	TTLSeconds int     `json:"ttl_seconds"`
 	Scopes     []Scope `json:"scopes"`
+	// Principal is an optional issuer-chosen caller identity (up to 512 UTF-8
+	// bytes) the Router injects as meshcall-token-principal on routed calls.
+	Principal string `json:"principal,omitempty"`
 }
 
 type IssueTokenResult struct {
@@ -39,6 +48,39 @@ type IssueTokenResult struct {
 	TokenID       string  `json:"token_id"`
 	ExpiresUnixMS int64   `json:"expires_at_unix_ms"`
 	Scopes        []Scope `json:"scopes"`
+	Principal     string  `json:"principal,omitempty"`
+}
+
+// ttlError: ttl_seconds below 1 (tooShort) or above the Router's maximum,
+// which the answer then names.
+type ttlError struct {
+	max      time.Duration
+	tooShort bool
+}
+
+func (e *ttlError) Error() string {
+	if e.tooShort {
+		return "ttl_seconds must be at least 1"
+	}
+	return "ttl_seconds must be at most " + strconv.Itoa(int(e.max/time.Second)) + " (the Router's --token-max-ttl)"
+}
+
+// capacityError: the Router holds its maximum of outstanding tokens.
+type capacityError struct{}
+
+func (capacityError) Error() string { return "temporary token capacity reached" }
+
+func (a *Auth) checkTTL(seconds int) error {
+	a.mu.Lock()
+	limit := a.tokenMaxTTL
+	a.mu.Unlock()
+	if seconds < 1 {
+		return &ttlError{tooShort: true}
+	}
+	if time.Duration(seconds)*time.Second > limit {
+		return &ttlError{max: limit}
+	}
+	return nil
 }
 
 type scopeError struct{ message string }
@@ -46,14 +88,35 @@ type scopeError struct{ message string }
 func (e *scopeError) Error() string { return e.message }
 
 func (a *Auth) issue(issuer *User, request IssueTokenRequest) (IssueTokenResult, error) {
+	user, result, err := a.prepareIssue(issuer, request)
+	if err != nil {
+		return result, err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.pruneLocked()
+	if a.activeTokenCountLocked() >= a.maxTokens {
+		return IssueTokenResult{}, capacityError{}
+	}
+	a.upsertTokenLocked(user)
+	return result, nil
+}
+
+func (a *Auth) prepareIssue(issuer *User, request IssueTokenRequest) (*User, IssueTokenResult, error) {
 	var result IssueTokenResult
 	if issuer.tokenID != "" {
-		return result, errors.New("temporary tokens cannot issue tokens")
+		return nil, result, errors.New("temporary tokens cannot issue tokens")
 	}
-	if request.TTLSeconds < 1 || request.TTLSeconds > 3600 || len(request.Scopes) == 0 || len(request.Scopes) > 128 {
-		return result, errors.New("ttl_seconds must be 1..3600 and scopes must contain 1..128 services")
+	if err := a.checkTTL(request.TTLSeconds); err != nil {
+		return nil, result, err
 	}
-	user := &User{Username: issuer.Username}
+	if len(request.Scopes) == 0 || len(request.Scopes) > 128 {
+		return nil, result, errors.New("scopes must contain 1..128 services")
+	}
+	if len(request.Principal) > maxPrincipal {
+		return nil, result, errors.New("principal must be at most 512 bytes")
+	}
+	user := &User{Username: issuer.Username, principal: request.Principal}
 	seen := make(map[string]bool)
 	// The result reports the effective scopes: inherited instance_ids included.
 	effective := slices.Clone(request.Scopes)
@@ -61,29 +124,29 @@ func (a *Auth) issue(issuer *User, request IssueTokenRequest) (IssueTokenResult,
 		// Require concrete services. A token cannot grant a namespace wildcard
 		// that might later include new services or the router's management API.
 		if scope.Service == "" || strings.ContainsAny(scope.Service, "*/") || strings.HasPrefix(scope.Service, reservedPrefix) || seen[scope.Service] {
-			return result, errors.New("scopes require unique, concrete business service names")
+			return nil, result, errors.New("scopes require unique, concrete business service names")
 		}
 		seen[scope.Service] = true
 		if len(scope.Methods) == 0 && !scope.Register {
-			return result, errors.New("scope grants no permissions")
+			return nil, result, errors.New("scope grants no permissions")
 		}
 		for _, method := range scope.Methods {
 			if method == "" || strings.Contains(method, "/") || (strings.Contains(method, "*") && method != "*") {
-				return result, errors.New("invalid method scope")
+				return nil, result, errors.New("invalid method scope")
 			}
 			if !issuer.allowsRole("client") || !issuer.allowsCall(scope.Service, method) {
-				return result, &scopeError{"requested call scope exceeds issuer permissions"}
+				return nil, result, &scopeError{"requested call scope exceeds issuer permissions"}
 			}
 			user.Call = append(user.Call, scope.Service+"/"+method)
 		}
 		if scope.Register {
 			if !issuer.allowsRole("server") || !issuer.allowsRegistration(scope.Service) {
-				return result, &scopeError{"requested registration scope exceeds issuer permissions"}
+				return nil, result, &scopeError{"requested registration scope exceeds issuer permissions"}
 			}
 			user.Register = append(user.Register, scope.Service)
 			ids := scope.InstanceIDs
 			if err := validateInstanceIDs(ids); err != nil {
-				return result, err
+				return nil, result, err
 			}
 			if ids == nil {
 				ids = issuer.InstanceIDs
@@ -91,7 +154,7 @@ func (a *Auth) issue(issuer *User, request IssueTokenRequest) (IssueTokenResult,
 			}
 			for _, id := range ids {
 				if !issuer.allowsInstance(scope.Service, id) {
-					return result, &scopeError{"requested instance_ids exceed issuer permissions"}
+					return nil, result, &scopeError{"requested instance_ids exceed issuer permissions"}
 				}
 			}
 			if ids != nil {
@@ -101,7 +164,7 @@ func (a *Auth) issue(issuer *User, request IssueTokenRequest) (IssueTokenResult,
 				user.registerInstances[scope.Service] = slices.Clone(ids)
 			}
 		} else if scope.InstanceIDs != nil {
-			return result, errors.New("instance_ids applies to registration scopes only")
+			return nil, result, errors.New("instance_ids applies to registration scopes only")
 		}
 	}
 	if len(user.Call) > 0 {
@@ -112,26 +175,173 @@ func (a *Auth) issue(issuer *User, request IssueTokenRequest) (IssueTokenResult,
 	}
 	secret := make([]byte, 32)
 	if _, err := rand.Read(secret); err != nil {
-		return result, err
+		return nil, result, err
 	}
 	// The prefix keeps temporary tokens and API keys (mk_) apart by format.
-	token := "mt_" + base64.RawURLEncoding.EncodeToString(secret)
-	digest := sha256.Sum256([]byte(token))
-	user.tokenID = hex.EncodeToString(digest[:])
+	token := tokenPrefix + base64.RawURLEncoding.EncodeToString(secret)
+	// The id is shown and logged; it must not be derived from the secret.
+	user.tokenID = "tok_" + randomHex(12)
+	user.tokenDigest = sha256.Sum256([]byte(token))
 	user.kind = identityToken
 	user.expires = time.Now().Add(time.Duration(request.TTLSeconds) * time.Second)
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	for id, candidate := range a.tokens {
-		if !time.Now().Before(candidate.expires) {
-			delete(a.tokens, id)
+	a.pruneLocked()
+	full := a.activeTokenCountLocked() >= a.maxTokens
+	a.mu.Unlock()
+	if full {
+		return nil, result, capacityError{}
+	}
+	return user, IssueTokenResult{Token: token, TokenID: user.tokenID, ExpiresUnixMS: user.expires.UnixMilli(), Scopes: effective, Principal: user.principal}, nil
+}
+
+func (a *Auth) activeTokenCountLocked() int {
+	if !a.clusterManaged {
+		return len(a.tokens)
+	}
+	now := time.Now()
+	count := 0
+	for _, candidate := range a.tokens {
+		if now.Before(candidate.expires) || candidate.connections > 0 {
+			count++
 		}
 	}
-	if len(a.tokens) >= 4096 {
-		return result, errors.New("temporary token capacity reached")
+	return count
+}
+
+func (a *Auth) upsertToken(user *User) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.upsertTokenLocked(user)
+}
+
+func (a *Auth) upsertTokenLocked(user *User) {
+	if existing := a.tokens[user.tokenID]; existing != nil {
+		existing.expires = user.expires
+		a.tokenDigests[existing.tokenDigest] = existing.tokenID
+		return
 	}
 	a.tokens[user.tokenID] = user
-	return IssueTokenResult{Token: token, TokenID: user.tokenID, ExpiresUnixMS: user.expires.UnixMilli(), Scopes: effective}, nil
+	a.tokenDigests[user.tokenDigest] = user.tokenID
+}
+
+// pruneLocked forgets expired tokens no connection uses any more; one that
+// still has connections stays so revoke_token can end them. Called under a.mu.
+func (a *Auth) pruneLocked() {
+	if a.clusterManaged {
+		return
+	}
+	for id, candidate := range a.tokens {
+		if !time.Now().Before(candidate.expires) && candidate.connections == 0 {
+			a.forgetLocked(id, candidate)
+		}
+	}
+}
+
+func (a *Auth) forgetLocked(id string, user *User) {
+	delete(a.tokens, id)
+	delete(a.tokenDigests, user.tokenDigest)
+}
+
+// TokenInfo describes an outstanding temporary token, never its secret.
+type TokenInfo struct {
+	TokenID       string   `json:"token_id"`
+	Issuer        string   `json:"issuer"`
+	Principal     string   `json:"principal,omitempty"`
+	InstanceIDs   []string `json:"instance_ids,omitempty"`
+	ExpiresUnixMS int64    `json:"expires_at_unix_ms"`
+	Expired       bool     `json:"expired"`
+	Connections   int      `json:"connections"`
+}
+
+// boundInstances: the instance ids registration is restricted to, whether by
+// the account or by a token's scopes.
+func (u *User) boundInstances() []string {
+	ids := slices.Clone(u.InstanceIDs)
+	for _, list := range u.registerInstances {
+		for _, id := range list {
+			if !slices.Contains(ids, id) {
+				ids = append(ids, id)
+			}
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+func (u *User) tokenInfo(now time.Time) TokenInfo {
+	return TokenInfo{TokenID: u.tokenID, Issuer: u.Username, Principal: u.principal, InstanceIDs: u.boundInstances(), ExpiresUnixMS: u.expires.UnixMilli(),
+		Expired: !now.Before(u.expires), Connections: u.connections}
+}
+
+// renew moves a token's expiry; the secret, scopes and instance ids stay.
+func (a *Auth) renew(issuer *User, tokenID string, seconds int) (TokenInfo, error) {
+	info, _, err := a.prepareRenew(issuer, tokenID, seconds)
+	if err != nil {
+		return TokenInfo{}, err
+	}
+	a.applyRenew(tokenID, time.UnixMilli(info.ExpiresUnixMS))
+	return info, nil
+}
+
+func (a *Auth) prepareRenew(issuer *User, tokenID string, seconds int) (TokenInfo, tokenEntry, error) {
+	if err := a.checkTTL(seconds); err != nil {
+		return TokenInfo{}, tokenEntry{}, err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	user := a.tokens[tokenID]
+	now := time.Now()
+	// Unknown, someone else's, revoked (forgotten) or expired: one answer, so
+	// an issuer learns nothing about other issuers' tokens.
+	if user == nil || user.Username != issuer.Username || !now.Before(user.expires) {
+		return TokenInfo{}, tokenEntry{}, errTokenExpired
+	}
+	newExpires := now.Add(time.Duration(seconds) * time.Second)
+	entry := tokenEntryFromUser(user)
+	entry.ExpiresUnixMS = newExpires.UnixMilli()
+	info := user.tokenInfo(now)
+	info.ExpiresUnixMS = entry.ExpiresUnixMS
+	info.Expired = false
+	return info, entry, nil
+}
+
+func (a *Auth) applyRenew(tokenID string, newExpires time.Time) {
+	a.mu.Lock()
+	if user := a.tokens[tokenID]; user != nil {
+		user.expires = newExpires
+	}
+	a.mu.Unlock()
+}
+
+func (a *Auth) canRevoke(issuer *User, tokenID string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	user := a.tokens[tokenID]
+	return user != nil && user.Username == issuer.Username
+}
+
+var errTokenExpired = errors.New("Token is unknown, expired or revoked; issue a new one")
+
+// tokenRefusal answers issue_token / renew_token failures.
+func tokenRefusal(id string, err error) frame {
+	var tooLong *ttlError
+	var denied *scopeError
+	switch {
+	case errors.As(err, &tooLong) && tooLong.tooShort:
+		return routerError(id, "invalid_argument", err.Error(), false, "ttl_invalid", "")
+	case errors.As(err, &tooLong):
+		f := callError(id, "invalid_argument", err.Error(), false)
+		f.Error.Details, _ = json.Marshal(map[string]any{"source": "router", "reason": "ttl_too_long",
+			"max_ttl_seconds": int(tooLong.max / time.Second)})
+		return f
+	case errors.Is(err, errTokenExpired):
+		return routerError(id, "invalid_argument", err.Error(), false, "token_expired", "")
+	case errors.As(err, &denied):
+		return callError(id, "permission_denied", err.Error(), false)
+	case errors.As(err, new(capacityError)):
+		return routerError(id, "resource_exhausted", "Router temporary token capacity reached", true, "overloaded", "")
+	}
+	return callError(id, "invalid_argument", err.Error(), false)
 }
 
 // Called under Router.mu, as are all forwarding and registration mutations.
@@ -139,6 +349,10 @@ func (r *Router) management(p *peer, f frame) {
 	fail := func(code, message string) { p.send(callError(f.CallID, code, message, false)) }
 	if f.Service == RegistryService {
 		r.registry(p, f)
+		return
+	}
+	if f.Service == EndpointsService {
+		r.endpoints(p, f)
 		return
 	}
 	if f.Service == TunnelService {
@@ -168,7 +382,7 @@ func (r *Router) management(p *peer, f frame) {
 		}
 		var tunnel *TunnelInfo
 		if p.user.tunnel != nil {
-			info := p.user.tunnel.info()
+			info := p.user.tunnel.info(r)
 			tunnel = &info
 		}
 		result = struct {
@@ -177,12 +391,13 @@ func (r *Router) management(p *peer, f frame) {
 			Register    []string    `json:"register"`
 			Call        []string    `json:"call"`
 			InstanceIDs []string    `json:"instance_ids,omitempty"`
+			Principal   string      `json:"principal,omitempty"`
 			Expires     *int64      `json:"expires_at_unix_ms"`
 			Tunnel      *TunnelInfo `json:"tunnel,omitempty"`
-		}{p.user.Username, p.user.Roles, nonNil(p.user.Register), nonNil(p.user.Call), p.user.InstanceIDs, expires, tunnel}
+		}{p.user.Username, p.user.Roles, nonNil(p.user.Register), nonNil(p.user.Call), p.user.boundInstances(), p.user.tokenPrincipal(), expires, tunnel}
 	case "issue_token":
 		if !p.user.mayIssueTokens() {
-			fail("permission_denied", "Temporary tokens cannot issue tokens")
+			fail("permission_denied", "Only accounts may issue temporary tokens")
 			return
 		}
 		var request IssueTokenRequest
@@ -190,20 +405,123 @@ func (r *Router) management(p *peer, f frame) {
 			fail("invalid_argument", "Invalid issue_token request")
 			return
 		}
+		if r.cluster != nil {
+			if !r.cluster.storeReachable() {
+				p.send(routerError(f.CallID, "unavailable", "Cluster store is unavailable", true, "cluster_store_unavailable", ""))
+				return
+			}
+			user, issued, err := r.config.Auth.prepareIssue(p.user, request)
+			if err != nil {
+				p.send(tokenRefusal(f.CallID, err))
+				return
+			}
+			data, _ := json.Marshal(tokenEntryFromUser(user))
+			go func() {
+				ctx, cancel := context.WithTimeout(r.cluster.ctx, clusterOpTimeout)
+				err := r.cluster.config.Store.Put(ctx, r.cluster.tokenKey(user.tokenID), data)
+				cancel()
+				r.cluster.observe(err)
+				if err != nil {
+					p.send(routerError(f.CallID, "unavailable", "Cluster store is unavailable", true, "cluster_store_unavailable", ""))
+					return
+				}
+				r.mu.Lock()
+				r.config.Auth.upsertToken(user)
+				r.mu.Unlock()
+				payload, _ := json.Marshal(issued)
+				p.send(frame{Kind: "call.result", CallID: f.CallID, Payload: payload})
+			}()
+			return
+		}
 		issued, err := r.config.Auth.issue(p.user, request)
 		if err != nil {
-			var denied *scopeError
-			if errors.As(err, &denied) {
-				fail("permission_denied", err.Error())
-			} else {
-				fail("invalid_argument", err.Error())
-			}
+			p.send(tokenRefusal(f.CallID, err))
 			return
 		}
 		result = issued
+	case "renew_token":
+		if !p.user.mayIssueTokens() {
+			fail("permission_denied", "Only accounts may renew temporary tokens")
+			return
+		}
+		var request struct {
+			TokenID    string `json:"token_id"`
+			TTLSeconds int    `json:"ttl_seconds"`
+		}
+		if !readRequest(f.Payload, &request) || request.TokenID == "" {
+			fail("invalid_argument", "token_id and ttl_seconds are required")
+			return
+		}
+		if r.cluster != nil {
+			if !r.cluster.storeReachable() {
+				p.send(routerError(f.CallID, "unavailable", "Cluster store is unavailable", true, "cluster_store_unavailable", ""))
+				return
+			}
+			renewed, entry, err := r.config.Auth.prepareRenew(p.user, request.TokenID, request.TTLSeconds)
+			if err != nil {
+				p.send(tokenRefusal(f.CallID, err))
+				return
+			}
+			data, _ := json.Marshal(entry)
+			newExpires := time.UnixMilli(entry.ExpiresUnixMS)
+			go func() {
+				ctx, cancel := context.WithTimeout(r.cluster.ctx, clusterOpTimeout)
+				err := r.cluster.config.Store.Put(ctx, r.cluster.tokenKey(request.TokenID), data)
+				cancel()
+				r.cluster.observe(err)
+				if err != nil {
+					p.send(routerError(f.CallID, "unavailable", "Cluster store is unavailable", true, "cluster_store_unavailable", ""))
+					return
+				}
+				r.mu.Lock()
+				r.config.Auth.applyRenew(request.TokenID, newExpires)
+				r.mu.Unlock()
+				payload, _ := json.Marshal(struct {
+					TokenID       string `json:"token_id"`
+					ExpiresUnixMS int64  `json:"expires_at_unix_ms"`
+				}{renewed.TokenID, renewed.ExpiresUnixMS})
+				p.send(frame{Kind: "call.result", CallID: f.CallID, Payload: payload})
+			}()
+			return
+		}
+		// Under r.mu and a.mu: every reader of a token's expiry holds one.
+		renewed, err := r.config.Auth.renew(p.user, request.TokenID, request.TTLSeconds)
+		if err != nil {
+			p.send(tokenRefusal(f.CallID, err))
+			return
+		}
+		result = struct {
+			TokenID       string `json:"token_id"`
+			ExpiresUnixMS int64  `json:"expires_at_unix_ms"`
+		}{renewed.TokenID, renewed.ExpiresUnixMS}
+	case "list_tokens":
+		if !p.user.mayIssueTokens() {
+			fail("permission_denied", "Only accounts may list temporary tokens")
+			return
+		}
+		var request struct{}
+		if !readRequest(f.Payload, &request) {
+			fail("invalid_argument", "list_tokens expects an empty object")
+			return
+		}
+		a := r.config.Auth
+		a.mu.Lock()
+		a.pruneLocked()
+		now := time.Now()
+		tokens := []TokenInfo{}
+		for _, user := range a.tokens {
+			if user.Username == p.user.Username && (now.Before(user.expires) || user.connections > 0) {
+				tokens = append(tokens, user.tokenInfo(now))
+			}
+		}
+		a.mu.Unlock()
+		slices.SortFunc(tokens, func(x, y TokenInfo) int { return int(x.ExpiresUnixMS - y.ExpiresUnixMS) })
+		result = struct {
+			Tokens []TokenInfo `json:"tokens"`
+		}{tokens}
 	case "revoke_token":
 		if !p.user.mayIssueTokens() {
-			fail("permission_denied", "Temporary tokens cannot revoke tokens")
+			fail("permission_denied", "Only accounts may revoke temporary tokens")
 			return
 		}
 		var request struct {
@@ -213,17 +531,47 @@ func (r *Router) management(p *peer, f frame) {
 			fail("invalid_argument", "token_id is required")
 			return
 		}
+		if r.cluster != nil {
+			if !r.cluster.storeReachable() {
+				p.send(routerError(f.CallID, "unavailable", "Cluster store is unavailable", true, "cluster_store_unavailable", ""))
+				return
+			}
+			if !r.config.Auth.canRevoke(p.user, request.TokenID) {
+				result = struct {
+					Revoked bool `json:"revoked"`
+				}{false}
+				break
+			}
+			go func() {
+				ctx, cancel := context.WithTimeout(r.cluster.ctx, clusterOpTimeout)
+				err := r.cluster.config.Store.DeleteKey(ctx, r.cluster.tokenKey(request.TokenID))
+				cancel()
+				r.cluster.observe(err)
+				if err != nil {
+					p.send(routerError(f.CallID, "unavailable", "Cluster store is unavailable", true, "cluster_store_unavailable", ""))
+					return
+				}
+				r.mu.Lock()
+				r.revokeTokenLocal(request.TokenID)
+				r.mu.Unlock()
+				payload, _ := json.Marshal(struct {
+					Revoked bool `json:"revoked"`
+				}{true})
+				p.send(frame{Kind: "call.result", CallID: f.CallID, Payload: payload})
+			}()
+			return
+		}
 		r.config.Auth.mu.Lock()
 		user := r.config.Auth.tokens[request.TokenID]
 		revoked := user != nil && user.Username == p.user.Username
 		if revoked {
-			delete(r.config.Auth.tokens, request.TokenID)
+			r.config.Auth.forgetLocked(request.TokenID, user)
 		}
 		r.config.Auth.mu.Unlock()
 		if revoked {
 			for candidate := range r.peers {
 				if candidate.user != nil && candidate.user.tokenID == request.TokenID {
-					candidate.cancel()
+					candidate.refuse("token_revoked")
 				}
 			}
 		}
@@ -264,6 +612,10 @@ type RegistryInstance struct {
 	MaxInflight int    `json:"max_inflight,omitempty"`
 	Breaker     string `json:"breaker"`
 	Draining    bool   `json:"draining"`
+	// Node is the cluster node the instance is connected to, in a cluster.
+	// For another node's instance, inflight and breaker are this node's view
+	// of the calls it forwarded there.
+	Node string `json:"node,omitempty"`
 }
 
 type registryMethod struct {
@@ -334,9 +686,14 @@ func (r *Router) registry(p *peer, f frame) {
 		for _, name := range names {
 			services = append(services, r.describeService(name, p.user))
 		}
+		var status *ClusterStatus
+		if r.cluster != nil {
+			status = r.cluster.status()
+		}
 		result = struct {
 			Services []registryService `json:"services"`
-		}{services}
+			Cluster  *ClusterStatus    `json:"cluster,omitempty"`
+		}{services, status}
 	case "describe":
 		var request struct {
 			Service string `json:"service"`
@@ -399,14 +756,14 @@ func (r *Router) describeService(name string, u *User) registryService {
 		}
 		out.Instances = append(out.Instances, RegistryInstance{
 			ID: inst.instanceID, Inflight: inst.inflight, MaxInflight: inst.maxInflight,
-			Breaker: string(inst.health.state(now)), Draining: inst.draining,
+			Breaker: string(inst.health.state(now)), Draining: inst.draining, Node: r.nodeOf(inst),
 		})
 	}
 	// Draining instances have left the pool but still hold the id.
 	for id, inst := range r.instances {
 		if inst.draining && seesInstance(u, id) && slices.ContainsFunc(inst.services, func(s service) bool { return s.Name == name }) {
 			out.Instances = append(out.Instances, RegistryInstance{ID: id, Inflight: inst.inflight, MaxInflight: inst.maxInflight,
-				Breaker: string(inst.health.state(now)), Draining: true})
+				Breaker: string(inst.health.state(now)), Draining: true, Node: r.nodeOf(inst)})
 		}
 	}
 	var entry contractEntry

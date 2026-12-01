@@ -10,7 +10,49 @@ matching `meshcall-go/vX.Y.Z` tag.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-21
+
 ### Added
+
+- **Temporary token `principal` propagation**: `AuthService/issue_token` now
+  accepts an optional issuer-chosen `principal` (at most 512 UTF-8 bytes),
+  reported by `issue_token`, `list_tokens` and `whoami`. For every call routed
+  from that token (WebSocket and HTTP alike), the Router strips any
+  caller-supplied `meshcall-token-*` metadata (case-insensitively), injects
+  `meshcall-token-principal`, and scopes idempotent unary deduplication by
+  token principal. Server runtimes expose it on the call context on Router
+  connections only (`ctx.token_principal` in Python, `ctx.tokenPrincipal` in
+  TypeScript, `ctx.TokenPrincipal` in Go). In Go, `AuthClient.IssueToken` now
+  takes `IssueTokenRequest{Scopes, TTLSeconds, Principal}` (matching
+  `TunnelsClient.Open`).
+
+- **Swift client runtime** (`meshcall-swift/`, a Swift package for iOS 16 and
+  macOS 13). `Mesh(Router(…))` or `Mesh(tunnel: grant)` calls services through
+  the Router in every shape: `unary`, `serverStream` (an `AsyncSequence` whose
+  credit follows consumption), `clientStream` and `duplex`, with timeouts,
+  cancellation, metadata, retries, interceptors, reconnects and end-to-end
+  sealed tunnels (`TunnelGrant` with `e2e_key`). `checkConnection(timeout:)`
+  drops a connection the system cut while the app was suspended. Client only.
+- **`meshcall generate --language swift`**: one file of `Codable` types and an
+  async client. The single-file generators now share a target registry and a
+  language-neutral client model (`internal/codegen`), so the next language
+  (Kotlin) adds one file.
+- **Client conformance** (`meshcall-conformance env`,
+  `meshcall-router/conformance/CLIENTS.md`): a Router, a proxy that can stall
+  or cut connections, and any runtime's fixture, driven over stdin, plus 34
+  client scenarios each client runtime must cover or skip with a reason.
+- `demo/ts2swift`: a TypeScript service called through a generated Swift client.
+- **JVM client runtime** (`meshcall-jvm/`, Kotlin, callable from Java; Android
+  API 24+ and any JVM, Java 11 bytecode). `Mesh(Router(…))` calls services in
+  every shape: `suspend` unary and client-stream calls, cold `Flow` server
+  streams whose credit follows collection, and `DuplexCall`, with the same
+  timeouts, cancellation, metadata, retries, interceptors, reconnects,
+  `checkConnection()` for apps returning to the foreground, and end-to-end
+  sealed tunnels. Java callers get `CompletableFuture`s and `StreamObserver`s.
+  Apps need Kotlin 2.1 or later; no R8 rules are needed. Client only.
+- **`meshcall generate --language kotlin`**: one file of kotlinx.serialization
+  classes and a client with suspend / `Flow` methods plus `…Async` variants for
+  Java. The client conformance suite covers the JVM runtime (34 of 34).
 
 - **Tunnels: instance-scoped connections through the Router** (#63). A trusted
   issuer (an account or API key with `meshcall.router.v1.TunnelService/*`)
@@ -30,6 +72,56 @@ matching `meshcall-go/vX.Y.Z` tag.
   bounds new connections only, `revoke` closes connections at once, and a
   reconnecting instance is offered its tunnels again. New error reasons:
   `tunnel_rejected`, `tunnel_scope`, `instance_offline`.
+- **End-to-end sealed tunnels** (#63). `tunnels.open(..., e2e_key=…)` pins
+  the instance's X25519 public key, which the issuer knows from provisioning
+  it; the instance holds the private key (`mount(..., e2e_private_key=…)`,
+  TypeScript `{ e2ePrivateKey }`, Go `WithE2EPrivateKey`; keys from
+  `generate_e2e_key()` / `generateE2EKey()` / `GenerateE2EKey()`) and refuses
+  offers pinning another key. A client given the same key
+  (`Mesh(router, tunnel=…, e2e_key=…)`, `{ tunnel, e2eKey }` in Node and
+  `meshcall/web`, Go `WithE2EKey`) runs a `Noise_NK_25519_AESGCM_SHA256`
+  handshake with the instance through `meshcall.router.v1.TunnelHost/handshake`
+  and then seals every payload, metadata entry and error message in a new
+  `sealed` frame field; the Router routes on the clear header, cannot read
+  the content and refuses plain and HTTP calls on such a tunnel. A key the
+  client never got from the Router means no man in the middle and no
+  plaintext fallback. Each handshake is bound to the tunnel whose credential
+  the client holds (the prologue carries the credential's SHA-256, which the
+  Router passes to the instance as `credential_digest`), so a relay holding
+  another credential cannot move a client's session to another tunnel. E2E
+  credentials start with `mtun_e2e.`: a Mesh given one without the key, or a
+  key with a plain credential, refuses before connecting. `require_e2e=True`
+  at mount (`requireE2E`, `WithRequireE2E()`) refuses plain tunnels for those
+  services; the issuer's `tunnel_rejected` says why. Calls to the Router's own
+  services stay clear on E2E connections. Services see `ctx.tunnel.sealed`.
+  New error reasons: `tunnel_e2e_required`, `e2e_handshake_failed`,
+  `e2e_session_unknown` (the client handshakes again for any call shape),
+  `e2e_frame_rejected` (a frame altered on the way; the session stays).
+  Python needs the new `meshcall[e2e]` extra (`cryptography`); TypeScript
+  uses WebCrypto; Go the standard library. The conformance suite checks it
+  against every runtime with its own Noise implementation.
+- **Clients that authenticate themselves on end-to-end tunnels**, so an
+  instance can refuse every client it does not know even when the Router lets
+  it through. A client with a key of its own (`E2EIdentity`:
+  `Mesh(..., e2e_identity=…)`, `{ e2eIdentity }`, Go `WithE2EIdentity`, and
+  in Swift and the JVM next to the tunnel grant) handshakes with
+  `Noise_IK_25519_AESGCM_SHA256`; the instance asks `authorize_e2e_peer`
+  (`authorizeE2EPeer`, `WithAuthorizeE2EPeer`) whether it knows the key. A new
+  client pairs once with `Noise_IKpsk2_25519_AESGCM_SHA256` and a one-time
+  pairing id and PSK the device's owner shows out of band
+  (`generate_e2e_psk()`, looked up with `e2e_pairing_psk`): the session waits
+  until the client proves the PSK, and only then is the hook asked with the
+  `pairing_id`, so seeing the pairing on the wire is not enough to pair or
+  to spend it; later handshakes, reconnects included, use IK. The prologue of
+  both also binds the instance id. Handlers see `ctx.e2e` (`protocol`,
+  `session`, `peer_key`, `pairing_id`). `require_e2e_peer=True` at mount
+  (`requireE2EPeer`, `WithRequireE2EPeer()`) serves those services only to
+  authenticated clients and refuses everything else, tunnelled or not, with
+  the new reason `e2e_peer_required`. A client may pin the instance's key
+  itself instead of taking the issuer's copy. Every refused handshake reads
+  the same (`e2e_handshake_failed`). NK stays as it was for clients without
+  a key. New test vectors (`noise_ik…`, `noise_ikpsk2…`, `e2e_handshakes.json`)
+  and conformance scenarios cover every runtime.
 - **Instance-bound registration credentials**: `instance_ids` on accounts, API
   keys and token scopes (`RouterScope(instance_ids=[…])`) restricts the ids a
   credential may register under.
@@ -47,8 +139,46 @@ matching `meshcall-go/vX.Y.Z` tag.
   `closed_tunnels`. `Router.DropInstance` lets tests drop an instance's
   connection.
 
+- **Renewable, long-lived temporary tokens** (#67). `AuthService/renew_token`
+  moves a token's expiry forward without a new secret or a reconnect
+  (`mesh.auth.renew_token(id, ttl_seconds=…)`, TypeScript `renewToken`, Go
+  `RenewToken`, CLI `meshcall token renew TOKEN_ID --ttl DURATION`); only the
+  issuer may renew, and an expired, revoked or unknown token answers
+  `invalid_argument` / `token_expired`. `AuthService/list_tokens`
+  (`list_tokens()`, `listTokens()`, `ListTokens`) and `meshcall router
+  inspect` show the caller's tokens with expiry and live connection count,
+  never secrets. New Router flags `--token-max-ttl` (default 30 days; longer
+  requests answer `invalid_argument` / `ttl_too_long` with `max_ttl_seconds`,
+  and a TTL below 1 answers `ttl_invalid`)
+  and `--max-tokens` (default 4096).
+
 ### Changed
 
+- **`token_id` is now a random `tok_…` id**, independent of the secret; it used
+  to be the secret's SHA-256 digest. Treat ids as opaque: tokens do not survive
+  a Router restart, so no stored id changes shape under a running token.
+- A service instance stops re-registering with a Router that refuses its
+  credentials (`unauthenticated`), and logs why, instead of retrying with
+  backoff. When every Router has refused it, `mesh.run()` / `serve()` /
+  `Serve()` ends with that error so a supervisor can restart it with new
+  credentials (`RpcServer.wait_refused()`, `MeshCallServer.refused`,
+  `Server.Refused()`).
+- `revoke_token` closes connections with 4401 `token_revoked`, so calls fail
+  with `unauthenticated` / `token_revoked` rather than a retryable lost
+  connection, and clients do not reconnect. A tunnel closed because the
+  instance's key changed closes its connections with 4401 `key_changed`
+  (was `tunnel_closed`).
+- `meshcall/web`'s `Mesh` refuses unknown options with a `TypeError`, including
+  `credentials`, which used to leave the Mesh quietly anonymous. A malformed
+  end-to-end key is a `TypeError` in TypeScript (was `RangeError`), like the
+  other configuration errors.
+- `whoami` reports `instance_ids` for a token bound through its scopes.
+- Temporary-token expiry bounds new connections only, as for tunnel
+  credentials: a connection authenticated before expiry keeps its calls and
+  registrations until it closes or the token is revoked (it was closed at
+  expiry). `revoke_token` still closes every connection at once, past expiry
+  too. `issue_token` accepts TTLs up to `--token-max-ttl` (was 3600 s); the
+  runtime default stays 900 s.
 - `meshcall/web`'s `Mesh` picks its transport from the Router URL like the
   Node `Mesh`: `ws://` / `wss://` now connects over WebSocket instead of HTTP.
   Use an `http://` / `https://` URL for the fetch-based HTTP transport.
@@ -83,6 +213,12 @@ matching `meshcall-go/vX.Y.Z` tag.
 
 ### Fixed
 
+- Revoking a tunnel while an HTTP call was in flight on it crashed the Router
+  (a nil connection); the call now answers 401 with the reason.
+- Python: a stream consumer could hang forever when its connection closed while
+  a credit frame was being sent.
+- `scripts/check.sh py` installs the TypeScript dependencies its interop tests
+  need, so it works on a fresh clone.
 - A tunnel call with `"metadata": null` no longer drops the connection.
 - The Router strips `meshcall-tunnel-*` metadata in any letter case, so a
   mixed-case key cannot reach a handler that reads metadata case-insensitively.
@@ -386,7 +522,8 @@ runtimes, the standalone Go Router, and the unified `meshcall` CLI.
   - `meshcall-conformance` runner in Go with reference fixtures for Python and
     TypeScript.
 
-[Unreleased]: https://github.com/t4wefan/meshcall/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/t4wefan/meshcall/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/t4wefan/meshcall/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/t4wefan/meshcall/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/t4wefan/meshcall/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/t4wefan/meshcall/compare/v0.1.0...v0.2.0

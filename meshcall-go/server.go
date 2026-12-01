@@ -46,6 +46,15 @@ type ServerOptions struct {
 	// TunnelPolicies opts services in to tunnels, by service name (Router
 	// mode). Services that share a policy pointer were mounted together.
 	TunnelPolicies map[string]*TunnelPolicy
+	// E2EPrivateKey (base64url X25519) lets the instance accept end-to-end
+	// sealed tunnels whose issuer pinned its public key.
+	E2EPrivateKey string
+	// AuthorizeE2EPeer decides which authenticated end-to-end clients the
+	// instance accepts (see WithAuthorizeE2EPeer); nil accepts any key.
+	AuthorizeE2EPeer func(context.Context, E2EPeer) bool
+	// E2EPairingPSK looks up a pairing's PSK by its id (see
+	// WithE2EPairingPSK); nil pairs no client.
+	E2EPairingPSK func(context.Context, string) (string, bool)
 }
 
 // Server runs services in Router mode (ConnectRouter) or direct mode (Listen).
@@ -56,6 +65,8 @@ type Server struct {
 	logger   *slog.Logger
 	inflight atomic.Int64
 	ctx      context.Context
+	refused  chan struct{}
+	refusal  *Error
 	stop     context.CancelFunc
 
 	mu       sync.Mutex
@@ -93,9 +104,36 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	if opts.MaxFrameSize == 0 {
 		opts.MaxFrameSize = DefaultMaxFrameSize
 	}
+	for _, policy := range opts.TunnelPolicies {
+		if policy == nil {
+			continue
+		}
+		if policy.RequireE2E && opts.E2EPrivateKey == "" {
+			return nil, errors.New("meshcall: WithRequireE2E needs WithE2EPrivateKey")
+		}
+		if policy.RequireE2EPeer && opts.E2EPrivateKey == "" {
+			return nil, errors.New("meshcall: WithRequireE2EPeer needs WithE2EPrivateKey")
+		}
+		if policy.RequireE2EPeer && opts.AuthorizeE2EPeer == nil {
+			// Otherwise any client key would do: the Router alone would decide.
+			return nil, errors.New("meshcall: WithRequireE2EPeer needs WithAuthorizeE2EPeer")
+		}
+	}
+	tunnels := newTunnelHost(opts.TunnelPolicies)
+	tunnels.instanceID = opts.InstanceID
+	tunnels.authorize = opts.AuthorizeE2EPeer
+	tunnels.pairingPSK = opts.E2EPairingPSK
+	if opts.E2EPrivateKey != "" {
+		key, err := parsePrivateKey(opts.E2EPrivateKey)
+		if err != nil {
+			return nil, err
+		}
+		tunnels.key = key
+	}
 	s := &Server{opts: opts, services: map[string]*Service{}, targeted: map[string]bool{}, logger: opts.Logger, sessions: map[*session]struct{}{},
-		tunnels: newTunnelHost(opts.TunnelPolicies)}
+		tunnels: tunnels}
 	s.ctx, s.stop = context.WithCancel(context.Background())
+	s.refused = make(chan struct{})
 	var findings []ContractWarning
 	for _, svc := range opts.Services {
 		if s.services[svc.name] != nil {
@@ -136,9 +174,12 @@ func (s *Server) registrations() []registration {
 // --- Router mode -----------------------------------------------------------
 
 type routerLink struct {
-	endpoint endpoint
-	conn     *conn // set only while registered
-	session  *session
+	configured endpoint
+	endpoint   endpoint
+	discovered []endpoint
+	conn       *conn // set only while registered
+	session    *session
+	refused    bool // the Router refused the credentials; no more attempts
 }
 
 // ConnectRouter registers with one or more Routers (ws://, unix://, pipe://)
@@ -154,7 +195,7 @@ func (s *Server) ConnectRouter(ctx context.Context, urls ...string) error {
 		if err != nil {
 			return err
 		}
-		links = append(links, &routerLink{endpoint: e})
+		links = append(links, &routerLink{configured: e, endpoint: e})
 	}
 	s.mu.Lock()
 	s.links = append(s.links, links...)
@@ -171,6 +212,8 @@ func (s *Server) ConnectRouter(ctx context.Context, urls ...string) error {
 		if errs[i] == nil {
 			registered++
 			go s.supervise(link, false)
+		} else if refusal := credentialRefusal(errs[i]); refusal != nil {
+			s.refuseLink(link, refusal)
 		} else {
 			s.logger.Warn("Router refused the instance at start; retrying in the background", "router", link.endpoint.text, "instance", s.opts.InstanceID, "error", errs[i])
 			go s.supervise(link, true)
@@ -183,11 +226,15 @@ func (s *Server) ConnectRouter(ctx context.Context, urls ...string) error {
 }
 
 func (s *Server) register(ctx context.Context, link *routerLink) error {
+	return s.registerEndpoint(ctx, link, link.endpoint)
+}
+
+func (s *Server) registerEndpoint(ctx context.Context, link *routerLink, ep endpoint) error {
 	header := http.Header{}
 	if s.opts.Authorization != "" {
 		header.Set("Authorization", s.opts.Authorization)
 	}
-	c, err := link.endpoint.connect(ctx, header, s.opts.MaxFrameSize)
+	c, err := ep.connect(ctx, header, s.opts.MaxFrameSize)
 	if err != nil {
 		return err
 	}
@@ -223,10 +270,53 @@ func (s *Server) register(ctx context.Context, link *routerLink) error {
 		s.mu.Unlock()
 		return fail(errors.New("meshcall: server is stopping"))
 	}
-	link.conn, link.session = c, sess
+	link.endpoint, link.conn, link.session = ep, c, sess
 	s.mu.Unlock()
 	go c.keepAlive(s.opts.PingInterval, s.opts.PingTimeout)
+	if isWSURL(ep.text) {
+		go s.refreshEndpointsLoop(link, sess, ep.text)
+	}
 	return nil
+}
+
+// credentialRefusal is err when it says the Router refused the credentials.
+func credentialRefusal(err error) *Error {
+	if e, ok := AsError(err); ok && e.Code == CodeUnauthenticated {
+		return e
+	}
+	return nil
+}
+
+// refuseLink stops a link's reconnects: the same credentials fail the same
+// way again. Once every link is refused, Refused reports it.
+func (s *Server) refuseLink(link *routerLink, err *Error) {
+	s.logger.Error("Router refused the instance's credentials; not retrying", "router", link.endpoint.text, "instance", s.opts.InstanceID, "error", err)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	link.refused = true
+	for _, candidate := range s.links {
+		if !candidate.refused {
+			return
+		}
+	}
+	if s.refusal == nil {
+		s.refusal = err
+		close(s.refused)
+	}
+}
+
+// Refused is closed once every Router refused this instance's credentials, so
+// it can no longer register anywhere; RefusalError then says why.
+func (s *Server) Refused() <-chan struct{} { return s.refused }
+
+// RefusalError is the error Refused stands for, or nil.
+func (s *Server) RefusalError() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.refusal == nil {
+		return nil
+	}
+	return s.refusal
 }
 
 // supervise serves a link's connection and re-registers after it drops.
@@ -234,7 +324,7 @@ func (s *Server) supervise(link *routerLink, startDown bool) {
 	for {
 		if !startDown {
 			s.mu.Lock()
-			sess := link.session
+			sess, conn := link.session, link.conn
 			s.mu.Unlock()
 			if sess != nil {
 				sess.serve()
@@ -245,6 +335,12 @@ func (s *Server) supervise(link *routerLink, startDown bool) {
 			s.mu.Unlock()
 			if stopping {
 				return
+			}
+			if conn != nil {
+				if lost := conn.lost(); lost.Code == CodeUnauthenticated {
+					s.refuseLink(link, lost) // the Router closed it with 4401
+					return
+				}
 			}
 			s.logger.Warn("Router connection lost; reconnecting", "router", link.endpoint.text, "instance", s.opts.InstanceID)
 		}
@@ -261,11 +357,27 @@ func (s *Server) supervise(link *routerLink, startDown bool) {
 			case <-s.ctx.Done():
 				return
 			}
-			ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
-			err := s.register(ctx, link)
-			cancel()
+			s.mu.Lock()
+			discovered := link.discovered
+			configured := link.configured
+			activeURL := link.endpoint.text
+			s.mu.Unlock()
+			candidates := buildFailoverCandidates(discovered, []endpoint{configured}, 0, activeURL)
+			var err error
+			for _, ep := range candidates {
+				ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+				err = s.registerEndpoint(ctx, link, ep)
+				cancel()
+				if err == nil {
+					s.logger.Info("Router connection restored", "router", ep.text)
+					break
+				}
+				if refusal := credentialRefusal(err); refusal != nil {
+					s.refuseLink(link, refusal)
+					return
+				}
+			}
 			if err == nil {
-				s.logger.Info("Router connection restored", "router", link.endpoint.text)
 				break
 			}
 			s.mu.Lock()
@@ -274,7 +386,7 @@ func (s *Server) supervise(link *routerLink, startDown bool) {
 			if stopping {
 				return
 			}
-			s.logger.Warn("Router re-registration failed", "router", link.endpoint.text, "error", err)
+			s.logger.Warn("Router re-registration failed", "router", activeURL, "error", err)
 		}
 	}
 }
@@ -463,15 +575,16 @@ type session struct {
 	server *Server
 	// fromRouter: only a Router offers tunnels and sets tunnel metadata, so
 	// a direct caller can do neither.
-	fromRouter bool
-	conn       *conn
-	mu         sync.Mutex
-	calls      map[string]*serverCall
-	drainAcks  []chan struct{}
+	fromRouter    bool
+	conn          *conn
+	mu            sync.Mutex
+	calls         map[string]*serverCall
+	internalCalls map[string]chan frame
+	drainAcks     []chan struct{}
 }
 
 func (s *Server) newSession(c *conn) *session {
-	sess := &session{server: s, conn: c, calls: map[string]*serverCall{}}
+	sess := &session{server: s, conn: c, calls: map[string]*serverCall{}, internalCalls: map[string]chan frame{}}
 	s.mu.Lock()
 	s.sessions[sess] = struct{}{}
 	s.mu.Unlock()
@@ -532,6 +645,19 @@ func (sess *session) handle(f frame) {
 			return
 		}
 		sess.open(f)
+	case "call.result", "call.error":
+		sess.mu.Lock()
+		ch := sess.internalCalls[f.CallID]
+		if ch != nil {
+			delete(sess.internalCalls, f.CallID)
+		}
+		sess.mu.Unlock()
+		if ch != nil {
+			select {
+			case ch <- f:
+			default:
+			}
+		}
 	case "call.cancel", "stream.item", "stream.end", "stream.window":
 		sess.mu.Lock()
 		call := sess.calls[f.CallID]
@@ -542,11 +668,96 @@ func (sess *session) handle(f frame) {
 	}
 }
 
+func (s *Server) callInternal(ctx context.Context, sess *session, service, method string, payload json.RawMessage) (frame, error) {
+	id := randomID()
+	ch := make(chan frame, 1)
+	sess.mu.Lock()
+	sess.internalCalls[id] = ch
+	sess.mu.Unlock()
+	defer func() {
+		sess.mu.Lock()
+		delete(sess.internalCalls, id)
+		sess.mu.Unlock()
+	}()
+	timeoutMS := int64(5000)
+	if err := sess.conn.send(frame{Kind: "call.open", CallID: id, Service: service, Method: method, Payload: payload, TimeoutMS: &timeoutMS}); err != nil {
+		return frame{}, err
+	}
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case f := <-ch:
+		return f, nil
+	case <-sess.conn.closed:
+		return frame{}, sess.conn.lost()
+	case <-ctx.Done():
+		return frame{}, ctx.Err()
+	case <-s.ctx.Done():
+		return frame{}, s.ctx.Err()
+	case <-timer.C:
+		return frame{}, detailed(CodeDeadlineExceeded, "Endpoints request timed out", "client", "", true)
+	}
+}
+
+func (s *Server) refreshEndpointsLoop(link *routerLink, sess *session, activeURL string) {
+	for {
+		f, err := s.callInternal(sess.conn.ctx, sess, routerEndpointsService, "list", json.RawMessage("{}"))
+		if err != nil {
+			return
+		}
+		if f.Kind == "call.error" {
+			if f.Error != nil && f.Error.Code == CodeMethodNotFound {
+				return
+			}
+			select {
+			case <-sess.conn.closed:
+				return
+			case <-s.ctx.Done():
+				return
+			case <-time.After(5 * time.Second):
+				continue
+			}
+		}
+		others, refreshAfter, ok := filterDiscoveredEndpoints(activeURL, f.Payload)
+		if ok {
+			s.mu.Lock()
+			if link.session == sess {
+				link.discovered = others
+			}
+			s.mu.Unlock()
+		} else {
+			refreshAfter = 60 * time.Second
+		}
+		timer := time.NewTimer(refreshAfter)
+		select {
+		case <-sess.conn.closed:
+			timer.Stop()
+			return
+		case <-s.ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
 func (sess *session) tunnelCall(f frame) {
-	result, err := sess.server.tunnels.handle(sess.server.ctx, f.Method, f.Payload)
+	// Hooks the call runs (offers, client authorization, pairings) see the
+	// call's own deadline; this runs off the receive loop.
+	ctx := sess.server.ctx
+	if f.TimeoutMS != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(*f.TimeoutMS)*time.Millisecond)
+		defer cancel()
+	}
+	result, err := sess.server.tunnels.handle(ctx, f.Method, f.Payload, f.Metadata)
 	if err != nil {
 		sess.server.logger.Warn("tunnel request failed", "method", f.Method, "error", err)
-		_ = sess.conn.send(frame{Kind: "call.error", CallID: f.CallID, Error: (&Error{Code: CodeInternal, Message: "Tunnel request failed"}).payload()})
+		e, ok := AsError(err)
+		if !ok {
+			e = &Error{Code: CodeInternal, Message: "Tunnel request failed"}
+		}
+		_ = sess.conn.send(frame{Kind: "call.error", CallID: f.CallID, Error: e.payload()})
 		return
 	}
 	payload, _ := json.Marshal(result)
@@ -567,6 +778,11 @@ func (sess *session) open(f frame) {
 		sess.reject(f, &Error{Code: CodeProtocolError, Message: "Duplicate call_id"})
 		return
 	}
+	sealed, f, refusal := sess.unseal(f)
+	if refusal != nil {
+		sess.reject(f, refusal)
+		return
+	}
 	if s.opts.MaxInflight > 0 && s.inflight.Load() >= int64(s.opts.MaxInflight) {
 		sess.reject(f, detailed(CodeResourceExhausted, "Instance is at its max_inflight", "server", "overloaded", true))
 		return
@@ -578,6 +794,12 @@ func (sess *session) open(f frame) {
 	}
 	if m == nil {
 		sess.reject(f, &Error{Code: CodeMethodNotFound, Message: "Unknown method " + f.Service + "." + f.Method})
+		return
+	}
+	// Checked here, whatever the Router allowed: not through a plain tunnel,
+	// an NK session, or without a tunnel at all.
+	if s.tunnels.requiresPeer(f.Service) && (sealed == nil || sealed.session.peerKey == "") {
+		sess.reject(f, detailed(CodePermissionDenied, f.Service+" serves authenticated end-to-end clients only", "server", "e2e_peer_required", false))
 		return
 	}
 	// Targeting, applied the way the Router does (docs/protocol.md → Targeted calls).
@@ -595,11 +817,45 @@ func (sess *session) open(f frame) {
 		return
 	}
 	call := newServerCall(sess, f, m)
+	call.e2e = sealed
+	if sealed != nil {
+		peer := sealed.session.peer(call.ctx.Tunnel)
+		call.ctx.E2E = &peer
+	}
 	sess.mu.Lock()
 	sess.calls[f.CallID] = call
 	sess.mu.Unlock()
 	s.inflight.Add(1)
 	go call.run()
+}
+
+// unseal opens an end-to-end sealed call.open. On a sealed tunnel a plain
+// call is refused here too, whatever the Router let through.
+func (sess *session) unseal(f frame) (*e2eCall, frame, *Error) {
+	if !sess.fromRouter {
+		return nil, f, nil
+	}
+	t := sess.server.tunnels.lookup(f.Metadata)
+	if f.E2ESession == "" {
+		if t != nil && t.Sealed {
+			return nil, f, detailed(CodePermissionDenied, "This tunnel carries end-to-end sealed calls only", "server", "tunnel_e2e_required", false)
+		}
+		return nil, f, nil
+	}
+	var session *e2eSession
+	if t != nil {
+		session = sess.server.tunnels.sessions.find(t.ID, f.E2ESession)
+	}
+	if session == nil {
+		return nil, f, detailed(CodeUnauthenticated, "Unknown end-to-end session; handshake again", "server", "e2e_session_unknown", false)
+	}
+	call := &e2eCall{session: session, service: f.Service, method: f.Method}
+	opened, err := call.openFrame(f)
+	if err != nil {
+		// The session is good; this frame was changed on the way.
+		return nil, f, detailed(CodeUnauthenticated, "Sealed frame rejected: "+err.Error(), "server", "e2e_frame_rejected", false)
+	}
+	return call, opened, nil
 }
 
 func (s *Server) access(f frame, status string, started time.Time) {
@@ -639,6 +895,8 @@ type serverCall struct {
 	outputSequence int64
 	outputClosed   bool
 	terminal       atomic.Bool
+
+	e2e *e2eCall // non-nil: the call is sealed end to end
 }
 
 func newServerCall(sess *session, f frame, m *method) *serverCall {
@@ -666,6 +924,12 @@ func newServerCall(sess *session, f frame, m *method) *serverCall {
 			}
 			return nil
 		}(),
+		TokenPrincipal: func() string {
+			if sess.fromRouter {
+				return metadata[tokenPrincipalKey]
+			}
+			return ""
+		}(),
 		Logger: sess.server.logger.With("service", f.Service, "method", f.Method, "call_id", f.CallID),
 	}
 	return call
@@ -677,6 +941,9 @@ func (call *serverCall) intercept(ctx *Context, request any, handler ServerCallN
 
 func (call *serverCall) send(f frame) error {
 	f.CallID = call.open.CallID
+	if call.e2e != nil {
+		f = call.e2e.sealFrame(f)
+	}
 	err := call.sess.conn.send(f)
 	if e := frameTooLarge("server", err); e != nil {
 		return e
@@ -792,6 +1059,16 @@ func (call *serverCall) cleanup() {
 }
 
 func (call *serverCall) receive(f frame) {
+	if call.e2e != nil && f.Kind == "stream.item" {
+		opened, err := call.e2e.openFrame(f)
+		if err != nil {
+			e := detailed(CodeUnauthenticated, "Sealed frame rejected: "+err.Error(), "server", "e2e_frame_rejected", false)
+			call.abort(e)
+			call.finish(frame{Kind: "call.error", Error: e.payload()}, CodeUnauthenticated)
+			return
+		}
+		f = opened
+	}
 	switch f.Kind {
 	case "call.cancel":
 		e := &Error{Code: CodeCancelled, Message: "Call was cancelled"}

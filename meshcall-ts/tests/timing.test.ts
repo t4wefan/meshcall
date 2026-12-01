@@ -114,7 +114,7 @@ test("the client deadline fires locally when the peer never answers", { timeout:
       const frame = decodeFrame(data);
       if (frame.kind === "hello") {
         socket.send(encodeFrame({ kind: "hello.ack", protocol: PROTOCOL_VERSION, connection_id: "fake" }));
-      } else if (frame.kind === "call.open") {
+      } else if (frame.kind === "call.open" && frame.service === NAME) {
         opened.push(frame);
       }
     });

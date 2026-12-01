@@ -371,3 +371,41 @@ func TestTunnelCallAndInspect(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatSeconds(t *testing.T) {
+	for in, want := range map[float64]string{2592000: "720h", 90: "1m30s", 3600: "1h", 59: "59s", 0: "0s"} {
+		if got := formatSeconds(in); got != want {
+			t.Errorf("formatSeconds(%v) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestFormatInspectIncludesClusterAndNode(t *testing.T) {
+	result := map[string]any{
+		"services": []any{
+			map[string]any{
+				"name":     "aa.v3.Sessions",
+				"targeted": true,
+				"instances": []any{
+					map[string]any{"id": "dev-1", "inflight": float64(1), "max_inflight": float64(4), "node": "edge-2", "breaker": "closed"},
+				},
+			},
+		},
+		"cluster": map[string]any{
+			"node":  "edge-1",
+			"store": "up",
+			"nodes": []any{
+				map[string]any{"id": "edge-2", "connected": true},
+				map[string]any{"id": "edge-3", "connected": false},
+			},
+		},
+	}
+	var out bytes.Buffer
+	FormatInspect(result, &out)
+	text := out.String()
+	for _, want := range []string{"node=edge-2", "cluster", "node=edge-1  store=up", "peers: edge-2(connected), edge-3(disconnected)"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("FormatInspect missing %q in:\n%s", want, text)
+		}
+	}
+}

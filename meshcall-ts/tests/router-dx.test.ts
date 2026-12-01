@@ -7,6 +7,8 @@ import test from "node:test";
 
 import {
   findRouterBinary,
+  InvalidArgumentError,
+  UnauthenticatedError,
   LocalRouter,
   Mesh,
   method,
@@ -31,6 +33,8 @@ const AddReq = z.object({ a: z.number().int(), b: z.number().int() });
 const AddRes = z.object({ sum: z.number().int(), caller: z.string() });
 const EchoReq = z.object({ text: z.string() });
 const EchoRes = z.object({ text: z.string() });
+const WhoReq = z.object({});
+const WhoRes = z.object({ principal: z.string().nullable() });
 
 @service("math", { description: "Math service for Router DX tests." })
 class MathService {
@@ -58,6 +62,16 @@ class EchoService {
   })
   repeat(req: z.infer<typeof EchoReq>) {
     return { text: req.text };
+  }
+
+  @method({
+    description: "Return the Router-injected token principal.",
+    readOnly: true,
+    request: WhoReq,
+    response: WhoRes,
+  })
+  who(_req: z.infer<typeof WhoReq>, ctx: { tokenPrincipal: string | null }) {
+    return { principal: ctx.tokenPrincipal };
   }
 }
 
@@ -155,7 +169,7 @@ test(
 );
 
 test(
-  "Mesh built-in AuthClient methods (whoami, issueToken, revokeToken) work with RouterCredentials and token",
+  "Mesh built-in AuthClient methods (whoami, issueToken, listTokens, renewToken, revokeToken) work with RouterCredentials and token",
   { timeout: 10000, skip: routerMissing },
   async (t) => {
     const dir = await mkdtemp(join(tmpdir(), "meshcall-ts-router-dx-"));
@@ -199,17 +213,58 @@ test(
     const identity = await adminMesh.auth.whoami();
     assert.equal(identity.username, "admin");
 
-    const issued = await adminMesh.auth.issueToken([{ service: "echo", methods: ["repeat"] }], 300);
+    const issued = await adminMesh.auth.issueToken(
+      [{ service: "echo", methods: ["repeat", "who"] }],
+      300,
+      { principal: "user:alice" },
+    );
     assert.ok(issued.token);
     assert.ok(issued.token_id);
+    assert.equal(issued.principal, "user:alice");
 
     await using scopedMesh = await Mesh.connect(new Router(router.url), {
       token: issued.token,
     });
+    assert.equal((await scopedMesh.auth.whoami()).principal, "user:alice");
     const echo = new EchoTestClient(scopedMesh);
     assert.deepEqual(await echo.repeat("hello"), { text: "hello" });
+    assert.deepEqual(await scopedMesh.unary("echo.v0", "who", {}), { principal: "user:alice" });
+    assert.deepEqual(await adminMesh.unary("echo.v0", "who", {}), { principal: null });
+
+    const [listed] = (await adminMesh.auth.listTokens()).filter((t) => t.token_id === issued.token_id);
+    assert.equal(listed?.issuer, "admin");
+    assert.equal(listed?.principal, "user:alice");
+    assert.equal(listed?.connections, 1);
+    assert.equal(listed?.expired, false);
+    assert.equal(JSON.stringify(listed).includes(issued.token), false);
+
+    const renewed = await adminMesh.auth.renewToken(issued.token_id, 7 * 24 * 3600);
+    assert.equal(renewed.token_id, issued.token_id);
+    assert.ok(renewed.expires_at_unix_ms > issued.expires_at_unix_ms);
+    assert.deepEqual(await echo.repeat("renewed"), { text: "renewed" });
+
+    await assert.rejects(adminMesh.auth.renewToken(issued.token_id, 31 * 24 * 3600), (error: unknown) =>
+      error instanceof InvalidArgumentError && error.details?.["reason"] === "ttl_too_long"
+      && error.details?.["max_ttl_seconds"] === 30 * 24 * 3600);
 
     const revoked = await adminMesh.auth.revokeToken(issued.token_id);
     assert.equal(revoked, true);
+    await assert.rejects(adminMesh.auth.renewToken(issued.token_id, 60), (error: unknown) =>
+      error instanceof InvalidArgumentError && error.details?.["reason"] === "token_expired");
+    await assert.rejects(echo.repeat("revoked"), UnauthenticatedError);
+
+    // An instance whose token is revoked does not retry: serving ends, saying why.
+    const serving = await adminMesh.auth.issueToken([{ service: "math", register: true }], 300);
+    const instance = new Mesh(new Router(router.url), { token: serving.token, reconnect: { initialDelayMs: 10, maxDelayMs: 50 } });
+    instance.mount(new MathService(), { accessLog: false });
+    const served = instance.serve();
+    for (;;) {
+      const tokens = await adminMesh.auth.listTokens();
+      if (tokens.some((entry) => entry.token_id === serving.token_id && entry.connections === 1)) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(await adminMesh.auth.revokeToken(serving.token_id), true);
+    await assert.rejects(served, (error: unknown) =>
+      error instanceof UnauthenticatedError && error.details?.["reason"] === "token_revoked");
   },
 );

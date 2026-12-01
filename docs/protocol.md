@@ -89,6 +89,12 @@ stays open:
   that error as the call's `call.error` instead (`source: "server"`),
   without trailers, and stops the handler.
 
+A sender whose transport cannot send a frame as large as its configured
+limit checks against the lower of the two, counting the frame's UTF-8 bytes.
+The JVM client (`meshcall-jvm`, OkHttp) can send at most 16 MiB per frame,
+whatever `maxFrameSize` says; larger outgoing frames fail as above, and
+received frames are still accepted up to `maxFrameSize`.
+
 A peer that receives a frame over its own limit closes the connection
 (WebSocket close 1009), so peers that talk to each other, the Router
 included, should use the same limit.
@@ -109,11 +115,14 @@ such a key in caller metadata with non-retryable `invalid_argument`
 `reason: "invalid_metadata"`), and a server refuses it as a trailer. Lookups
 that ignore letter case (`meta()`) match a reserved key exactly. Metadata is
 opaque to the Router, which forwards it unchanged, with one exception: keys
-beginning with `meshcall-tunnel-`, in any letter case, are set only by the
-Router. It removes them from every `call.open` a client sends and, on a
-tunnel connection, sets `meshcall-tunnel-id` and `meshcall-tunnel-principal`
-(see [Tunnels](#tunnels)). Runtimes expose request metadata to handlers and
-interceptors and expose trailers to callers.
+beginning with `meshcall-tunnel-` or `meshcall-token-`, in any letter case,
+are set only by the Router. It removes them from every `call.open` a client
+sends; on a tunnel connection it sets `meshcall-tunnel-id` and
+`meshcall-tunnel-principal` (see [Tunnels](#tunnels)), and on a temporary
+token connection whose token carries a `principal` it sets
+`meshcall-token-principal` (see [Temporary tokens](#temporary-tokens)).
+Runtimes expose request metadata to handlers and interceptors and expose
+trailers to callers.
 
 ## Service names
 
@@ -149,7 +158,7 @@ can tell a temporary refusal from a permanent one:
 | HTTP 401 | close 4401 | `unauthenticated` (not retryable) | unknown, expired or revoked credential |
 | HTTP 403 | close 4403 | `permission_denied` (not retryable) | reserved for refusals of a valid identity |
 | HTTP 429 | close 4429 | `resource_exhausted` (retryable) | a tunnel at its `max_connections` |
-| HTTP 503 | close 4503 | `unavailable` (retryable) | the Router is busy verifying passwords |
+| HTTP 503 | close 4503 | `unavailable` (retryable) | the Router is busy verifying passwords, the cluster store is unavailable, or another cluster node still holds the `instance_id` |
 
 The close reason is the Router's message (for example `tunnel connection
 limit reached`).
@@ -289,7 +298,7 @@ The Router's built-in `meshcall.router.v1.TunnelService` (unary methods):
 
 | Method | Request | Result |
 | --- | --- | --- |
-| `open` | `instance_id`, `scopes[{service, methods[]}]`, `principal`, `ttl_seconds` (1–86400), `max_connections?` | `credential` (`mtun_…`, returned once), `tunnel_id`, `instance_id`, `principal`, `scopes`, `expires_at_unix_ms`, `max_connections?`, `connections`, `online` |
+| `open` | `instance_id`, `scopes[{service, methods[]}]`, `principal`, `ttl_seconds` (1–86400), `max_connections?`, `e2e_key?` | `credential` (`mtun_…`, returned once), `tunnel_id`, `instance_id`, `principal`, `scopes`, `expires_at_unix_ms`, `max_connections?`, `e2e_key?`, `connections`, `online` |
 | `revoke` | `tunnel_id` | `revoked` |
 | `list` | `{}` | `tunnels[]`: the same fields as `open` without `credential` |
 
@@ -315,11 +324,13 @@ reserved service `meshcall.router.v1.TunnelHost`, which runtimes answer
 themselves:
 
 - `offer` — `{tunnel_id, instance_id, principal, scopes, expires_at_unix_ms,
-  resumed}`; the instance answers `{"accept": true}` to accept and anything
-  else (`false`, an error, no answer within 10 s) to refuse. Only after
+  resumed, e2e_key?, credential_digest?}` (the last two for an end-to-end
+  tunnel); the instance answers `{"accept": true}` to accept and anything
+  else (`false`, an error, no answer within 10 s) to refuse, optionally with
+  a `reason` (see [End-to-end encryption](#end-to-end-encryption)). Only after
   acceptance does the tunnel become usable and `open` return.
 - `closed` — `{tunnel_id, reason}`: the tunnel ended (`revoked`, `expired`,
-  `rejected`, `offer_timeout`, `instance_changed`, `abandoned` when the
+  `rejected`, `key_changed`, `offer_timeout`, `instance_changed`, `abandoned` when the
   issuer gave up before the instance answered). The Router does not wait for
   the answer.
 
@@ -358,8 +369,9 @@ connection lives until the tunnel is revoked or closed, and an expired
 tunnel closes when its last connection ends. Revoking closes every
 connection at once with WebSocket status 4401 and the close reason
 `tunnel_revoked`; a tunnel that closes for another reason while it has
-connections (the instance changed or refused a re-offer) closes them with
-4401 `tunnel_closed`. Calls in flight then fail with non-retryable
+connections closes them with 4401 `key_changed` when the instance's end-to-end
+key changed, or `tunnel_closed` otherwise (the instance changed or refused a
+re-offer). Calls in flight then fail with non-retryable
 `unauthenticated`, `source: "router"`, and that close reason as
 `details.reason`, so a client tells revocation apart from a network loss.
 A client keeps that answer: later calls on the same client fail at once with
@@ -372,6 +384,210 @@ capability, the Router offers it each of its tunnels again with
 closes it, and a registration under another identity or without the
 capability closes it (`instance_changed`).
 
+### End-to-end encryption
+
+A tunnel opened with `e2e_key` carries its calls' contents end to end
+between the client and the instance; the Router still routes, enforces the
+scopes, deadlines and flow control, and sees service, method, timing, stream
+structure, sizes and error codes, but not payloads, metadata or error
+messages. It is opt-in per tunnel; an instance may require it (below).
+
+**Keys and pinning.** The instance has a static X25519 key pair, configured
+like its instance id (it is stable configuration, not per process). The
+issuer knows the instance's public key out of band — it provisioned the
+instance — and passes it to `TunnelService/open` as `e2e_key` (32 bytes,
+base64url without padding; anything else is `invalid_argument` from the
+Router). The Router puts it in the offer; an instance refuses an offer whose
+`e2e_key` is not its own public key. The issuer gives the client the same key
+with the credential. The client **never takes the key from the Router or the
+instance**: it starts the handshake with the pinned key, so only the holder of
+the matching private key can complete it, and a handshake that fails is a
+non-retryable `unauthenticated` with `reason: "e2e_handshake_failed"` and
+never falls back to plaintext. This is what defeats a man in the middle, the
+Router included. By default the client has no static key (Noise `NK`), so
+the Router alone decides who may connect: it sees the credential. A client
+that has a static key of its own authenticates itself to the instance too
+(see [Client authentication](#client-authentication)), and the instance then
+decides with the Router who may connect.
+
+**Credentials say what they are.** The credential of an end-to-end tunnel
+starts with `mtun_e2e.` (a plain one never contains `.`). A runtime given an
+end-to-end credential without `e2e_key`, or `e2e_key` with a plain
+credential, refuses when the client is configured, before it connects, so no
+payload is ever sent towards the Router unsealed by mistake.
+
+**Requiring it.** An instance may require end-to-end tunnels for the services
+of a mount (`require_e2e`); it then refuses every offer scoping one of them
+that has no `e2e_key`, so a key-holding instance never serves those services
+in clear through a tunnel. Requiring it without a private key is a
+configuration error.
+
+**Offer answers.** An instance that refuses an offer for an end-to-end reason
+says so: `{"accept": false, "reason": "e2e_key_mismatch"}` (the pinned key is
+not its own) or `"e2e_required"` (a plain offer for services that require
+it). The Router names the reason in the issuer's `tunnel_rejected` message,
+and closes a tunnel whose re-offer is refused with `e2e_key_mismatch` with the
+reason `key_changed` (its connections close with that reason too).
+
+**Handshake.** Once per client connection, before its first sealed call, the
+client calls `meshcall.router.v1.TunnelHost/handshake` (unary)
+`{message, protocol?, pairing_id?}` → `{message}`: the two messages of a
+Noise handshake with empty payloads, base64url without padding. `protocol`
+names the handshake (`Noise_NK_25519_AESGCM_SHA256` when omitted; the others
+are in [Client authentication](#client-authentication)); an instance answers
+a name it does not know with `e2e_handshake_failed`. The NK prologue is
+`meshcall-e2e/1|<credential_digest>`, where
+`credential_digest` is the lowercase hex SHA-256 of the tunnel credential
+(its UTF-8 bytes). The client hashes its own credential; the Router puts the
+digest (never the credential) in the offer of an end-to-end tunnel as
+`credential_digest`, and the instance uses the digest of the tunnel the
+handshake came through. A handshake made for one tunnel therefore cannot
+complete through another (`e2e_handshake_failed`): a relay holding a second
+credential cannot run one client's sealed calls under another tunnel's
+principal, and since a tunnel has one target, the session is bound to that
+instance too. The Router routes this method only from a connection of an E2E
+tunnel, to its target, with the tunnel metadata set; to any other connection
+it is refused like any reserved method it may not call (`permission_denied`
+with `reason: "tunnel_scope"` on a plain tunnel; elsewhere `method_not_found`,
+or `permission_denied` first for a connection without call permission). The
+session id is the first 16 bytes of the handshake hash, hex; the instance
+keeps the session under that tunnel. The two keys of the Noise `Split()` seal
+client → instance and instance → client. The instance keeps at most 16
+sessions per tunnel (the oldest is dropped) and drops them when the tunnel
+closes.
+
+**Unknown sessions and rejected frames.** A call naming a session the
+instance does not know is refused before any handler runs with
+`unauthenticated`, `reason: "e2e_session_unknown"` (an instance that
+reconnected has lost its sessions). On that answer, for any call shape, the
+client drops the session and its connection and handshakes again before its
+next call; it retries a unary call once, and a streaming call reports the
+error. A frame of a known session that does not open — altered, replayed,
+too old, moved to another call or method — is refused (`call.open`) or ends
+its call (a later frame) with `unauthenticated`,
+`reason: "e2e_frame_rejected"`; the session stays, since only the Router or
+someone on the path can have changed the frame. A client receiving a frame
+that does not open ends that call the same way (`source: "client"`).
+
+**Sealed frames.** The sealed parts of a frame travel in an optional
+`sealed` field: base64url without padding of an 8-byte big-endian counter
+followed by the AES-256-GCM ciphertext (nonce: four zero bytes and the
+counter) of a JSON object. Each direction of a session counts from 0; a
+receiver accepts each counter once, within a window of the latest 1024, so
+frames the Router drops or reorders never desynchronise the keys and a
+replayed frame is refused.
+
+| Frame | Left in clear | Sealed object | Clear field replaced |
+| --- | --- | --- | --- |
+| `call.open` | every field but `payload` and the client's `metadata`, plus `e2e_session` | `{payload, metadata}` | `payload: null` |
+| `stream.item` | `kind`, `call_id`, `direction`, `sequence` | `{payload}` | `payload: null` |
+| `call.result` | `kind`, `call_id` | `{payload, metadata}` | `payload: null` |
+| `call.error` | `kind`, `call_id`, `error.code`, `error.retryable` | `{message, details, metadata}` | `error.message: "sealed"` |
+
+The associated data is the UTF-8 of
+`meshcall-e2e/1|<kind>|<call_id>|<service>|<method>|<direction>|<sequence>|<e2e_session>`
+(empty for a field the frame lacks; `call_id` frames after `call.open` use
+the call's service, method and session), so a sealed part cannot be moved to
+another call, item or session. Windows, ends, cancels and keepalives carry no
+content and stay clear. Router-synthesised errors are clear. The Router keeps
+the metadata keys it sets (`meshcall-tunnel-*`) in clear `metadata`; a
+runtime ignores `meshcall-` keys inside a sealed object.
+
+Calls to the Router's own services (`meshcall.router.*`: `AuthService`,
+`Registry`, `TunnelService`) are answered by the Router and are never sealed,
+on an end-to-end connection too. On an E2E tunnel the Router refuses, with
+`permission_denied` and `reason: "tunnel_e2e_required"`, every other
+`call.open` that lacks `e2e_session` and `sealed`, and every HTTP `/v1/call`
+(HTTP cannot carry a session). It does not deduplicate sealed calls by
+idempotency key: a replayed terminal frame could not be opened by another
+session. `TunnelService/list` and `AuthService/whoami` show the tunnel's
+`e2e_key`.
+
+**Rotation.** An instance configured with a new key refuses the re-offers of
+tunnels that pinned its old one (`e2e_key_mismatch`), which closes them with
+the reason `key_changed`; their clients' calls fail with `unauthenticated` /
+`key_changed` and they ask the issuer again. The first version has no
+overlap window.
+
+#### Client authentication
+
+A client may have a static X25519 key pair of its own (generated and kept by
+the client app, never sent anywhere but in the handshake) and then
+authenticates itself as well, so an instance can refuse every client it does
+not know even when the Router lets it through. Two more handshakes do this:
+
+| `protocol` | Pattern | When |
+| --- | --- | --- |
+| `Noise_IK_25519_AESGCM_SHA256` | `<- s` · `-> e, es, s, ss` · `<- e, ee, se` | a client the instance already knows |
+| `Noise_IKpsk2_25519_AESGCM_SHA256` | the same with `psk` at the end of message 2 | pairing: the client is not known yet and proves it holds a pairing secret |
+
+Message 1 carries the client's static public key encrypted to the
+instance's key (96 bytes with the empty payload); message 2 is 48 bytes. The
+prologue of both is `meshcall-e2e/1|<credential_digest>|<instance_id>`, with
+the target's instance id: the client takes it from the same place as the
+instance's key, and the instance uses its own, so a handshake made for
+another instance does not open even with the same key. The session id, keys,
+sealed frames and limits are the same as with NK.
+
+**Known clients (IK).** The instance reads message 1 and, before answering,
+asks the application whether it accepts the client's public key on this
+tunnel (`authorize_e2e_peer`; see the guide for each runtime). A refusal, a
+hook that fails or does not answer, and every other failure are the same
+`unauthenticated` / `e2e_handshake_failed` with a message that does not say
+which: a client cannot probe which keys an instance knows. An instance
+without such a hook accepts any client key (handlers still see it).
+
+**Pairing (IKpsk2).** The instance's owner hands the client, out of band and
+never through the Router (for example in a QR code shown on the instance's
+device), the instance's id and public key, a `pairing_id` and a 32-byte
+pre-shared key (PSK, base64url without padding), usable once and briefly. The
+handshake request carries `pairing_id` in clear (1 to 128 bytes; it is not a
+secret, it tells the instance which PSK to use); the instance looks the PSK up
+(`e2e_pairing_psk`), refusing an unknown or used `pairing_id` with
+`e2e_handshake_failed`, and answers message 2 with the PSK mixed in. Since
+the PSK enters only at the end of message 2, message 1 does not prove the
+client knows it: anyone who saw a `pairing_id` can send a message 1 with
+their own key. So a pairing session is **pending**: calls naming it are
+refused like an unknown session (`e2e_session_unknown`) until the client
+confirms it with a second call of the same method,
+`{session, confirm}` → `{}`, where `session` is the session id and `confirm`
+is a sealed field (as in sealed frames: the first counter of
+the client's direction) of the JSON object `{}` with the associated data
+`meshcall-e2e/1|confirm|<session>`. Only when `confirm` opens does the
+instance ask the application with the client's key **and the `pairing_id`**;
+an application records the client (and spends the pairing) only then, never
+on message 1. Accepted, the session becomes an ordinary one and the call
+answers `{}`; refused, or `confirm` not opening, or no pending session of
+that id on this tunnel, the pending session is dropped and the call answers
+`e2e_handshake_failed`. A confirmation may wait for a person on the device:
+clients give it a timeout of 120 s. A client that completed a pairing uses
+IK, with the same key, for every later handshake (a reconnect, a second
+connection); a pairing that was never confirmed is retried with IKpsk2 until
+the instance refuses it.
+
+**What handlers see.** Every call in a sealed session exposes the session
+to its handler (`ctx.e2e`): the `protocol`, the `session` id and, for IK and
+IKpsk2, the client's public key (`peer_key`) and the `pairing_id` the session
+was paired with. The principal from the Router stays what the issuer chose;
+only `peer_key` comes from the client.
+
+**Requiring an authenticated client.** An instance may require it for the
+services of a mount (`require_e2e_peer`, which implies `require_e2e` and needs
+the hook above). The instance then serves those services only inside a
+session whose client it authenticated; it refuses every other call before any
+handler runs — through a plain tunnel, through an NK session, and every call
+that comes without a tunnel at all (an account's targeted call, a direct
+connection) — with `permission_denied`, `reason: "e2e_peer_required"`. This
+is checked by the instance, whatever the Router allows.
+
+**Clients.** A client configured with its static key and the instance's id
+uses IK; configured with a pairing too, it pairs with IKpsk2 and confirms
+before its first call. It never falls back from IK or IKpsk2 to NK, and it
+may take the instance's key from where it pinned it rather than from the
+issuer: the issuer still passes the key to `TunnelService/open`, where the
+instance refuses it if it is not its own, but a client that pinned the key
+itself does not need to trust the issuer's copy.
+
 ### Instance-bound registration
 
 A registration credential may name the instance ids it registers under
@@ -380,6 +596,86 @@ A registration credential may name the instance ids it registers under
 registration under any other id with 1008 and a close reason saying so. Without it, a credential allowed
 to register a service could register as a tunnel's target while that
 instance is offline.
+
+## Temporary tokens
+
+`meshcall.router.v1.AuthService` issues temporary tokens (`mt_…`): a Router
+account delegates part of its permissions, optionally bound to instance ids,
+to a secret it hands to a caller or a service instance. The Router keeps only
+the token's SHA-256 digest, in memory; tokens are per Router process and are
+invalid after a restart (an issuer hands out a new one when a holder's
+reconnect is refused).
+
+| Method | Request | Result |
+| --- | --- | --- |
+| `issue_token` | `ttl_seconds`, `scopes[{service, methods?, register?, instance_ids?}]`, `principal?` | `token` (returned once), `token_id`, `expires_at_unix_ms`, `scopes`, `principal?` |
+| `renew_token` | `token_id`, `ttl_seconds` | `token_id`, `expires_at_unix_ms` |
+| `revoke_token` | `token_id` | `revoked` |
+| `list_tokens` | `{}` | `tokens[{token_id, issuer, principal?, instance_ids?, expires_at_unix_ms, expired, connections}]` |
+
+Only an account may call these (with the method in its `call`
+ACL), and `renew_token`, `revoke_token` and `list_tokens` see only the
+caller's own tokens. `ttl_seconds` is 1 up to the Router's maximum
+(`--token-max-ttl`, 30 days by default); above it the answer is
+`invalid_argument` with `details.reason: "ttl_too_long"` and
+`details.max_ttl_seconds`; below 1 it is `invalid_argument` with
+`details.reason: "ttl_invalid"`. Runtimes default to 900 s. The Router holds at most
+`--max-tokens` outstanding tokens (4096 by default; `resource_exhausted`
+beyond).
+
+**Principal.** `issue_token` takes an optional issuer-chosen `principal`
+(at most 512 UTF-8 bytes; longer values fail with `invalid_argument`). When
+set, it is reported by `issue_token`, `list_tokens` and `whoami`, and the
+Router sets `meshcall-token-principal` on every `call.open` routed from that
+token (WebSocket and HTTP alike) after stripping any `meshcall-token-*` keys
+the caller sent. Deduplication keys for idempotent unary calls are scoped by
+the token's `principal` so callers with different principals never share
+cached results. Server runtimes expose the Router-injected value on the call
+context (`ctx.token_principal` in Python, `ctx.tokenPrincipal` in TypeScript,
+`ctx.TokenPrincipal` in Go) on Router connections only; direct connections
+ignore it.
+
+**Lifetime.** `expires_at` bounds *new* connections and HTTP requests only,
+as for tunnel credentials: an expired token is refused at connect (HTTP 401,
+or 4401 when sent in `hello`), but a connection authenticated before expiry
+stays up — its calls and its instance's registration keep working — until it
+closes or the token is revoked. `revoke_token` closes every connection on the
+token at once with 4401 `token_revoked`, past expiry too, and is the only way to
+cut a live one: calls in flight fail with non-retryable `unauthenticated` and
+that `details.reason` (an HTTP call in flight answers 401 with the same error),
+and the client keeps the answer as for a revoked tunnel. An expired token that still holds connections
+stays listed (`expired: true`) so its issuer can revoke it; one without
+connections is forgotten.
+
+**Renewal.** `renew_token` sets `expires_at` to now plus `ttl_seconds`
+(bounded by the same maximum). The secret, scopes and `instance_ids` do not
+change, so nothing is redelivered and nothing reconnects. A token that cannot
+be renewed — expired, revoked, unknown or another issuer's: the answer is the
+same, so an issuer learns nothing about other issuers' tokens — gets
+`invalid_argument` with `details.reason: "token_expired"`; the issuer issues a
+new token instead.
+
+## Cluster endpoint discovery
+
+`meshcall.router.v1.Endpoints` (`list {}` ->
+`{endpoints: [{url, node?}], refresh_after_seconds, stale?}`) lets WebSocket
+clients and server instances discover every healthy edge Router's public WebSocket
+URLs (`--cluster-public-url`):
+
+- **Ordering**: the answering Router puts its own public URL(s) first and orders
+  remaining live cluster edges per connection using rendezvous hashing so large
+  fleets spread cleanly if their current edge goes away.
+- **Access**: any authenticated WebSocket peer — including `server`-role tokens
+  and tunnel / E2E tunnel connections — may call `Endpoints/list` without a
+  `call` ACL entry. Calls to `meshcall.router.v1.Endpoints` travel in clear like
+  other built-in Router services and are never sealed.
+- **Store outage resilience**: when the cluster store (`etcd`) is unreachable,
+  edges continue serving their last known peer URLs with `"stale": true`.
+- **Runtime failover**: runtimes query `Endpoints/list` after `hello.ack` and
+  refresh every `refresh_after_seconds` (clamped to `[5s, 300s]`). On reconnect,
+  discovered `ws://` / `wss://` URLs follow configured endpoints, skipping the
+  just-failed node/URL when alternatives exist and never downgrading an active
+  `wss://` configuration to `ws://`.
 
 ## Timeouts
 
@@ -576,12 +872,18 @@ was cancelled by its first caller), `instance_unknown` / `instance_draining`
 (a targeted call named an instance that is not registered or is leaving) and
 `instance_required` (an `invalid_argument` for a targeted service called
 without `instance_id`), `instance_offline` (a retryable `unavailable`: a
-tunnel's target is not connected), `tunnel_rejected` (a `permission_denied`
+tunnel's target is not connected, or a cluster instance's node was lost within the offline grace window), `node_lost` (a retryable `unavailable`: an in-flight call forwarded across a cluster node link lost that node or link), `instance_id_held` (close 4503, retryable `unavailable`: another cluster node still holds the requested `instance_id`), `cluster_store_unavailable` (retryable `unavailable` / close 4503: the cluster store cannot be reached to write membership or instance state), `tunnel_rejected` (a `permission_denied`
 from `TunnelService/open`: the instance refused or does not accept tunnels),
 `tunnel_scope` (a `permission_denied` on a tunnel connection: the call is
-outside the tunnel's view), `tunnel_revoked` / `tunnel_closed` (an
-`unauthenticated` for calls on a tunnel connection the Router closed with
-4401, see [Tunnel connections](#tunnel-connections)),
+outside the tunnel's view), `tunnel_e2e_required` (a `permission_denied`: a
+plain call on an end-to-end tunnel), `e2e_peer_required` (a
+`permission_denied` from an instance: the service needs an authenticated
+end-to-end client), `e2e_handshake_failed` /
+`e2e_session_unknown` / `e2e_frame_rejected` (an `unauthenticated` from the client or the instance,
+see [End-to-end encryption](#end-to-end-encryption)), `tunnel_revoked` / `tunnel_closed` /
+`key_changed` (an `unauthenticated` for calls on a tunnel connection the Router
+closed with 4401, see [Tunnel connections](#tunnel-connections)), `token_revoked`
+(the same for a revoked temporary token, see [Temporary tokens](#temporary-tokens)),
 `idempotency_key_on_duplex` (an
 `invalid_argument` for a duplex call carrying an idempotency key) and
 `flow_control_violation` (a `protocol_error`: a stream item beyond the
@@ -608,7 +910,13 @@ reasons above); a close with 1008 is `permission_denied` with
 (for a refused registration, why: an unauthorised service, an `instance_id`
 outside `instance_ids`, a conflicting method). Any other loss is retryable
 `unavailable`. A client does not reconnect after `unauthenticated` or
-`permission_denied`: the same credentials fail the same way again.
+`permission_denied`: the same credentials fail the same way again. A service
+instance likewise stops at once when a Router closes it with 4401 or refuses
+its credentials at connect (`unauthenticated`, the close reason kept), does not
+re-register there, and logs why; a
+refused registration (1008) is still retried, since the conflict may clear.
+When every Router has refused it, `run` / `serve` ends with that error, so a
+supervisor can restart it with new credentials.
 
 ### Validation failures
 

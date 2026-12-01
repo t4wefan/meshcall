@@ -145,19 +145,62 @@ and `meshcall call … --instance ID` addresses one.
   replicated Router state; streams that a restart ends fail with a retryable
   error.
 
-## High availability without Router state
+## Router cluster high availability
 
-Run several independent Routers and pass the list of addresses to `Router`:
-Python `Router([uri1, uri2])`, TypeScript `new Router([uri1, uri2])`, or Go
-`meshcall.NewRouter(uri1, uri2)`. When `Mesh(router)` serves mounted services,
-it registers with each Router in the list, keeping one registration per Router
-with its own reconnect loop; startup succeeds once any Router accepts. When
-`Mesh(router)` makes client calls, it uses one Router and moves to the next
-when it fails, resuming from the last good one. Because every Router sees
-every instance and holds no state that peers cannot rebuild, no coordination
-between Routers is needed. Balancing, deduplication and circuit breaking are
-per Router: a duplicate idempotent call sent to two different Routers may
-execute twice, which handlers that honour the key tolerate.
+Edge Routers can form a **cluster** backed by a shared etcd store so that every
+node sees the full cluster instance directory and forwards calls to the
+instance's home node over persistent, authenticated node links:
+
+- **One bootstrap address per Mesh**: pass a single bootstrap URL (or DNS / load
+  balancer in front of the edges) to `Router(...)`. Each edge can advertise
+  live cluster edge URLs via `--cluster-public-url` so Go, Python, and
+  TypeScript runtimes automatically discover peers via
+  `meshcall.router.v1.Endpoints/list` and fail over across healthy edges on
+  reconnect. A local Router (`--unix-socket` / `--pipe`, or `LocalRouter`)
+  always runs standalone and never joins a cluster.
+- **Cluster scope & #88 roadmap**: cluster membership, shared instance
+  directory, targeted-call forwarding (`instance_id`), untargeted cross-node
+  load balancing (local preference for `round_robin`/`least_inflight`/`random`;
+  cluster-wide `sticky` and `disabled`), cluster-wide idempotency deduplication
+  via rendezvous-hashed dedup owners, shared temporary tokens (`AuthService`),
+  shared tunnels (`TunnelService`/`TunnelHost` including E2E and cross-node
+  host failover), global token/tunnel revocations, and built-in
+  `meshcall.router.v1.Endpoints` discovery with automatic edge failover in Go,
+  Python, and TypeScript clients and servers are active now (Swift and JVM
+  runtime failover follow in #88).
+- **Cluster flags** (`MESHCALL_ROUTER_<FLAG>`):
+  - `--cluster-etcd ENDPOINTS`: comma-separated etcd endpoints; enables cluster
+    mode (cannot be combined with `--unix-socket` or `--pipe`).
+  - `--cluster-public-url URL[,URL...]`: comma-separated `ws://` / `wss://`
+    public WebSocket URLs advertised by this edge through
+    `meshcall.router.v1.Endpoints/list`.
+  - `--cluster-listen ADDR`: private TCP address for inter-node links; set
+    `--cluster-advertise ADDR` when other nodes dial a different address.
+  - `--cluster-key-file PATH` (or inline `MESHCALL_ROUTER_CLUSTER_KEY`): shared
+    secret (at least 16 bytes) authenticating inter-node links; optionally add
+    `--cluster-tls-cert`, `--cluster-tls-key`, and `--cluster-tls-ca` for mTLS.
+  - `--cluster-name` (default `meshcall`), `--node-id` (default random),
+    `--cluster-lease-ttl` (default `10s`), `--cluster-offline-grace` (default
+    `60s`), `--cluster-store-grace` (default `5m`), and optional etcd TLS/auth
+    (`--cluster-etcd-ca`, `--cluster-etcd-cert`, `--cluster-etcd-key`,
+    `MESHCALL_ROUTER_CLUSTER_ETCD_USERNAME`, `MESHCALL_ROUTER_CLUSTER_ETCD_PASSWORD`).
+- **When etcd is unavailable**: operations that write the store (such as new
+  instance registrations, `issue_token`/`renew_token`/`revoke_token`, and
+  `TunnelService/open`/`revoke`) fail with retryable `4503` /
+  `cluster_store_unavailable`. Cached temporary tokens and tunnels remain valid
+  for new connections until `--cluster-store-grace` expires (after which new
+  token/tunnel connections receive HTTP `503` / `cluster_store_unavailable` so
+  revocations cannot be bypassed silently), while static Basic/API-key auth and
+  established connections keep flowing. `/readyz` continues to return `200` with
+  `"cluster_store":"unavailable"` (so load balancers do not drop every edge
+  during a store outage), and the condition is surfaced in metrics and
+  `meshcall router inspect`.
+- **Node loss and reconnection**: when an edge stops or loses its lease, other
+  nodes answer targeted calls to its instances with retryable `instance_offline`
+  during `--cluster-offline-grace` (in-flight forwarded calls fail with
+  retryable `node_lost`), and instances reconnecting to another edge before the
+  old lease expires receive retryable `4503` `instance_id_held` so they back off
+  and retry cleanly.
 
 The Router is a single process responsible for registration, authorization and
 forwarding. Each peer has a queue bounded by bytes: `--outbox-size` (default
@@ -359,6 +402,10 @@ reports the bound address as `metrics`.
 | `meshcall_router_instance_inflight` | gauge | `service`, `instance` |
 | `meshcall_router_instance_breaker_open` | gauge | `service`, `instance` |
 | `meshcall_router_outbox_drops_total` | counter | |
+| `meshcall_router_cluster_store_up` | gauge | |
+| `meshcall_router_cluster_nodes` | gauge | |
+| `meshcall_router_cluster_links` | gauge | |
+| `meshcall_router_cluster_forwarded_calls_total` | counter | `direction` (`out`, `in`) |
 
 Calls are counted when they end: answered by the instance, cancelled by the
 client, cut by the Router's deadline, or lost with their instance; calls the
@@ -408,13 +455,15 @@ comma-separated) writes the named agents' files instead: `claude`
 Re-running is idempotent; an edited skill file is kept unless `--force`.
 
 `meshcall generate <contract.json | module:Class> --output PATH
-[--language python|typescript|go] [--single-file] [--service NAME]
+[--language python|typescript|go|swift|kotlin] [--single-file] [--service NAME]
 [--package-name N] [--package-version V] [--class-name N]
 [--runtime-import M] [--runtime-version V] [--meshcall-requirement R]`
 writes a typed client package (or one file). Go output is always one file,
 `PATH` if it ends in `.go`, else `PATH/client.go`, in package
 `--package-name` (default: the last name segment, lower-cased, plus
-`client`: `demo.v1.Greeting` → `greetingclient`);
+`client`: `demo.v1.Greeting` → `greetingclient`). Kotlin output (for
+`meshcall-jvm`) is one file too, `PATH` if it ends in `.kt`, else
+`PATH/<Client>.kt`, in package `--package-name` (same default);
 `meshcall export module:Class --output contract.json` writes a Python
 service's contract (Go services write theirs with `meshcall.WriteContract`,
 TypeScript ones with `writeContract`). A `module:Class` source is exported through the interpreter in `MESHCALL_PYTHON`, which
@@ -434,11 +483,17 @@ same `code` / `message` / `details` / `hint` fields).
 | Method | Request | Permission |
 | --- | --- | --- |
 | `whoami` | `{}` | Any authenticated client identity, including a temporary token |
-| `issue_token` | `ttl_seconds`, `scopes` | Account with the method in its `call` ACL |
+| `issue_token` | `ttl_seconds`, `scopes`, `principal?` | Account with the method in its `call` ACL |
+| `renew_token` | `token_id`, `ttl_seconds` | Account with the method in its `call` ACL; only its own tokens |
 | `revoke_token` | `token_id` | Account with the method in its `call` ACL; only its own tokens |
+| `list_tokens` | `{}` | Account with the method in its `call` ACL; lists its own tokens, never their secrets |
 
 `whoami` also reports `instance_ids` when the identity is bound to instance
-ids, and `tunnel` on a tunnel connection.
+ids, `principal` when a temporary token carries an issuer-chosen principal,
+and `tunnel` on a tunnel connection. When a temporary token carries a
+`principal` (up to 512 UTF-8 bytes), the Router strips any caller-supplied
+`meshcall-token-*` metadata and injects `meshcall-token-principal` on every
+call routed from that token (WebSocket and HTTP alike).
 
 An issuance request can grant one service or several explicitly named services:
 
@@ -467,17 +522,33 @@ issue or revoke other tokens. Invalid requests return `invalid_argument`;
 requested scopes exceeding the account return `permission_denied`.
 
 The response contains `token` (a random 256-bit opaque secret), `token_id`,
-`expires_at_unix_ms`, and the accepted `scopes`. Only a SHA-256 token digest and
-its permissions are stored in memory; the secret is returned once. The SDK
-default lifetime is 900 seconds; accepted lifetimes are 1–3600 seconds. There can
-be at most 4096 outstanding tokens and 128 service scopes per token. Expired
-entries are removed when issuing further tokens.
+`expires_at_unix_ms`, and the accepted `scopes`. `token_id` (`tok_…`) is random
+and says nothing about the secret, so it is safe to log. Only a SHA-256 token
+digest and its permissions are stored in memory; the secret is returned once. The SDK
+default lifetime is 900 seconds; accepted lifetimes are 1 second up to
+`--token-max-ttl` (30 days by default; longer requests get `invalid_argument`
+with `details.max_ttl_seconds`). There can be at most `--max-tokens`
+outstanding tokens (4096 by default) and 128 service scopes per token.
 
-Expiry or revocation prevents new connections and closes existing token
-connections. Client calls are cancelled; calls assigned to an expired/revoked
-service instance fail with retryable `unavailable`. Token credentials are
-specific to one Router process and become invalid after its restart. There is
-no shared token database or replicated Router state.
+Expiry prevents *new* connections only: a connection made before it stays up,
+with its calls and registrations, until it closes or the token is revoked, so
+a long-running instance never drops off the mesh on a timer. `renew_token`
+moves the expiry forward without a new secret or a reconnect (an expired,
+revoked or unknown token gets `invalid_argument` / `token_expired`).
+Revocation closes every connection on the token at once with 4401
+`token_revoked`, past expiry too: client calls fail with that reason and calls
+assigned to a revoked service instance fail with retryable `unavailable`. An
+instance whose credentials a Router refuses stops re-registering there and logs
+why; when every Router has refused it, `run` / `serve` ends with the error. `meshcall router inspect` lists your tokens
+with their expiry and live connection count, expired ones still holding
+connections included; `meshcall token renew TOKEN_ID --ttl 720h` renews one.
+Token credentials are specific to one Router process and become invalid after
+its restart. There is no shared token database or replicated Router state.
+
+A device or container daemon is the typical long-lived holder: the control
+plane issues it a token bound to its instance id (`register: true`,
+`instance_ids: ["box-a"]`, `ttl_seconds` of days), renews it while the
+container exists, and revokes it when the container is deleted.
 
 Python, connecting to a Router configured with the `app` account above:
 
@@ -539,6 +610,32 @@ on every call. The credential's TTL (1–86400 s) bounds new connections only;
 `revoke` closes the tunnel's connections at once. Tunnels are in-memory like
 tokens: a Router restart loses them, and the instance is offered its tunnels
 again when it reconnects. In development mode anyone may open tunnels.
+
+`open` with `e2e_key` (the instance's X25519 public key, which the issuer
+knows from provisioning it) makes an end-to-end tunnel: the instance must
+hold the matching private key (Python `mount(..., e2e_private_key=…)`,
+TypeScript `{ e2ePrivateKey }`, Go `meshcall.WithE2EPrivateKey(priv)`) or it
+refuses the offer, and the client pins the same key (`e2e_key=` /
+`{ e2eKey }` / `meshcall.WithE2EKey(pub)`). The Router then relays sealed
+payloads, metadata and error messages it cannot read; it still routes,
+enforces scopes, deadlines and flow control, and sees methods, sizes, timing
+and error codes. Its credential starts with `mtun_e2e.`, so clients
+without the key refuse before sending anything, and its offer carries
+`credential_digest` (the SHA-256 of the credential, never the credential),
+which binds every handshake to that tunnel. The Router refuses unsealed calls
+on such a tunnel, HTTP ones included (`permission_denied` /
+`tunnel_e2e_required`), answers its own services (`AuthService`, `Registry`)
+in clear, routes the `meshcall.router.v1.TunnelHost/handshake` call to the
+target, and never deduplicates sealed calls. When the instance refuses for an
+end-to-end reason (`e2e_key_mismatch`, or `e2e_required` from an instance
+mounted with `require_e2e`), the issuer's `tunnel_rejected` message says so,
+and a refused re-offer after a key change closes the tunnel as `key_changed`.
+`list` and `whoami` show the pinned `e2e_key`.
+The Router plays no part in client authentication (clients with keys of
+their own, pairing): it relays those handshakes like any other, and the
+instance decides, so a Router cannot admit a client the instance does not
+know.
+See [the protocol](protocol.md#end-to-end-encryption).
 
 ## Connecting services
 

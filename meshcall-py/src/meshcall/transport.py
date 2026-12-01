@@ -4,8 +4,9 @@ import asyncio
 import contextlib
 import uuid
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from websockets.exceptions import ConnectionClosed
 
@@ -18,6 +19,9 @@ from meshcall.errors import (
 )
 from meshcall.protocol import (
     CallCancelFrame,
+    CallErrorFrame,
+    CallOpenFrame,
+    CallResultFrame,
     Frame,
     PingFrame,
     PongFrame,
@@ -28,9 +32,88 @@ from meshcall.protocol import (
 )
 from meshcall.worker import cancel_and_wait
 
+if TYPE_CHECKING:
+    from meshcall.e2e import Session
+
 #: Largest encoded frame, sent or received, unless configured smaller; also
 #: the Router's ceiling.
 DEFAULT_MAX_FRAME_SIZE = 64 * 1024 * 1024
+ENDPOINTS_SERVICE = "meshcall.router.v1.Endpoints"
+
+
+def is_ws_uri(uri: str | None) -> bool:
+    if uri is None:
+        return False
+    return uri.lower().startswith(("ws://", "wss://"))
+
+
+def filter_discovered_endpoints(
+    active_uri: str, payload: Any
+) -> tuple[tuple[str, ...], float] | None:
+    """Filter Endpoints/list response to usable alternate ws(s) URLs.
+
+    Never downgrades ``wss://`` to ``ws://``, ignores non-WebSocket endpoints,
+    and excludes the currently answering node and ``active_uri``.
+    """
+    if not isinstance(payload, dict):
+        return None
+    raw_endpoints = payload.get("endpoints")
+    if not isinstance(raw_endpoints, list):
+        return None
+    require_tls = active_uri.lower().startswith("wss://")
+    answering_node = ""
+    if raw_endpoints and isinstance(raw_endpoints[0], dict):
+        node_val = raw_endpoints[0].get("node")
+        if isinstance(node_val, str):
+            answering_node = node_val
+    seen: set[str] = {active_uri}
+    others: list[str] = []
+    for entry in raw_endpoints:
+        if not isinstance(entry, dict):
+            continue
+        node = entry.get("node")
+        if isinstance(node, str) and node and answering_node and node == answering_node:
+            continue
+        url = entry.get("url")
+        if not isinstance(url, str) or url in seen or not is_ws_uri(url):
+            continue
+        if require_tls and url.lower().startswith("ws://"):
+            continue
+        seen.add(url)
+        others.append(url)
+    raw_refresh = payload.get("refresh_after_seconds", 60)
+    if isinstance(raw_refresh, (int, float)) and raw_refresh > 0:
+        refresh_after = max(1.0, float(raw_refresh))
+    else:
+        refresh_after = 60.0
+    return tuple(others), refresh_after
+
+
+def build_failover_uris(
+    discovered: Sequence[str],
+    configured: Sequence[str],
+    cursor: int,
+    active_uri: str | None,
+) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for uri in discovered:
+        if uri not in seen:
+            seen.add(uri)
+            out.append(uri)
+    active_fallback: str | None = None
+    if configured:
+        for offset in range(len(configured)):
+            uri = configured[(cursor + offset) % len(configured)]
+            if active_uri is not None and uri == active_uri:
+                active_fallback = uri
+                continue
+            if uri not in seen:
+                seen.add(uri)
+                out.append(uri)
+    if active_fallback is not None and active_fallback not in seen:
+        out.append(active_fallback)
+    return out
 
 
 def is_frame_too_large(error: BaseException) -> bool:
@@ -44,7 +127,9 @@ def is_frame_too_large(error: BaseException) -> bool:
 #: WebSocket close status for credentials that are not (or no longer) valid.
 CLOSE_UNAUTHENTICATED = 4401
 #: Close reasons that name an error reason (docs/protocol.md → Tunnels).
-_CLOSE_REASONS = frozenset({"tunnel_revoked", "tunnel_closed"})
+_CLOSE_REASONS = frozenset(
+    {"tunnel_revoked", "tunnel_closed", "key_changed", "token_revoked"}
+)
 
 
 class PeerClosedError(ConnectionError):
@@ -62,7 +147,7 @@ def close_error(code: int | None, reason: str) -> MeshCallError | None:
     """The error a Router close status stands for, or ``None`` for a plain loss.
 
     4401: the credentials are not, or are no longer, valid (a revoked
-    tunnel says ``tunnel_revoked``); 1008: the Router refused the
+    tunnel says ``tunnel_revoked``, a revoked token ``token_revoked``); 1008: the Router refused the
     connection's request (a registration, a role) and says why.
     """
     if code == CLOSE_UNAUTHENTICATED:
@@ -154,6 +239,8 @@ class FrameConnection:
     ) -> None:
         self._websocket = websocket
         self._max_frame_size = max_frame_size
+        #: The connection's end-to-end session, set by the client's handshake.
+        self.e2e: Session | None = None
         self._source = source
         self._ping_interval = ping_interval
         self._ping_timeout = ping_timeout
@@ -167,6 +254,7 @@ class FrameConnection:
         self._pending_pong: asyncio.Future[None] | None = None
         self._pending_nonce: str | None = None
         self._drain_ack: asyncio.Future[None] | None = None
+        self._router_calls: dict[str, asyncio.Future[Frame]] = {}
         self._closed: BaseException | None = None
 
     async def send(self, frame: Frame) -> None:
@@ -240,7 +328,39 @@ class FrameConnection:
                 ):
                     self._pending_pong.set_result(None)
                 continue
+            if isinstance(frame, (CallResultFrame, CallErrorFrame)):
+                router_future = self._router_calls.pop(frame.call_id, None)
+                if router_future is not None:
+                    if not router_future.done():
+                        router_future.set_result(frame)
+                    continue
             return frame
+
+    async def call_router(
+        self,
+        service: str,
+        method: str,
+        payload: dict[str, Any],
+        timeout: float = 5.0,
+    ) -> Frame:
+        """Send an unsealed control call to a built-in Router service."""
+        call_id = uuid.uuid4().hex
+        future: asyncio.Future[Frame] = asyncio.get_running_loop().create_future()
+        self._router_calls[call_id] = future
+        try:
+            await self.send(
+                CallOpenFrame(
+                    call_id=call_id,
+                    service=service,
+                    method=method,
+                    payload=payload,
+                    timeout_ms=max(1, round(timeout * 1000)),
+                )
+            )
+            async with asyncio.timeout(timeout):
+                return await future
+        finally:
+            self._router_calls.pop(call_id, None)
 
     def drain_ack(self) -> asyncio.Future[None]:
         """Future resolved when the Router acknowledges ``server.drain``."""
@@ -258,6 +378,11 @@ class FrameConnection:
             self._keepalive_loop(),
             name="meshcall-keepalive",
         )
+
+    @property
+    def refusal(self) -> MeshCallError | None:
+        """The error the peer's close status stood for (a 4401 and its reason)."""
+        return self._closed.error if isinstance(self._closed, PeerClosedError) else None
 
     async def close(self) -> None:
         if self._closed is None:
@@ -325,6 +450,15 @@ class FrameConnection:
                 continue
             try:
                 await self._websocket.send(pending.encoded)
+            except asyncio.CancelledError:
+                # close() stopped the sender mid-frame: whoever awaits this
+                # frame must not wait forever.
+                if not pending.future.done():
+                    pending.future.set_exception(
+                        self._closed
+                        or ConnectionError("WebSocket connection is closed")
+                    )
+                raise
             except ConnectionClosed as exc:
                 error = self._closed or _closed_by(exc)
                 self._closed = error
@@ -378,6 +512,11 @@ class FrameConnection:
         for pending in pending_frames:
             if not pending.future.done():
                 pending.future.set_exception(error)
+        router_futures = list(self._router_calls.values())
+        self._router_calls.clear()
+        for router_future in router_futures:
+            if not router_future.done():
+                router_future.set_exception(error)
 
 
 @dataclass(frozen=True)

@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -50,6 +51,10 @@ type OpenTunnelRequest struct {
 	Principal      string        `json:"principal"`
 	TTLSeconds     int           `json:"ttl_seconds"`
 	MaxConnections int           `json:"max_connections,omitempty"`
+	// E2EKey pins the instance's X25519 public key (base64url): calls on the
+	// tunnel must then be sealed end to end (docs/protocol.md → End-to-end
+	// encryption).
+	E2EKey string `json:"e2e_key,omitempty"`
 }
 
 type tunnel struct {
@@ -61,9 +66,13 @@ type tunnel struct {
 	scopes         []TunnelScope
 	expires        time.Time
 	maxConnections int // 0: unlimited
+	e2eKey         string
 	connections    int // WebSocket connections and HTTP requests in progress
 	host           *peer
 	hostUser       string // identity that accepted; a re-registration must match
+	hostNode       string
+	hostPeerID     string
+	online         bool
 	closed         bool
 	expiry         *time.Timer
 	user           *User // the identity of every connection on the tunnel
@@ -78,13 +87,28 @@ type TunnelInfo struct {
 	Scopes         []TunnelScope `json:"scopes"`
 	ExpiresUnixMS  int64         `json:"expires_at_unix_ms"`
 	MaxConnections int           `json:"max_connections,omitempty"`
+	E2EKey         string        `json:"e2e_key,omitempty"`
 	Connections    int           `json:"connections"`
 	Online         bool          `json:"online"`
 }
 
-func (t *tunnel) info() TunnelInfo {
+func (t *tunnel) isOnline(r *Router) bool {
+	if r == nil {
+		return t.host != nil
+	}
+	inst := r.instances[t.instanceID]
+	if inst == nil {
+		return false
+	}
+	if inst.home == nil {
+		return t.host == inst
+	}
+	return t.online && inst.home.link != nil
+}
+
+func (t *tunnel) info(r *Router) TunnelInfo {
 	return TunnelInfo{TunnelID: t.id, InstanceID: t.instanceID, Principal: t.principal, Scopes: t.scopes,
-		ExpiresUnixMS: t.expires.UnixMilli(), MaxConnections: t.maxConnections, Connections: t.connections, Online: t.host != nil}
+		ExpiresUnixMS: t.expires.UnixMilli(), MaxConnections: t.maxConnections, E2EKey: t.e2eKey, Connections: t.connections, Online: t.isOnline(r)}
 }
 
 // offer is a TunnelHost/offer call in flight to an instance. client is the
@@ -94,6 +118,7 @@ type offer struct {
 	callID     string
 	tunnel     *tunnel
 	instance   *peer
+	link       *peer
 	client     *peer
 	clientCall string
 	credential string
@@ -136,11 +161,22 @@ func (r *Router) checkTunnel(header string) (*User, *authFailure) {
 	return nil, &authFailure{status: http.StatusUnauthorized, message: "authentication failed"}
 }
 
+func isTemporaryTokenHeader(header string) bool {
+	scheme, token, ok := strings.Cut(header, " ")
+	return ok && strings.EqualFold(scheme, "Bearer") && !strings.HasPrefix(token, apiKeyPrefix) && !strings.HasPrefix(token, tunnelPrefix)
+}
+
 // authenticateRequest is Auth.check that also accepts tunnel credentials,
 // which belong to the Router (they name live instances), not to the auth file.
 func (r *Router) authenticateRequest(header string) (*User, *authFailure) {
 	if isTunnelCredential(header) {
+		if r.cluster != nil && r.cluster.authGraceExpired() {
+			return nil, &authFailure{status: http.StatusServiceUnavailable, message: "cluster_store_unavailable"}
+		}
 		return r.checkTunnel(header)
+	}
+	if r.config.Auth != nil && isTemporaryTokenHeader(header) && r.cluster != nil && r.cluster.authGraceExpired() {
+		return nil, &authFailure{status: http.StatusServiceUnavailable, message: "cluster_store_unavailable"}
 	}
 	return r.config.Auth.checkHeader(header)
 }
@@ -155,10 +191,14 @@ func (u *User) tunnelOrNil() *tunnel {
 // admit counts a new connection (or HTTP request) against its identity.
 // Called under r.mu; remove releases it.
 func (r *Router) admit(p *peer) bool {
-	if !r.config.Auth.valid(p.user) {
+	if !r.config.Auth.admits(p.user) {
 		return false
 	}
 	if p.user == nil || p.user.tunnel == nil {
+		if p.user != nil && p.user.tokenID != "" && !p.tokenCounted {
+			r.config.Auth.countConnection(p.user, 1)
+			p.tokenCounted = true
+		}
 		return true
 	}
 	t := p.user.tunnel
@@ -173,13 +213,17 @@ func (r *Router) admit(p *peer) bool {
 // release undoes admit. A tunnel that has expired closes with its last
 // connection: nothing can use it any more. Called under r.mu.
 func (r *Router) release(p *peer) {
+	if p.tokenCounted {
+		r.config.Auth.countConnection(p.user, -1)
+		p.tokenCounted = false
+	}
 	if p.user == nil || p.user.tunnel == nil || !p.admitted {
 		return
 	}
 	p.admitted = false
 	t := p.user.tunnel
 	t.connections--
-	if !t.closed && t.connections == 0 && !time.Now().Before(t.expires) {
+	if r.cluster == nil && !t.closed && t.connections == 0 && !time.Now().Before(t.expires) {
 		r.closeTunnel(t, "expired")
 	}
 }
@@ -231,6 +275,44 @@ func (r *Router) tunnelService(p *peer, f frame) {
 		}
 		t := r.tunnels[request.TunnelID]
 		revoked := t != nil && t.owner == p.user.owner()
+		if r.cluster != nil {
+			if !r.cluster.storeReachable() {
+				p.send(routerError(f.CallID, "unavailable", "Cluster store is unavailable", true, "cluster_store_unavailable", ""))
+				return
+			}
+			if !revoked {
+				result = struct {
+					Revoked bool `json:"revoked"`
+				}{false}
+				break
+			}
+			entry := tunnelEntryFromTunnel(t)
+			entry.Online = false
+			entry.ClosedReason = "revoked"
+			data, _ := json.Marshal(entry)
+			key := r.cluster.tunnelKey(t.id)
+			go func() {
+				ctx, cancel := context.WithTimeout(r.cluster.ctx, clusterOpTimeout)
+				err := r.cluster.config.Store.Put(ctx, key, data)
+				cancel()
+				r.cluster.observe(err)
+				if err != nil {
+					p.send(routerError(f.CallID, "unavailable", "Cluster store is unavailable", true, "cluster_store_unavailable", ""))
+					return
+				}
+				ctx2, cancel2 := context.WithTimeout(r.cluster.ctx, clusterOpTimeout)
+				_ = r.cluster.config.Store.DeleteKey(ctx2, key)
+				cancel2()
+				r.mu.Lock()
+				r.closeTunnelLocal(t, "revoked")
+				r.mu.Unlock()
+				payload, _ := json.Marshal(struct {
+					Revoked bool `json:"revoked"`
+				}{true})
+				p.send(frame{Kind: "call.result", CallID: f.CallID, Payload: payload})
+			}()
+			return
+		}
 		if revoked {
 			r.closeTunnel(t, "revoked")
 		}
@@ -246,7 +328,7 @@ func (r *Router) tunnelService(p *peer, f frame) {
 		tunnels := []TunnelInfo{}
 		for _, t := range r.tunnels {
 			if t.owner == p.user.owner() {
-				tunnels = append(tunnels, t.info())
+				tunnels = append(tunnels, t.info(r))
 			}
 		}
 		slices.SortFunc(tunnels, func(a, b TunnelInfo) int { return strings.Compare(a.TunnelID, b.TunnelID) })
@@ -274,13 +356,31 @@ func (r *Router) openTunnel(p *peer, f frame, request OpenTunnelRequest) {
 		fail("invalid_argument", "ttl_seconds must be 1..86400, max_connections non-negative and scopes 1..128 services")
 		return
 	}
+	if request.E2EKey != "" {
+		if key, err := base64.RawURLEncoding.DecodeString(request.E2EKey); err != nil || len(key) != 32 {
+			fail("invalid_argument", "e2e_key must be a 32-byte X25519 public key, base64url without padding")
+			return
+		}
+	}
+	if r.cluster != nil && !r.cluster.storeReachable() {
+		p.send(routerError(f.CallID, "unavailable", "Cluster store is unavailable", true, "cluster_store_unavailable", ""))
+		return
+	}
 	target := r.instances[request.InstanceID]
 	if target == nil {
+		if r.cluster != nil && r.cluster.offline(request.InstanceID) {
+			p.send(routerError(f.CallID, "unavailable", "Instance "+request.InstanceID+" is offline: its Router node was lost", true, "instance_offline", request.InstanceID))
+			return
+		}
 		p.send(routerError(f.CallID, "unavailable", "Instance "+request.InstanceID+" is not registered", false, "instance_unknown", request.InstanceID))
 		return
 	}
 	if target.draining {
 		p.send(routerError(f.CallID, "unavailable", "Instance "+request.InstanceID+" is draining", true, "instance_draining", request.InstanceID))
+		return
+	}
+	if target.home != nil && target.home.link == nil {
+		p.send(routerError(f.CallID, "unavailable", "Instance "+request.InstanceID+" is offline: its Router node cannot be reached", true, "instance_offline", request.InstanceID))
 		return
 	}
 	seen := map[string]bool{}
@@ -317,24 +417,27 @@ func (r *Router) openTunnel(p *peer, f frame, request OpenTunnelRequest) {
 		return
 	}
 	credential := tunnelPrefix + base64.RawURLEncoding.EncodeToString(secret)
+	if request.E2EKey != "" {
+		// Clients tell an end-to-end credential from a plain one before they
+		// connect; "." never occurs in a plain one.
+		credential = tunnelPrefix + "e2e." + base64.RawURLEncoding.EncodeToString(secret)
+	}
 	t := &tunnel{
 		id: "tun_" + randomHex(12), digest: sha256.Sum256([]byte(credential)), owner: p.user.owner(),
 		instanceID: request.InstanceID, principal: request.Principal, scopes: request.Scopes,
 		expires: time.Now().Add(time.Duration(request.TTLSeconds) * time.Second), maxConnections: request.MaxConnections,
+		e2eKey: request.E2EKey,
 	}
-	call := []string{RegistryService + "/list", RegistryService + "/describe"}
-	for _, scope := range t.scopes {
-		for _, m := range scope.Methods {
-			call = append(call, scope.Service+"/"+m)
-		}
-	}
-	t.user = &User{Username: "tunnel:" + t.id, Roles: []string{"client"}, Call: call, kind: identityTunnel, tunnel: t}
+	t.user = buildTunnelUser(t)
 	r.sendOffer(t, target, p, f.CallID, credential, false)
 }
 
 // sendOffer asks an instance to accept a tunnel. Called under r.mu.
 func (r *Router) sendOffer(t *tunnel, instance *peer, client *peer, clientCall, credential string, resumed bool) {
 	o := &offer{callID: "meshcall-router-offer-" + randomHex(16), tunnel: t, instance: instance, client: client, clientCall: clientCall, credential: credential}
+	if instance.home != nil {
+		o.link = instance.home.link
+	}
 	payload, _ := json.Marshal(struct {
 		TunnelID      string        `json:"tunnel_id"`
 		InstanceID    string        `json:"instance_id"`
@@ -342,7 +445,11 @@ func (r *Router) sendOffer(t *tunnel, instance *peer, client *peer, clientCall, 
 		Scopes        []TunnelScope `json:"scopes"`
 		ExpiresUnixMS int64         `json:"expires_at_unix_ms"`
 		Resumed       bool          `json:"resumed"`
-	}{t.id, t.instanceID, t.principal, t.scopes, t.expires.UnixMilli(), resumed})
+		E2EKey        string        `json:"e2e_key,omitempty"`
+		// The handshake prologue binds a session to this credential; the
+		// instance learns its digest, never the credential.
+		CredentialDigest string `json:"credential_digest,omitempty"`
+	}{t.id, t.instanceID, t.principal, t.scopes, t.expires.UnixMilli(), resumed, t.e2eKey, t.credentialDigest()})
 	timeout := offerTimeout.Milliseconds()
 	r.offers[o.callID] = o
 	if client != nil {
@@ -353,11 +460,22 @@ func (r *Router) sendOffer(t *tunnel, instance *peer, client *peer, clientCall, 
 		defer r.mu.Unlock()
 		if r.offers[o.callID] == o {
 			r.endOffer(o)
-			o.instance.send(frame{Kind: "call.cancel", CallID: o.callID, Reason: "deadline_exceeded"})
+			cancel := frame{Kind: "call.cancel", CallID: o.callID, Reason: "deadline_exceeded"}
+			if o.link != nil {
+				o.link.send(cancel)
+			} else {
+				o.instance.send(cancel)
+			}
 			r.offerRefused(o, deadlineError(o.clientCall), "offer_timeout")
 		}
 	})
-	instance.send(frame{Kind: "call.open", CallID: o.callID, Service: TunnelHostService, Method: "offer", Payload: payload, TimeoutMS: &timeout})
+	open := frame{Kind: "call.open", CallID: o.callID, Service: TunnelHostService, Method: "offer", Payload: payload, TimeoutMS: &timeout}
+	if o.link != nil {
+		open.InstanceID = instance.instanceID
+		o.link.send(open)
+		return
+	}
+	instance.send(open)
 }
 
 func (r *Router) endOffer(o *offer) {
@@ -376,24 +494,84 @@ func (r *Router) answerOffer(o *offer, f frame) {
 	}
 	r.endOffer(o)
 	var answer struct {
-		Accept bool `json:"accept"`
+		Accept bool   `json:"accept"`
+		Reason string `json:"reason"`
 	}
 	accepted := f.Kind == "call.result" && json.Unmarshal(f.Payload, &answer) == nil && answer.Accept
 	t := o.tunnel
 	if !accepted {
-		r.offerRefused(o, routerError(o.clientCall, "permission_denied", "Instance "+t.instanceID+" refused the tunnel", false, "tunnel_rejected", t.instanceID), "rejected")
+		message, reason := "Instance "+t.instanceID+" refused the tunnel", "rejected"
+		switch answer.Reason {
+		case "e2e_key_mismatch":
+			message, reason = message+": it does not hold the pinned e2e_key", "key_changed"
+		case "e2e_required":
+			message += ": it requires end-to-end tunnels (open with e2e_key)"
+		}
+		r.offerRefused(o, routerError(o.clientCall, "permission_denied", message, false, "tunnel_rejected", t.instanceID), reason)
 		return
 	}
-	if t.closed || r.instances[t.instanceID] != o.instance {
+	cur := r.instances[t.instanceID]
+	sameHost := cur != nil && ((o.instance.home == nil && cur == o.instance) || (o.instance.home != nil && cur.home == o.instance.home))
+	if t.closed || !sameHost {
 		r.notifyClosed(o.instance, t, "revoked")
 		return
 	}
 	if r.tunnels[t.id] == t { // a re-offer: the reconnected instance takes over
-		t.host, t.hostUser = o.instance, o.instance.user.owner()
+		t.host = o.instance
+		t.hostUser = o.instance.user.owner()
+		t.online = true
+		if r.cluster != nil {
+			t.hostNode = r.cluster.id
+			t.hostPeerID = o.instance.id
+			data, _ := json.Marshal(tunnelEntryFromTunnel(t))
+			r.cluster.async(func(ctx context.Context) error {
+				return r.cluster.config.Store.Put(ctx, r.cluster.tunnelKey(t.id), data)
+			})
+		}
 		return
 	}
 	if o.client == nil { // the issuer gave up while the instance decided
 		r.notifyClosed(o.instance, t, "abandoned")
+		return
+	}
+	t.online = true
+	if r.cluster != nil {
+		if o.instance.home == nil {
+			t.hostUser = o.instance.user.owner()
+			t.hostNode = r.cluster.id
+			t.hostPeerID = o.instance.id
+		} else {
+			t.hostUser = o.instance.remoteOwner
+			t.hostNode = o.instance.home.id
+			t.hostPeerID = o.instance.remotePeerID
+		}
+		data, _ := json.Marshal(tunnelEntryFromTunnel(t))
+		key := r.cluster.tunnelKey(t.id)
+		go func() {
+			ctx, cancel := context.WithTimeout(r.cluster.ctx, clusterOpTimeout)
+			err := r.cluster.config.Store.Put(ctx, key, data)
+			cancel()
+			r.cluster.observe(err)
+			if err != nil {
+				r.mu.Lock()
+				r.notifyClosed(o.instance, t, "store_unavailable")
+				r.mu.Unlock()
+				o.client.send(routerError(o.clientCall, "unavailable", "Cluster store is unavailable", true, "cluster_store_unavailable", ""))
+				return
+			}
+			r.mu.Lock()
+			if t.closed {
+				r.mu.Unlock()
+				return
+			}
+			r.installTunnelLocked(t)
+			payload, _ := json.Marshal(struct {
+				Credential string `json:"credential"`
+				TunnelInfo
+			}{o.credential, t.info(r)})
+			r.mu.Unlock()
+			o.client.send(frame{Kind: "call.result", CallID: o.clientCall, Payload: payload})
+		}()
 		return
 	}
 	t.host, t.hostUser = o.instance, o.instance.user.owner()
@@ -408,7 +586,7 @@ func (r *Router) answerOffer(o *offer, f frame) {
 	payload, _ := json.Marshal(struct {
 		Credential string `json:"credential"`
 		TunnelInfo
-	}{o.credential, t.info()})
+	}{o.credential, t.info(r)})
 	o.client.send(frame{Kind: "call.result", CallID: o.clientCall, Payload: payload})
 }
 
@@ -434,13 +612,53 @@ func (r *Router) abandonOffer(o *offer) {
 	o.client = nil
 }
 
-// closeTunnel ends a tunnel: its connections close, any offer in flight is
-// cancelled and the instance is told. Called under r.mu.
+// refuse ends a connection whose credential is no longer valid, with 4401 and
+// the reason, so its client can tell that from a network loss and does not
+// reconnect. An HTTP request has no socket to close; its handler answers with
+// the same reason. Close waits for the handshake, hence the goroutine: callers
+// hold r.mu.
+func (p *peer) refuse(reason string) {
+	p.refusal.Store(&reason)
+	if p.conn == nil {
+		p.cancel()
+		return
+	}
+	go func() {
+		_ = p.conn.Close(StatusUnauthenticated, reason)
+		p.cancel()
+	}()
+}
+
+// closeTunnel ends a tunnel locally and, in cluster mode, propagates the close
+// reason to the cluster store. Called under r.mu.
 func (r *Router) closeTunnel(t *tunnel, reason string) {
 	if t.closed {
 		return
 	}
+	r.closeTunnelLocal(t, reason)
+	if r.cluster != nil {
+		entry := tunnelEntryFromTunnel(t)
+		entry.Online = false
+		entry.ClosedReason = reason
+		data, _ := json.Marshal(entry)
+		key := r.cluster.tunnelKey(t.id)
+		r.cluster.async(func(ctx context.Context) error {
+			if err := r.cluster.config.Store.Put(ctx, key, data); err != nil {
+				return err
+			}
+			return r.cluster.config.Store.DeleteKey(ctx, key)
+		})
+	}
+}
+
+// closeTunnelLocal ends a tunnel on this node: its connections close, any offer
+// in flight is cancelled, and a local host instance is told. Called under r.mu.
+func (r *Router) closeTunnelLocal(t *tunnel, reason string) {
+	if t.closed {
+		return
+	}
 	t.closed = true
+	t.online = false
 	if t.expiry != nil {
 		t.expiry.Stop()
 	}
@@ -449,26 +667,30 @@ func (r *Router) closeTunnel(t *tunnel, reason string) {
 	for _, o := range r.offers {
 		if o.tunnel == t {
 			r.endOffer(o)
-			o.instance.send(frame{Kind: "call.cancel", CallID: o.callID, Reason: "tunnel_closed"})
+			cancel := frame{Kind: "call.cancel", CallID: o.callID, Reason: "tunnel_closed"}
+			if o.link != nil {
+				o.link.send(cancel)
+			} else {
+				o.instance.send(cancel)
+			}
 		}
 	}
-	// Close with 4401 and an error reason, so clients can tell a revoked
-	// tunnel from a network loss and do not reconnect (docs/protocol.md →
-	// Tunnels). Close waits for the handshake, hence outside r.mu.
+	// docs/protocol.md → Tunnels names these close reasons.
 	closing := "tunnel_closed"
-	if reason == "revoked" {
+	switch reason {
+	case "revoked":
 		closing = "tunnel_revoked"
+	case "key_changed":
+		closing = "key_changed"
 	}
 	for candidate := range r.peers {
 		if candidate.user != nil && candidate.user.tunnel == t {
-			go func(p *peer) {
-				_ = p.conn.Close(StatusUnauthenticated, closing)
-				p.cancel()
-			}(candidate)
+			candidate.refuse(closing)
 		}
 	}
 	if t.host != nil {
 		r.notifyClosed(t.host, t, reason)
+		t.host = nil
 	}
 }
 
@@ -477,7 +699,15 @@ func (r *Router) closeTunnel(t *tunnel, reason string) {
 func (r *Router) notifyClosed(instance *peer, t *tunnel, reason string) {
 	payload, _ := json.Marshal(map[string]string{"tunnel_id": t.id, "reason": reason})
 	timeout := offerTimeout.Milliseconds()
-	instance.send(frame{Kind: "call.open", CallID: "meshcall-router-closed-" + randomHex(16), Service: TunnelHostService, Method: "closed", Payload: payload, TimeoutMS: &timeout})
+	open := frame{Kind: "call.open", CallID: "meshcall-router-closed-" + randomHex(16), Service: TunnelHostService, Method: "closed", Payload: payload, TimeoutMS: &timeout}
+	if instance.home != nil {
+		if instance.home.link != nil {
+			open.InstanceID = instance.instanceID
+			instance.home.link.send(open)
+		}
+		return
+	}
+	instance.send(open)
 }
 
 // instanceRegistered re-offers the tunnels of a reconnected instance. The
@@ -485,7 +715,7 @@ func (r *Router) notifyClosed(instance *peer, t *tunnel, reason string) {
 // registers the id next. Called under r.mu.
 func (r *Router) instanceRegistered(p *peer) {
 	for _, t := range r.tunnels {
-		if t.instanceID != p.instanceID || t.host != nil {
+		if t.instanceID != p.instanceID || t.host == p {
 			continue
 		}
 		if !slices.Contains(p.capabilities, TunnelCapability) || p.user.owner() != t.hostUser {
@@ -503,6 +733,14 @@ func (r *Router) tunnelPeerGone(p *peer) {
 	for _, t := range r.tunnels {
 		if t.host == p {
 			t.host = nil
+			t.online = false
+			if r.cluster != nil && !t.closed && t.hostNode == r.cluster.id && t.hostPeerID == p.id {
+				data, _ := json.Marshal(tunnelEntryFromTunnel(t))
+				key := r.cluster.tunnelKey(t.id)
+				r.cluster.async(func(ctx context.Context) error {
+					return r.cluster.config.Store.Put(ctx, key, data)
+				})
+			}
 		}
 	}
 	for _, o := range r.offers {
@@ -527,11 +765,17 @@ func (r *Router) tunnelCall(t *tunnel, f frame) (frame, *frame) {
 		e := tunnelScopeError(f.CallID, t)
 		return f, &e
 	}
-	if t.host == nil || r.instances[t.instanceID] != t.host {
+	if t.e2eKey != "" && !isHandshake(f) && (f.E2ESession == "" || f.Sealed == "") {
+		// Plain calls (HTTP ones included) would expose what the issuer asked
+		// to keep end to end.
+		e := routerError(f.CallID, "permission_denied", "This tunnel carries end-to-end sealed calls only", false, "tunnel_e2e_required", t.instanceID)
+		return f, &e
+	}
+	if !t.isOnline(r) {
 		e := routerError(f.CallID, "unavailable", "Instance "+t.instanceID+" is offline", true, "instance_offline", t.instanceID)
 		return f, &e
 	}
-	rewritten, err := rewriteCallOpen(f, t)
+	rewritten, err := rewriteCallOpen(f, t, "")
 	if err != nil {
 		e := callError(f.CallID, "protocol_error", "Invalid call.open frame", false)
 		return f, &e
@@ -546,38 +790,60 @@ func tunnelScopeError(callID string, t *tunnel) frame {
 	return routerError(callID, "permission_denied", "Outside this tunnel's scope (instance "+t.instanceID+")", false, "tunnel_scope", t.instanceID)
 }
 
-// stripTunnelMetadata removes meshcall-tunnel-* keys a caller sent on an
-// ordinary connection: only the Router may set them.
-// reservedTunnelKey matches meshcall-tunnel-* in any letter case: metadata
-// lookups (meta() in the runtimes) may ignore case, so a mixed-case key must
-// not survive to forge what only the Router sets.
-func reservedTunnelKey(key string) bool {
-	return len(key) >= len(tunnelMetaPrefix) && strings.EqualFold(key[:len(tunnelMetaPrefix)], tunnelMetaPrefix)
+// credentialDigest is the hex SHA-256 of an end-to-end tunnel's credential,
+// which the handshake prologue binds; empty for a plain tunnel.
+func (t *tunnel) credentialDigest() string {
+	if t.e2eKey == "" {
+		return ""
+	}
+	return hex.EncodeToString(t.digest[:])
 }
 
-func stripTunnelMetadata(f frame) frame {
-	if f.Metadata == nil {
-		return f
-	}
-	var metadata map[string]string
-	if json.Unmarshal(f.Metadata, &metadata) != nil {
-		return f
-	}
-	for key := range metadata {
-		if reservedTunnelKey(key) {
-			if rewritten, err := rewriteCallOpen(f, nil); err == nil {
-				return rewritten
+// isHandshake reports an end-to-end session handshake, the one TunnelHost
+// method a tunnel connection may call: it is routed to the tunnel's target.
+func isHandshake(f frame) bool { return f.Service == TunnelHostService && f.Method == "handshake" }
+
+// reservedRouterMetaKey matches meshcall-tunnel-* and meshcall-token-* in any
+// letter case: metadata lookups (meta() in the runtimes) may ignore case, so a
+// mixed-case key must not survive to forge what only the Router sets.
+func reservedRouterMetaKey(key string) bool {
+	return hasFoldPrefix(key, tunnelMetaPrefix) || hasFoldPrefix(key, tokenMetaPrefix)
+}
+
+func hasFoldPrefix(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
+}
+
+// applyRouterMetadata strips caller-supplied meshcall-tunnel-* and
+// meshcall-token-* keys on an ordinary connection and, when the caller
+// authenticated with a temporary token carrying a principal, injects
+// meshcall-token-principal.
+func applyRouterMetadata(f frame, tokenPrincipal string) frame {
+	needsRewrite := tokenPrincipal != ""
+	if !needsRewrite && f.Metadata != nil {
+		var metadata map[string]string
+		if json.Unmarshal(f.Metadata, &metadata) == nil {
+			for key := range metadata {
+				if reservedRouterMetaKey(key) {
+					needsRewrite = true
+					break
+				}
 			}
-			return f
 		}
+	}
+	if !needsRewrite {
+		return f
+	}
+	if rewritten, err := rewriteCallOpen(f, nil, tokenPrincipal); err == nil {
+		return rewritten
 	}
 	return f
 }
 
-// rewriteCallOpen re-encodes a call.open without caller-supplied tunnel
-// metadata and, for t, with the tunnel's identity and target instance. Every
-// other field, known or not, is kept.
-func rewriteCallOpen(f frame, t *tunnel) (frame, error) {
+// rewriteCallOpen re-encodes a call.open without caller-supplied Router-owned
+// metadata and, for t or tokenPrincipal, with the Router's identity metadata
+// (and target instance for tunnels). Every other field, known or not, is kept.
+func rewriteCallOpen(f frame, t *tunnel, tokenPrincipal string) (frame, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(f.raw, &fields); err != nil {
 		return f, err
@@ -592,13 +858,15 @@ func rewriteCallOpen(f frame, t *tunnel) (frame, error) {
 		metadata = map[string]string{}
 	}
 	for key := range metadata {
-		if reservedTunnelKey(key) {
+		if reservedRouterMetaKey(key) {
 			delete(metadata, key)
 		}
 	}
 	if t != nil {
 		metadata[tunnelIDKey], metadata[tunnelPrincipalKey] = t.id, t.principal
 		fields["instance_id"], _ = json.Marshal(t.instanceID)
+	} else if tokenPrincipal != "" {
+		metadata[tokenPrincipalKey] = tokenPrincipal
 	}
 	if len(metadata) == 0 {
 		delete(fields, "metadata")
@@ -645,7 +913,7 @@ func seesInstance(u *User, instanceID string) bool {
 func (r *Router) tunnelSnapshot() []TunnelInfo {
 	out := make([]TunnelInfo, 0, len(r.tunnels))
 	for _, t := range r.tunnels {
-		out = append(out, t.info())
+		out = append(out, t.info(r))
 	}
 	slices.SortFunc(out, func(a, b TunnelInfo) int { return strings.Compare(a.TunnelID, b.TunnelID) })
 	return out

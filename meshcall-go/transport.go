@@ -39,6 +39,8 @@ type conn struct {
 	maxFrame int
 	// closedBy is the error a Router close status stood for (closeError).
 	closedBy atomic.Pointer[Error]
+	// e2e is the connection's end-to-end session, set by the handshake.
+	e2e *e2eSession
 }
 
 // lost is the error calls on c fail with once it is gone: what the Router's
@@ -48,6 +50,16 @@ func (c *conn) lost() *Error {
 		return e
 	}
 	return &Error{Code: CodeUnavailable, Message: "Connection was lost", Retryable: true}
+}
+
+// lostAfterSend is lost for a send that failed: the read loop is about to learn
+// why the connection went (a 4401 reason), so give it a moment to say.
+func (c *conn) lostAfterSend() *Error {
+	select {
+	case <-c.closed:
+	case <-time.After(time.Second):
+	}
+	return c.lost()
 }
 
 // errFrameTooLarge marks a frame send refused: the peer would close the

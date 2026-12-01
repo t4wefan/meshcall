@@ -67,6 +67,27 @@ class IssuedToken(BaseModel):
     token_id: str
     expires_at_unix_ms: int
     scopes: list[RouterScope]
+    principal: str | None = None
+
+
+class RenewedToken(BaseModel):
+    """``renew_token``'s answer: the same token, with its new expiry."""
+
+    token_id: str
+    expires_at_unix_ms: int
+
+
+class TokenInfo(BaseModel):
+    """An outstanding temporary token as its issuer sees it (never the secret)."""
+
+    token_id: str
+    issuer: str
+    principal: str | None = None
+    instance_ids: list[str] = Field(default_factory=list)
+    expires_at_unix_ms: int
+    #: Past its expiry: it admits no new connection, but these stay up.
+    expired: bool = False
+    connections: int = 0
 
 
 class RouterIdentity(BaseModel):
@@ -77,6 +98,8 @@ class RouterIdentity(BaseModel):
     expires_at_unix_ms: int | None
     #: The instance ids this identity may register under, when bound.
     instance_ids: list[str] | None = None
+    #: The issuer-chosen principal of a temporary token, when set.
+    principal: str | None = None
     #: The tunnel this connection belongs to, on a tunnel connection.
     tunnel: TunnelInfo | None = None
 
@@ -121,12 +144,23 @@ class _Empty(BaseModel):
 
 
 class _IssueRequest(BaseModel):
-    ttl_seconds: int = Field(ge=1, le=3600)
+    # The Router bounds it (--token-max-ttl; invalid_argument with the limit).
+    ttl_seconds: int
     scopes: list[RouterScope]
+    principal: str | None = None
 
 
 class _RevokeRequest(BaseModel):
     token_id: str
+
+
+class _RenewRequest(BaseModel):
+    token_id: str
+    ttl_seconds: int
+
+
+class _ListTokensResult(BaseModel):
+    tokens: list[TokenInfo]
 
 
 class _RevokeResult(BaseModel):
@@ -157,7 +191,11 @@ class RouterAuthClient(ClientBase):
         return await self.call_unary(AUTH_SERVICE, "whoami", _Empty(), RouterIdentity)
 
     async def issue_token(
-        self, scopes: list[RouterScope], ttl_seconds: int = 900
+        self,
+        scopes: list[RouterScope],
+        ttl_seconds: int = 900,
+        *,
+        principal: str | None = None,
     ) -> IssuedToken:
         normalized = [
             scope.model_copy(
@@ -165,10 +203,17 @@ class RouterAuthClient(ClientBase):
             )
             for scope in scopes
         ]
+        request = (
+            _IssueRequest(
+                ttl_seconds=ttl_seconds, scopes=normalized, principal=principal
+            )
+            if principal is not None
+            else _IssueRequest(ttl_seconds=ttl_seconds, scopes=normalized)
+        )
         return await self.call_unary(
             AUTH_SERVICE,
             "issue_token",
-            _IssueRequest(ttl_seconds=ttl_seconds, scopes=normalized),
+            request,
             IssuedToken,
         )
 
@@ -180,3 +225,17 @@ class RouterAuthClient(ClientBase):
             _RevokeResult,
         )
         return result.revoked
+
+    async def renew_token(self, token_id: str, *, ttl_seconds: int) -> RenewedToken:
+        return await self.call_unary(
+            AUTH_SERVICE,
+            "renew_token",
+            _RenewRequest(token_id=token_id, ttl_seconds=ttl_seconds),
+            RenewedToken,
+        )
+
+    async def list_tokens(self) -> list[TokenInfo]:
+        result = await self.call_unary(
+            AUTH_SERVICE, "list_tokens", _Empty(), _ListTokensResult
+        )
+        return result.tokens

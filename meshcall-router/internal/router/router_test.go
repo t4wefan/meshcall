@@ -3,8 +3,11 @@ package router
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -278,14 +281,85 @@ func TestAccountAndTokenScopesExpiryRevocation(t *testing.T) {
 	if got := receive(t, worker); got.Kind != "call.cancel" || got.CallID != "active" {
 		t.Fatal("revoked call leaked")
 	}
+	// Expiry bounds new connections only: a live one keeps calling after it.
 	short := issue(1, scope)
 	shortConn := dial(t, r, "Bearer "+short.Token)
 	hello(t, shortConn, "client", "short")
-	if _, _, err := shortConn.Read(ctx); err == nil {
-		t.Fatal("expired connection survived")
+	time.Sleep(1200 * time.Millisecond)
+	send(t, shortConn, frame{Kind: "call.open", CallID: "after-expiry", Service: testService, Method: "echo", Payload: json.RawMessage("{}")})
+	if got := receive(t, worker); got.CallID != "after-expiry" {
+		t.Fatalf("a call after expiry on a live connection: %+v", got)
 	}
-	if auth.valid(auth.tokens[short.TokenID]) {
-		t.Fatal("expired token still valid")
+	send(t, worker, frame{Kind: "call.result", CallID: "after-expiry", Payload: json.RawMessage("{}")})
+	if got := receive(t, shortConn); got.Kind != "call.result" {
+		t.Fatalf("result after expiry: %+v", got)
+	}
+	if auth.admits(auth.tokens[short.TokenID]) || !auth.live(auth.tokens[short.TokenID]) {
+		t.Fatal("an expired token admits new connections, or no longer keeps its live one")
+	}
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	refused, response, err := websocket.Dial(dialCtx, fmt.Sprintf("ws://127.0.0.1:%d", r.Ready().Port),
+		&websocket.DialOptions{HTTPHeader: http.Header{"Authorization": []string{"Bearer " + short.Token}}})
+	dialCancel()
+	if refused != nil {
+		_ = refused.CloseNow()
+	}
+	if err == nil || response == nil || response.StatusCode != 401 {
+		t.Fatal("a new connection with an expired token was accepted")
+	}
+	// The issuer sees the expired token holding its connection, and renewing
+	// an expired token is refused.
+	listed := rpc(issuer, "list_tokens", map[string]any{})
+	if !strings.Contains(string(listed.Payload), `"token_id":"`+short.TokenID+`"`) || !strings.Contains(string(listed.Payload), `"expired":true,"connections":1`) ||
+		strings.Contains(string(listed.Payload), short.Token) {
+		t.Fatalf("list_tokens: %s", listed.Payload)
+	}
+	if got := rpc(issuer, "renew_token", map[string]any{"token_id": short.TokenID, "ttl_seconds": 60}); got.Error == nil || !strings.Contains(string(got.Error.Details), "token_expired") {
+		t.Fatalf("renewing an expired token: %+v", got.Error)
+	}
+	// Revocation ends it at once, past expiry too.
+	if got := rpc(issuer, "revoke_token", map[string]any{"token_id": short.TokenID}); string(got.Payload) != `{"revoked":true}` {
+		t.Fatalf("revoking an expired token with a live connection: %s", got.Payload)
+	}
+	var closed websocket.CloseError
+	if _, _, err := shortConn.Read(ctx); !errors.As(err, &closed) || closed.Code != StatusUnauthenticated || closed.Reason != "token_revoked" {
+		t.Fatalf("a revoked connection past expiry: %v, want a close with 4401 token_revoked", err)
+	}
+	if digest := sha256.Sum256([]byte(short.Token)); !strings.HasPrefix(short.TokenID, "tok_") || strings.Contains(short.TokenID, hex.EncodeToString(digest[:])) {
+		t.Fatalf("the token id %q must be independent of the secret", short.TokenID)
+	}
+
+	// Renewal moves expiry; only the issuer renews; the TTL is bounded.
+	renewable := issue(1, scope)
+	if got := rpc(reader, "renew_token", map[string]any{"token_id": renewable.TokenID, "ttl_seconds": 60}); got.Error == nil {
+		t.Fatal("another account renewed a token")
+	}
+	got := rpc(issuer, "renew_token", map[string]any{"token_id": renewable.TokenID, "ttl_seconds": 60})
+	var renewed struct {
+		ExpiresUnixMS int64 `json:"expires_at_unix_ms"`
+	}
+	if got.Error != nil || json.Unmarshal(got.Payload, &renewed) != nil || renewed.ExpiresUnixMS < time.Now().Add(59*time.Second).UnixMilli() {
+		t.Fatalf("renew_token: %+v %s", got.Error, got.Payload)
+	}
+	time.Sleep(1200 * time.Millisecond)
+	later := dial(t, r, "Bearer "+renewable.Token) // past the old expiry, same secret
+	hello(t, later, "client", "renewed")
+	if got := rpc(issuer, "issue_token", IssueTokenRequest{TTLSeconds: 31 * 24 * 3600, Scopes: scope}); got.Error == nil ||
+		got.Error.Code != "invalid_argument" || !strings.Contains(string(got.Error.Details), `"max_ttl_seconds":2592000`) {
+		t.Fatalf("a TTL above the maximum: %+v", got.Error)
+	}
+	for method, payload := range map[string]any{
+		"issue_token": map[string]any{"ttl_seconds": 0, "scopes": scope},
+		"renew_token": map[string]any{"token_id": renewable.TokenID, "ttl_seconds": 0},
+	} {
+		got := rpc(issuer, method, payload)
+		if got.Error == nil || got.Error.Code != "invalid_argument" || !strings.Contains(string(got.Error.Details), `"reason":"ttl_invalid"`) ||
+			strings.Contains(string(got.Error.Details), "max_ttl_seconds") {
+			t.Fatalf("%s with ttl_seconds 0: %+v", method, got.Error)
+		}
+	}
+	if long := issue(7*24*3600, scope); long.ExpiresUnixMS < time.Now().Add(6*24*time.Hour).UnixMilli() {
+		t.Fatalf("a week-long token: %+v", long)
 	}
 }
 
@@ -1150,5 +1224,171 @@ func TestDisabledBalanceNeedsExactlyOneInstance(t *testing.T) {
 	send(t, client, frame{Kind: "call.open", CallID: "c2", Service: testService, Method: "only", Payload: json.RawMessage(`{}`)})
 	if got := receive(t, a); got.CallID != "c2" {
 		t.Fatalf("one instance: %+v", got)
+	}
+}
+
+func TestTokenPrincipalMetadataAndDedup(t *testing.T) {
+	hash, err := HashPassword("test-only-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	authJSON, _ := json.Marshal(map[string]any{"users": []map[string]any{{
+		"username": "issuer", "password_hash": hash,
+		"roles": []string{"client", "server"}, "register": []string{"*"}, "call": []string{"*"},
+	}}})
+	auth, err := ParseAuth(authJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := runningRouter(t, auth)
+	worker := dial(t, r, basicHeader("issuer", "test-only-password"))
+	registerPeer(t, worker, "worker")
+	issuer := dial(t, r, basicHeader("issuer", "test-only-password"))
+	hello(t, issuer, "client", "issuer")
+	rpc := func(conn *websocket.Conn, callID, method string, payload any) frame {
+		data, _ := json.Marshal(payload)
+		send(t, conn, frame{Kind: "call.open", CallID: callID, Service: AuthService, Method: method, Payload: data})
+		return receive(t, conn)
+	}
+
+	// Overlong principal is rejected.
+	tooLong := rpc(issuer, "m0", "issue_token", IssueTokenRequest{
+		TTLSeconds: 60, Scopes: []Scope{{Service: testService, Methods: []string{"echo"}}},
+		Principal: strings.Repeat("x", maxPrincipal+1),
+	})
+	if tooLong.Error == nil || tooLong.Error.Code != "invalid_argument" {
+		t.Fatalf("overlong principal: %+v", tooLong)
+	}
+
+	issueWith := func(id, principal string) IssueTokenResult {
+		t.Helper()
+		resp := rpc(issuer, id, "issue_token", IssueTokenRequest{
+			TTLSeconds: 60, Scopes: []Scope{{Service: testService, Methods: []string{"echo"}}}, Principal: principal,
+		})
+		if resp.Error != nil {
+			t.Fatalf("issue_token(%q): %+v", principal, resp.Error)
+		}
+		var out IssueTokenResult
+		if err := json.Unmarshal(resp.Payload, &out); err != nil {
+			t.Fatal(err)
+		}
+		if out.Principal != principal {
+			t.Fatalf("issue_token principal = %q, want %q", out.Principal, principal)
+		}
+		return out
+	}
+
+	alice := issueWith("m1", "user:alice")
+	bob := issueWith("m2", "user:bob")
+	plain := issueWith("m3", "")
+
+	// list_tokens reports principal.
+	listed := rpc(issuer, "m4", "list_tokens", map[string]any{})
+	var listResp struct {
+		Tokens []TokenInfo `json:"tokens"`
+	}
+	if err := json.Unmarshal(listed.Payload, &listResp); err != nil {
+		t.Fatal(err)
+	}
+	principals := map[string]string{}
+	for _, tok := range listResp.Tokens {
+		principals[tok.TokenID] = tok.Principal
+	}
+	if principals[alice.TokenID] != "user:alice" || principals[bob.TokenID] != "user:bob" || principals[plain.TokenID] != "" {
+		t.Fatalf("list_tokens principals: %+v", principals)
+	}
+
+	// whoami reports principal on the token connection.
+	aliceConn := dial(t, r, "Bearer "+alice.Token)
+	hello(t, aliceConn, "client", "alice")
+	var who struct {
+		Principal string `json:"principal"`
+	}
+	if err := json.Unmarshal(rpc(aliceConn, "w1", "whoami", map[string]any{}).Payload, &who); err != nil || who.Principal != "user:alice" {
+		t.Fatalf("whoami principal = %q err=%v", who.Principal, err)
+	}
+
+	// WS call: Router strips caller-forged meshcall-token-* (mixed case) and sets meshcall-token-principal.
+	forgedMeta, _ := json.Marshal(map[string]string{
+		"meshcall-token-principal": "user:mallory",
+		"MeshCall-Token-Principal": "user:mallory2",
+		"meshcall-token-extra":     "bad",
+		"keep":                     "yes",
+	})
+	send(t, aliceConn, frame{Kind: "call.open", CallID: "c-alice", Service: testService, Method: "echo",
+		Payload: json.RawMessage(`{}`), Metadata: forgedMeta})
+	got := receive(t, worker)
+	var meta map[string]string
+	if err := json.Unmarshal(got.Metadata, &meta); err != nil {
+		t.Fatalf("metadata: %v %s", err, string(got.Metadata))
+	}
+	if meta[tokenPrincipalKey] != "user:alice" || meta["keep"] != "yes" || len(meta) != 2 {
+		t.Fatalf("alice metadata = %+v", meta)
+	}
+	send(t, worker, frame{Kind: "call.result", CallID: "c-alice", Payload: json.RawMessage(`{"who":"alice"}`)})
+	receive(t, aliceConn)
+
+	// Ordinary account and principal-less token cannot forge meshcall-token-*.
+	send(t, issuer, frame{Kind: "call.open", CallID: "c-issuer", Service: testService, Method: "echo",
+		Payload: json.RawMessage(`{}`), Metadata: forgedMeta})
+	got = receive(t, worker)
+	meta = nil
+	if err := json.Unmarshal(got.Metadata, &meta); err != nil {
+		t.Fatalf("issuer metadata: %v", err)
+	}
+	if len(meta) != 1 || meta["keep"] != "yes" {
+		t.Fatalf("issuer forged metadata survived: %+v", meta)
+	}
+	send(t, worker, frame{Kind: "call.result", CallID: "c-issuer", Payload: json.RawMessage(`{}`)})
+	receive(t, issuer)
+
+	// HTTP /v1/call/... injects meshcall-token-principal and strips forged headers.
+	httpDone := make(chan string, 1)
+	go func() {
+		req, _ := http.NewRequest("POST", fmt.Sprintf("http://127.0.0.1:%d/v1/call/%s/echo", r.Ready().Port, testService), strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer "+alice.Token)
+		req.Header.Set("MeshCall-Meta-meshcall-token-principal", "user:evil")
+		req.Header.Set("MeshCall-Meta-keep", "http")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			httpDone <- "err:" + err.Error()
+			return
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		httpDone <- string(body)
+	}()
+	got = receive(t, worker)
+	meta = nil
+	if err := json.Unmarshal(got.Metadata, &meta); err != nil {
+		t.Fatalf("http metadata: %v", err)
+	}
+	if meta[tokenPrincipalKey] != "user:alice" || meta["keep"] != "http" || len(meta) != 2 {
+		t.Fatalf("http alice metadata = %+v", meta)
+	}
+	send(t, worker, frame{Kind: "call.result", CallID: got.CallID, Payload: json.RawMessage(`{"ok":true}`)})
+	if body := <-httpDone; !strings.Contains(body, `"ok":true`) {
+		t.Fatalf("http response: %s", body)
+	}
+
+	// Dedup isolation: same idempotency_key from user:alice and user:bob never share results.
+	bobConn := dial(t, r, "Bearer "+bob.Token)
+	hello(t, bobConn, "client", "bob")
+	send(t, aliceConn, frame{Kind: "call.open", CallID: "d-alice", Service: testService, Method: "echo",
+		Idempotency: "same-key", Payload: json.RawMessage(`{}`)})
+	got = receive(t, worker)
+	send(t, worker, frame{Kind: "call.result", CallID: got.CallID, Payload: json.RawMessage(`{"who":"alice"}`)})
+	if res := receive(t, aliceConn); string(res.Payload) != `{"who":"alice"}` {
+		t.Fatalf("alice dedup result: %s", res.Payload)
+	}
+	send(t, bobConn, frame{Kind: "call.open", CallID: "d-bob", Service: testService, Method: "echo",
+		Idempotency: "same-key", Payload: json.RawMessage(`{}`)})
+	got = receive(t, worker)
+	if got.CallID != "d-bob" {
+		t.Fatalf("bob did not get a distinct call: %+v", got)
+	}
+	send(t, worker, frame{Kind: "call.result", CallID: got.CallID, Payload: json.RawMessage(`{"who":"bob"}`)})
+	if res := receive(t, bobConn); string(res.Payload) != `{"who":"bob"}` {
+		t.Fatalf("bob dedup result: %s", res.Payload)
 	}
 }

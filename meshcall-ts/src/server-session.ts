@@ -1,5 +1,8 @@
+import { randomUUID } from "node:crypto";
+import { ROUTER_SERVICE_PREFIX, SealedCall } from "./e2e.js";
 import {
-  CallCancelledError, DeadlineExceededError, ErrorCode, InvalidArgumentError, MeshCallError, ProtocolError, UnavailableError,
+  CallCancelledError, DeadlineExceededError, ErrorCode, InvalidArgumentError, MeshCallError, PermissionDeniedError,
+  ProtocolError, UnauthenticatedError, UnavailableError,
 } from "./errors.js";
 import { AsyncQueue, CreditWindow, INITIAL_STREAM_CREDIT } from "./flow.js";
 import type { Liveness } from "./liveness.js";
@@ -11,6 +14,7 @@ import type {
 import type { DuplexChannel, RpcContext, ServerCallNext, ServerInterceptor, ServiceMethod } from "./service.js";
 import { isFrameTooLarge, type FrameWriter } from "./transport.js";
 import { TUNNEL_HOST_SERVICE, type TunnelHost } from "./tunnel.js";
+import { TOKEN_PRINCIPAL_KEY } from "./router-auth.js";
 import { InvalidOutputError, validatePayload, type MethodValidators } from "./validation.js";
 
 export interface RuntimeMethod {
@@ -28,6 +32,11 @@ export interface SessionOptions {
   /** This instance's id and the services whose calls must name it. */
   instanceId: string;
   targeted: ReadonlySet<string>;
+  /**
+   * Services served only inside end-to-end sessions whose client
+   * authenticated itself (IK or a confirmed IKpsk2), on every connection.
+   */
+  requirePeer?: ReadonlySet<string>;
   /** Server-wide in-flight count and cap, for local max_inflight enforcement. */
   inflight?: () => number;
   maxInflight?: number;
@@ -40,9 +49,15 @@ export interface SessionOptions {
 
 export class ServerSession {
   private readonly calls = new Map<string, ServerCall>();
+  private readonly routerCalls = new Map<string, {
+    resolve: (frame: Frame) => void;
+    reject: (error: unknown) => void;
+  }>();
   private closed = false;
   private drainAcked: (() => void) | undefined;
   private readonly drainAck = new Promise<void>((resolve) => { this.drainAcked = resolve; });
+  /** Opening sealed frames is async: call frames queue here to keep their order. */
+  private inbound: Promise<void> = Promise.resolve();
 
   public constructor(
     private readonly services: RuntimeServices,
@@ -53,6 +68,66 @@ export class ServerSession {
 
   public handle(frame: Frame): void {
     if (this.closed) return;
+    if (this.options.tunnels?.e2e === true && "call_id" in frame) {
+      this.inbound = this.inbound
+        .then(() => this.unseal(frame))
+        .then((opened) => { if (opened !== undefined && !this.closed) this.dispatch(opened.frame, opened.sealed); })
+        .catch(() => undefined);
+      return;
+    }
+    this.dispatch(frame);
+  }
+
+  /**
+   * Open an end-to-end sealed frame; `undefined` once it has been answered.
+   * On a sealed tunnel a plain call is refused here too, whatever the Router
+   * let through.
+   */
+  private async unseal(frame: Frame): Promise<{ frame: Frame; sealed?: SealedCall } | undefined> {
+    const tunnels = this.options.tunnels;
+    if (tunnels === undefined) return { frame };
+    if (frame.kind === "stream.item") {
+      const call = this.calls.get(frame.call_id);
+      if (call?.sealed === undefined) return { frame };
+      try {
+        return { frame: await call.sealed.open(frame) };
+      } catch (error) {
+        void call.fail(frameRejected(error));
+        return undefined;
+      }
+    }
+    if (frame.kind !== "call.open" || frame.service === TUNNEL_HOST_SERVICE) return { frame };
+    const tunnel = tunnels.lookup(frame.metadata);
+    if (frame.e2e_session == null || frame.e2e_session === "") {
+      if (tunnel?.sealed !== true) return { frame };
+      this.refuse(frame.call_id, new PermissionDeniedError("This tunnel carries end-to-end sealed calls only", {
+        details: { source: "server", reason: "tunnel_e2e_required" },
+      }));
+      return undefined;
+    }
+    const session = tunnel === null ? undefined : tunnels.sessions.find(tunnel.id, frame.e2e_session);
+    if (session === undefined) {
+      this.refuse(frame.call_id, unknownSession());
+      return undefined;
+    }
+    const sealed = new SealedCall(session, frame.service, frame.method);
+    try {
+      return { frame: await sealed.open(frame), sealed };
+    } catch (error) {
+      // The session is good; this frame was changed on the way.
+      this.refuse(frame.call_id, frameRejected(error));
+      return undefined;
+    }
+  }
+
+  private refuse(callId: string, error: MeshCallError): void {
+    void this.writer.send({
+      kind: "call.error", call_id: callId,
+      error: { code: error.code, message: error.message, retryable: error.retryable, details: error.details },
+    }).catch(() => undefined);
+  }
+
+  private dispatch(frame: Frame, sealed?: SealedCall): void {
     if (this.liveness?.observe(frame) === true) return;
     if (frame.kind === "ping") {
       void this.writer.send({ kind: "pong", nonce: frame.nonce }).catch(() => this.close());
@@ -63,18 +138,35 @@ export class ServerSession {
       this.drainAcked?.();
       return;
     }
+    if (frame.kind === "call.result" || frame.kind === "call.error") {
+      const pending = this.routerCalls.get(frame.call_id);
+      if (pending !== undefined) {
+        this.routerCalls.delete(frame.call_id);
+        pending.resolve(frame);
+      }
+      return;
+    }
     if (frame.kind === "call.open" && frame.service === TUNNEL_HOST_SERVICE && this.options.tunnels !== undefined) {
       // The Router's own calls: answered by the runtime, outside max_inflight and the access log.
       const tunnels = this.options.tunnels;
-      void tunnels.handle(frame.method, frame.payload).then(
+      void tunnels.handle(frame.method, frame.payload, frame.metadata).then(
         (payload) => this.writer.send({ kind: "call.result", call_id: frame.call_id, payload }),
         (error: unknown) => {
+          if (error instanceof MeshCallError) {
+            this.refuse(frame.call_id, error);
+            return;
+          }
           safelyLog(() => this.options.logger.warning("Tunnel " + frame.method + " failed: " + String(error)));
           return this.writer.send({
             kind: "call.error", call_id: frame.call_id, error: { code: "internal", message: "Tunnel request failed" },
           });
         },
       ).catch(() => undefined);
+      return;
+    }
+    if (frame.kind === "call.open" && frame.e2e_session != null && frame.e2e_session !== "" && sealed === undefined) {
+      // Sealed for a session this instance never made (it holds no E2E key).
+      this.refuse(frame.call_id, unknownSession());
       return;
     }
     if (frame.kind === "call.open") {
@@ -100,14 +192,16 @@ export class ServerSession {
         void this.writer.send({
           kind: "call.error", call_id: frame.call_id,
           error: { code: "method_not_found", message: "Unknown method " + frame.service + "." + frame.method },
-        }).catch(() => undefined).finally(() =>
-          this.logAccess(frame, "method_not_found", started, this.options.logger),
-        );
+        }).catch(() => undefined).finally(() => {
+          if (!frame.service.startsWith(ROUTER_SERVICE_PREFIX)) {
+            this.logAccess(frame, "method_not_found", started, this.options.logger);
+          }
+        });
         return;
       }
       // Targeting, applied the same way the Router does (protocol.md →
       // Targeted calls), so direct and routed services behave alike.
-      const rejection = this.openError(frame, method);
+      const rejection = this.openError(frame, method, sealed);
       if (rejection !== undefined) {
         const started = performance.now();
         void this.writer.send({
@@ -116,7 +210,7 @@ export class ServerSession {
         }).catch(() => undefined).finally(() => this.logAccess(frame, rejection.code, started, this.options.logger));
         return;
       }
-      const call = new ServerCall(this, frame, method);
+      const call = new ServerCall(this, frame, method, sealed);
       this.calls.set(frame.call_id, call);
       call.start();
       return;
@@ -141,7 +235,14 @@ export class ServerSession {
     }
   }
 
-  private openError(frame: CallOpenFrame, method: RuntimeMethod): MeshCallError | undefined {
+  private openError(frame: CallOpenFrame, method: RuntimeMethod, sealed: SealedCall | undefined): MeshCallError | undefined {
+    if (this.options.requirePeer?.has(frame.service) === true && (sealed === undefined || sealed.session.peerKey === null)) {
+      // Checked here, whatever the Router allowed: not through a plain
+      // tunnel, an NK session or without a tunnel at all.
+      return new PermissionDeniedError(frame.service + " serves authenticated end-to-end clients only", {
+        details: { source: "server", reason: "e2e_peer_required" },
+      });
+    }
     const instance = frame.instance_id ?? undefined;
     if (instance !== undefined && instance !== this.options.instanceId) {
       return new UnavailableError("Instance " + instance + " is not this server (" + this.options.instanceId + ")", {
@@ -188,10 +289,36 @@ export class ServerSession {
     }).catch(() => undefined);
   }
 
+  public callRouter(service: string, method: string, payload: unknown, timeoutMs = 5_000): Promise<Frame> {
+    if (this.closed) {
+      return Promise.reject(new UnavailableError("Server session is closed"));
+    }
+    const callId = randomUUID().replaceAll("-", "");
+    return new Promise<Frame>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.routerCalls.delete(callId);
+        reject(new DeadlineExceededError("Endpoints request timed out"));
+      }, timeoutMs);
+      timer.unref?.();
+      this.routerCalls.set(callId, {
+        resolve: (frame) => { clearTimeout(timer); resolve(frame); },
+        reject: (err) => { clearTimeout(timer); reject(err); },
+      });
+      void this.writer.send({ kind: "call.open", call_id: callId, service, method, payload, timeout_ms: timeoutMs }).catch((err) => {
+        clearTimeout(timer);
+        this.routerCalls.delete(callId);
+        reject(err);
+      });
+    });
+  }
+
   public close(): void {
     if (this.closed) return;
     this.closed = true;
     this.liveness?.stop();
+    const closedErr = new UnavailableError("Server session is closed");
+    for (const pending of this.routerCalls.values()) pending.reject(closedErr);
+    this.routerCalls.clear();
     for (const call of [...this.calls.values()]) call.disconnect();
     this.writer.close();
   }
@@ -203,6 +330,18 @@ export class ServerSession {
       + " duration_ms=" + (performance.now() - started).toFixed(2) + " call_id=" + frame.call_id,
     ));
   }
+}
+
+function frameRejected(error: unknown): UnauthenticatedError {
+  return new UnauthenticatedError("Sealed frame rejected: " + (error as Error).message, {
+    details: { source: "server", reason: "e2e_frame_rejected" },
+  });
+}
+
+function unknownSession(): UnauthenticatedError {
+  return new UnauthenticatedError("Unknown end-to-end session; handshake again", {
+    details: { source: "server", reason: "e2e_session_unknown" },
+  });
 }
 
 class ServerCall {
@@ -224,17 +363,22 @@ class ServerCall {
   private inputSequence = 0;
   private outputSequence = 0;
   private output: AsyncIterator<unknown> | undefined;
+  /** Sealing is async: a sealed call's frames leave in this order. */
+  private outbound: Promise<void> = Promise.resolve();
 
   public constructor(
     private readonly session: ServerSession,
     public readonly frame: CallOpenFrame,
     private readonly method: RuntimeMethod,
+    /** Set for an end-to-end sealed call. */
+    public readonly sealed?: SealedCall,
   ) {
     // The budget is relative and measured from when this peer saw call.open.
     const deadlineMs = frame.timeout_ms === undefined || frame.timeout_ms === null
       ? null : this.started + frame.timeout_ms;
     this.idleTimeoutMs = frame.idle_timeout_ms ?? null;
     const trailers = this.trailers;
+    const tunnel = session.options.tunnels?.lookup(frame.metadata) ?? null;
     this.context = {
       signal: this.controller.signal,
       deadlineMs,
@@ -245,7 +389,14 @@ class ServerCall {
       metadata: Object.freeze({ ...(frame.metadata ?? {}) }),
       idempotencyKey: frame.idempotency_key ?? null,
       instanceId: session.options.instanceId,
-      tunnel: session.options.tunnels?.lookup(frame.metadata) ?? null,
+      tunnel,
+      e2e: sealed === undefined || tunnel === null ? null : {
+        protocol: sealed.session.protocol, session: sealed.session.id,
+        peerKey: sealed.session.peerKey, pairingId: sealed.session.pairingId, tunnel,
+      },
+      tokenPrincipal: session.options.tunnels !== undefined
+        ? (frame.metadata?.[TOKEN_PRINCIPAL_KEY] ?? null)
+        : null,
       setTrailer(key: string, value: string): void {
         if (key === "" || isReservedKey(key)) throw new RangeError("trailer key " + JSON.stringify(key) + " is empty or reserved (\"meshcall-\")");
         if (typeof value !== "string") throw new TypeError("trailer value for " + JSON.stringify(key) + " must be a string");
@@ -418,7 +569,7 @@ class ServerCall {
   /** Grant the client its first input credit and start the input idle clock. */
   private async openInput(): Promise<void> {
     this.inputAllowance = INITIAL_STREAM_CREDIT;
-    await this.session.writer.send({
+    await this.send({
       kind: "stream.window", call_id: this.frame.call_id,
       direction: "client", credit: INITIAL_STREAM_CREDIT,
     });
@@ -431,7 +582,7 @@ class ServerCall {
     await this.credit.acquire();
     if (this.terminal) return false;
     try {
-      await this.session.writer.send({
+      await this.send({
         kind: "stream.item", call_id: this.frame.call_id, direction: "server",
         sequence: this.outputSequence, payload,
       });
@@ -447,9 +598,17 @@ class ServerCall {
   private async closeOutput(): Promise<void> {
     if (this.outputClosed || this.terminal) return;
     this.outputClosed = true;
-    await this.session.writer.send({
+    await this.send({
       kind: "stream.end", call_id: this.frame.call_id, direction: "server",
     });
+  }
+
+  private send(frame: Frame): Promise<void> {
+    const sealed = this.sealed;
+    if (sealed === undefined) return this.session.writer.send(frame);
+    const run = this.outbound.then(async () => this.session.writer.send(await sealed.seal(frame)));
+    this.outbound = run.catch(() => undefined);
+    return run;
   }
 
   private serialized(operation: () => Promise<void>): Promise<void> {
@@ -481,7 +640,7 @@ class ServerCall {
       if (next.done === true || this.terminal) return;
       if (!this.inputClosed) {
         this.inputAllowance += 1;
-        await this.session.writer.send({
+        await this.send({
           kind: "stream.window", call_id: this.frame.call_id, direction: "client", credit: 1,
         });
       }
@@ -504,14 +663,14 @@ class ServerCall {
   private async finish(frame: Frame, status: string): Promise<void> {
     if (!this.cleanup()) return;
     try {
-      await this.session.writer.send(frame);
+      await this.send(frame);
     } catch (error) {
       if (!isFrameTooLarge(error)) {
         this.session.close();
       } else {
         safelyLog(() => this.context.logger.error("Terminal frame over the size limit: %s", error.message));
         status = error.code;
-        await this.session.writer.send({
+        await this.send({
           kind: "call.error", call_id: this.frame.call_id,
           error: { code: error.code, message: error.message, retryable: false, details: error.details },
         }).catch(() => this.session.close());

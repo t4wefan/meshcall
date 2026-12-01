@@ -25,8 +25,11 @@ import type { Metadata } from "./protocol.js";
 import { mergeCallOptions, type MeshCallRpc, type RpcDuplex, type RpcStream } from "./rpc.js";
 // Types only: importing router-auth's values would pull contract.ts (and Node's
 // crypto/fs/path) into browser bundles.
-import type { IssuedToken, RegistryService, RouterIdentity, RouterScope } from "./router-auth.js";
+import type {
+  IssuedToken, RegistryService, RenewedToken, RouterIdentity, RouterScope, TokenInfo,
+} from "./router-auth.js";
 import { checkTunnelCredential, normalizeScopeService, TUNNEL_CREDENTIAL_PREFIX, TunnelsClient } from "./tunnel.js";
+import { checkE2EAgreement, checkE2EIdentity, checkE2EKey, type E2EIdentity } from "./e2e.js";
 import { WebSocketTransport } from "./web-socket.js";
 import { checkReceived } from "./validation.js";
 
@@ -36,6 +39,9 @@ export {
   MethodNotFoundError, PermissionDeniedError, ProtocolError, ResourceExhaustedError, UnauthenticatedError,
   UnavailableError, type Violation,
 } from "./errors.js";
+export {
+  e2ePublicKey, generateE2EKey, generateE2EPsk, type E2EIdentity, type E2EKeyPair, type E2EPairing,
+} from "./e2e.js";
 export type { MeshCallRpc, RpcDuplex, RpcStream } from "./rpc.js";
 export {
   TunnelsClient, type OpenedTunnel, type OpenTunnelRequest, type TunnelInfo, type TunnelScope,
@@ -203,6 +209,19 @@ export interface MeshWebOptions {
    * instance. Over `ws(s)://` it is sent in `hello`, never in the URL.
    */
   readonly tunnel?: string;
+  /**
+   * The instance public key the issuer pinned for this tunnel: every call is
+   * then sealed end to end, and the connection fails unless the instance
+   * proves it holds the matching private key. Take it from the issuer, never
+   * from the Router. Needs `tunnel` and a `ws://` or `wss://` Router.
+   */
+  readonly e2eKey?: string;
+  /**
+   * This client's own key and the id of the instance whose key it pinned:
+   * the client then authenticates itself to the instance (Noise IK), pairing
+   * first (IKpsk2) with `pairing`. Never falls back to NK. Needs `e2eKey`.
+   */
+  readonly e2eIdentity?: E2EIdentity;
   /** WebSocket keepalive ping cadence; `null` disables. Default 15 s. */
   readonly pingIntervalMs?: number | null;
   /** Extra headers on every request. */
@@ -216,6 +235,23 @@ export interface MeshWebOptions {
   /** Extra time past `timeoutMs` before failing locally. Defaults to `max(1s, 10%)`. */
   readonly deadlineGraceMs?: number;
   readonly logger?: RpcLogger;
+}
+
+/** A plain-JS typo must not leave the Mesh quietly anonymous; keeping this
+ * table a `Record` makes the compiler insist on every option. */
+const WEB_OPTIONS: Readonly<Record<keyof MeshWebOptions, true>> = {
+  token: true, tunnel: true, e2eKey: true, e2eIdentity: true, pingIntervalMs: true, headers: true, fetch: true,
+  retry: true, reconnect: true, deadlineGraceMs: true, logger: true,
+};
+
+function checkWebOptions(options: MeshWebOptions): void {
+  for (const [key, value] of Object.entries(options)) {
+    if (value === undefined || Object.hasOwn(WEB_OPTIONS, key)) continue;
+    if (key === "credentials") {
+      throw new TypeError("meshcall/web has no credentials option (accounts stay server-side): pass { token } or { tunnel }");
+    }
+    throw new TypeError("Unknown Mesh option " + JSON.stringify(key) + "; meshcall/web takes " + Object.keys(WEB_OPTIONS).join(", "));
+  }
 }
 
 const REGISTRY_SERVICE = "meshcall.router.v1.Registry";
@@ -520,15 +556,24 @@ export class AuthClient {
     return this.rpc.unary(ROUTER_AUTH_SERVICE, "whoami", {}, { idempotent: true, ...options });
   }
 
+  /**
+   * Issue a scoped Bearer token. `ttlSeconds` may reach the Router's maximum
+   * (`--token-max-ttl`, 30 days by default); expiry bounds new connections
+   * only, so one made before it stays up until it closes or is revoked.
+   */
   public issueToken(
-    scopes: ReadonlyArray<RouterScope>, ttlSeconds = 900, options?: CallOptions,
+    scopes: ReadonlyArray<RouterScope>,
+    ttlSeconds = 900,
+    options?: CallOptions & { readonly principal?: string },
   ): Promise<IssuedToken> {
     if (scopes.length === 0) throw new RangeError("issueToken needs at least one scope");
     if (!Number.isSafeInteger(ttlSeconds) || ttlSeconds <= 0) throw new RangeError("ttlSeconds must be a positive integer");
+    const { principal, ...callOptions } = options ?? {};
     return this.rpc.unary(ROUTER_AUTH_SERVICE, "issue_token", {
       scopes: scopes.map((scope) => ({ ...scope, service: normalizeScopeService(scope.service) })),
       ttl_seconds: ttlSeconds,
-    }, options);
+      ...(principal !== undefined ? { principal } : {}),
+    }, callOptions);
   }
 
   public async revokeToken(tokenId: string, options?: CallOptions): Promise<boolean> {
@@ -537,6 +582,26 @@ export class AuthClient {
       ROUTER_AUTH_SERVICE, "revoke_token", { token_id: tokenId }, { idempotent: true, ...options },
     );
     return result.revoked;
+  }
+
+  /**
+   * Move a token you issued to expire `ttlSeconds` from now. The secret,
+   * scopes and instance ids stay, so its holder reconnects nothing. An
+   * expired, revoked or unknown token rejects with `InvalidArgumentError`
+   * (`reason: "token_expired"`): issue a new one.
+   */
+  public renewToken(tokenId: string, ttlSeconds: number, options?: CallOptions): Promise<RenewedToken> {
+    if (tokenId === "") throw new RangeError("tokenId must not be empty");
+    if (!Number.isSafeInteger(ttlSeconds) || ttlSeconds <= 0) throw new RangeError("ttlSeconds must be a positive integer");
+    return this.rpc.unary(ROUTER_AUTH_SERVICE, "renew_token", { token_id: tokenId, ttl_seconds: ttlSeconds }, options);
+  }
+
+  /** Your outstanding tokens (never their secrets), expired ones still holding connections included. */
+  public async listTokens(options?: CallOptions): Promise<TokenInfo[]> {
+    const result = await this.rpc.unary<Record<string, never>, { tokens: TokenInfo[] }>(
+      ROUTER_AUTH_SERVICE, "list_tokens", {}, { idempotent: true, ...options },
+    );
+    return result.tokens ?? [];
   }
 }
 
@@ -563,6 +628,7 @@ export class Mesh implements MeshCallRpc {
         "Mesh requires a Router instance; pass new Router(url) instead of a raw URL or options object",
       );
     }
+    checkWebOptions(options);
     if (options.token !== undefined && options.tunnel !== undefined) {
       throw new TypeError("Specify either token or tunnel on Mesh, not both");
     }
@@ -570,6 +636,25 @@ export class Mesh implements MeshCallRpc {
       throw new TypeError("This is a tunnel credential: pass it as new Mesh(router, { tunnel })");
     }
     const bearer = options.tunnel !== undefined ? checkTunnelCredential(options.tunnel) : options.token;
+    if (options.e2eKey !== undefined || options.tunnel !== undefined) {
+      if (options.e2eKey !== undefined && options.tunnel === undefined) {
+        throw new TypeError("e2eKey seals the calls of a tunnel: pass tunnel too");
+      }
+      // Refused here, before any payload goes towards the Router unsealed.
+      checkE2EAgreement(options.tunnel, options.e2eKey);
+    }
+    if (options.e2eKey !== undefined) {
+      if (router.isHttp) {
+        throw new TypeError("An end-to-end tunnel needs a ws:// or wss:// Router; HTTP calls cannot be sealed");
+      }
+      checkE2EKey(options.e2eKey);
+    }
+    if (options.e2eIdentity !== undefined) {
+      if (options.e2eKey === undefined) {
+        throw new TypeError("e2eIdentity authenticates this client to the instance whose key you pinned: pass e2eKey too");
+      }
+      checkE2EIdentity(options.e2eIdentity);
+    }
     this.router = router;
     if (router.isHttp) {
       this.transport = new HttpTransport(router.url, { ...options, ...(bearer === undefined ? {} : { token: bearer }) });
@@ -584,6 +669,8 @@ export class Mesh implements MeshCallRpc {
         ...(options.deadlineGraceMs === undefined ? {} : { deadlineGraceMs: options.deadlineGraceMs }),
         ...(options.pingIntervalMs === undefined ? {} : { pingIntervalMs: options.pingIntervalMs }),
         ...(options.logger === undefined ? {} : { logger: options.logger }),
+        ...(options.e2eKey === undefined ? {} : { e2eKey: options.e2eKey }),
+        ...(options.e2eIdentity === undefined ? {} : { e2eIdentity: options.e2eIdentity }),
       });
     }
     this.registry = new RegistryClient(this);

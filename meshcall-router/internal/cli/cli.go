@@ -20,6 +20,7 @@ import (
 const (
 	registryService = "meshcall.router.v1.Registry"
 	tunnelService   = "meshcall.router.v1.TunnelService"
+	authService     = "meshcall.router.v1.AuthService"
 )
 
 // Options shared by every command.
@@ -114,7 +115,58 @@ func Inspect(ctx context.Context, opts Options, service string) (map[string]any,
 			result["tunnels"] = tunnels
 		}
 	}
+	// The caller's own temporary tokens, never their secrets, expired ones
+	// still holding connections included.
+	if f, err := conn.Unary(authService, "list_tokens", map[string]any{}, nil); err == nil && f["kind"] == "call.result" {
+		if tokens := asList(asMap(f["payload"])["tokens"]); len(tokens) > 0 {
+			result["tokens"] = tokens
+		}
+	}
 	return result, nil
+}
+
+// formatSeconds renders a JSON number of seconds as a duration: 720h, 90s.
+func formatSeconds(v any) string {
+	n, ok := v.(float64)
+	if !ok {
+		return fmt.Sprint(v)
+	}
+	s := (time.Duration(n) * time.Second).String() // 720h0m0s
+	if strings.HasSuffix(s, "m0s") {
+		s = strings.TrimSuffix(s, "0s")
+	}
+	if strings.HasSuffix(s, "h0m") {
+		s = strings.TrimSuffix(s, "0m")
+	}
+	return s
+}
+
+// RenewToken moves a temporary token's expiry (AuthService/renew_token): the
+// secret stays, so nothing is redelivered and nothing reconnects.
+func RenewToken(ctx context.Context, opts Options, tokenID string, ttl time.Duration) (map[string]any, error) {
+	if ttl < time.Second {
+		return nil, fmt.Errorf("--ttl must be at least 1s (e.g. 720h), got %v", ttl)
+	}
+	conn, err := opts.dial(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	seconds := int64((ttl + time.Second - 1) / time.Second) // tokens expire on whole seconds; round up
+	f, err := conn.Unary(authService, "renew_token", map[string]any{"token_id": tokenID, "ttl_seconds": seconds}, nil)
+	if err != nil {
+		return nil, err
+	}
+	if f["kind"] == "call.error" {
+		hint := ""
+		if _, _, _, details := wire.Error(f); details["reason"] == "token_expired" {
+			hint = "renew before it expires; issue a new token otherwise (`meshcall router inspect` lists yours)"
+		} else if details["reason"] == "ttl_too_long" {
+			hint = "the Router allows at most " + formatSeconds(details["max_ttl_seconds"]) + " (--token-max-ttl)"
+		}
+		return nil, failureOf(f, hint)
+	}
+	return asMap(f["payload"]), nil
 }
 
 func registry(conn *wire.Conn, service string) (map[string]any, error) {
@@ -147,7 +199,9 @@ func registry(conn *wire.Conn, service string) (map[string]any, error) {
 
 // FormatInspect renders a human-readable table for Inspect's result.
 func FormatInspect(result map[string]any, w io.Writer) {
+	defer formatTokens(asList(result["tokens"]), w)
 	defer formatTunnels(asList(result["tunnels"]), w)
+	defer formatCluster(asMap(result["cluster"]), w)
 	services, _ := result["services"].([]any)
 	if services == nil { // describe
 		services = []any{result}
@@ -175,6 +229,9 @@ func FormatInspect(result map[string]any, w io.Writer) {
 			line := fmt.Sprintf("  instance %-20s inflight=%v", inst["id"], number(inst["inflight"]))
 			if m := number(inst["max_inflight"]); m > 0 {
 				line += fmt.Sprintf("/%v", m)
+			}
+			if node, _ := inst["node"].(string); node != "" {
+				line += "  node=" + node
 			}
 			if b, _ := inst["breaker"].(string); b != "" && b != "closed" {
 				line += "  breaker=" + b
@@ -219,6 +276,29 @@ func FormatInspect(result map[string]any, w io.Writer) {
 	}
 }
 
+func formatCluster(cluster map[string]any, w io.Writer) {
+	if len(cluster) == 0 {
+		return
+	}
+	fmt.Fprintln(w, "\ncluster")
+	fmt.Fprintf(w, "  node=%v  store=%v\n", cluster["node"], cluster["store"])
+	nodes := asList(cluster["nodes"])
+	if len(nodes) == 0 {
+		fmt.Fprintln(w, "  peers: none")
+		return
+	}
+	peers := make([]string, 0, len(nodes))
+	for _, nn := range nodes {
+		n := asMap(nn)
+		state := "disconnected"
+		if connected, _ := n["connected"].(bool); connected {
+			state = "connected"
+		}
+		peers = append(peers, fmt.Sprintf("%v(%s)", n["id"], state))
+	}
+	fmt.Fprintf(w, "  peers: %s\n", strings.Join(peers, ", "))
+}
+
 func formatTunnels(tunnels []any, w io.Writer) {
 	if len(tunnels) == 0 {
 		return
@@ -242,6 +322,30 @@ func formatTunnels(tunnels []any, w io.Writer) {
 		expires := time.UnixMilli(int64(number(t["expires_at_unix_ms"]))).UTC().Format(time.RFC3339)
 		fmt.Fprintf(w, "  %v → %v  principal=%v  connections=%v  %s  expires=%s  scopes=%s\n",
 			t["tunnel_id"], t["instance_id"], t["principal"], number(t["connections"]), state, expires, strings.Join(scopes, " "))
+	}
+}
+
+func formatTokens(tokens []any, w io.Writer) {
+	if len(tokens) == 0 {
+		return
+	}
+	fmt.Fprintln(w, "\ntokens")
+	for _, tt := range tokens {
+		t := asMap(tt)
+		state := "valid"
+		if expired, _ := t["expired"].(bool); expired {
+			state = "expired (live connections only; revoke to end them)"
+		}
+		ids := []string{}
+		for _, id := range asList(t["instance_ids"]) {
+			ids = append(ids, fmt.Sprint(id))
+		}
+		expires := time.UnixMilli(int64(number(t["expires_at_unix_ms"]))).UTC().Format(time.RFC3339)
+		line := fmt.Sprintf("  %v  issuer=%v  connections=%v  expires=%s  %s", t["token_id"], t["issuer"], number(t["connections"]), expires, state)
+		if len(ids) > 0 {
+			line += "  instance_ids=" + strings.Join(ids, ",")
+		}
+		fmt.Fprintln(w, line)
 	}
 }
 
@@ -617,7 +721,9 @@ func emitTerminal(f wire.Frame, c CallOptions, w io.Writer, hints callHints) err
 			}
 		case "permission_denied":
 			hint = "the account lacks a call permission for this method"
-			if _, _, _, details := wire.Error(f); details["reason"] == "tunnel_scope" {
+			if _, _, _, details := wire.Error(f); details["reason"] == "tunnel_e2e_required" {
+				hint = "this tunnel is end to end: only calls sealed with its e2e_key pass, which the meshcall CLI cannot send"
+			} else if details["reason"] == "tunnel_scope" {
 				hint = fmt.Sprintf("this tunnel reaches only instance %v and the methods it was opened for; omit --instance or pass --instance %v, and `meshcall router inspect` lists what it allows", details["instance_id"], details["instance_id"])
 			}
 		case "internal":

@@ -92,6 +92,17 @@ func (r *Router) serveHealth(w http.ResponseWriter, req *http.Request) {
 			_, _ = w.Write([]byte(`{"status":"stopping"}` + "\n"))
 			return
 		}
+		// A cluster store outage does not make the node unready: calls on
+		// established connections keep flowing, and taking every edge out of
+		// a load balancer would end them too. It is reported instead.
+		if r.cluster != nil {
+			store := "up"
+			if !r.cluster.storeUp.Load() || r.cluster.lease.Load() == 0 {
+				store = "unavailable"
+			}
+			_, _ = w.Write([]byte(`{"status":"ready","cluster_store":"` + store + `"}` + "\n"))
+			return
+		}
 		_, _ = w.Write([]byte(`{"status":"ready"}` + "\n"))
 		return
 	}
@@ -331,13 +342,9 @@ func (r *Router) httpOpenFrame(service, method, stream string, payload []byte, h
 // forgets it; any route it still owns is cancelled towards the instance,
 // exactly as when a WebSocket client disconnects.
 func (r *Router) virtualClient(parent context.Context, user *User) (*peer, func(), bool) {
-	var ctx context.Context
-	var cancel context.CancelFunc
-	if user != nil && !user.expires.IsZero() {
-		ctx, cancel = context.WithDeadline(parent, user.expires)
-	} else {
-		ctx, cancel = context.WithCancel(parent)
-	}
+	// Like a connection: admitted while the token is valid, then it lives
+	// until it ends or the token is revoked.
+	ctx, cancel := context.WithCancel(parent)
 	id := make([]byte, 16)
 	_, _ = rand.Read(id)
 	p := &peer{ctx: ctx, cancel: cancel, user: user, role: "client", id: hex.EncodeToString(id),
@@ -385,9 +392,21 @@ func (c *httpCall) next() (frame, error) {
 		select {
 		case <-c.p.out.ready:
 		case <-c.p.ctx.Done():
+			if refused := c.refused(); refused != nil {
+				return frame{Kind: "call.error", CallID: c.id, Error: refused}, nil
+			}
 			return frame{}, errHTTPGone
 		}
 	}
+}
+
+// refused is the error of a call whose credential was revoked mid-call, or nil.
+func (c *httpCall) refused() *errorPayload {
+	reason := c.p.refusal.Load()
+	if reason == nil {
+		return nil
+	}
+	return routerHTTPError("unauthenticated", "The Router closed the connection: "+*reason, *reason)
 }
 
 func (c *httpCall) send(f frame) {
@@ -591,6 +610,9 @@ func (c *httpCall) clientStream(body *bufio.Reader) {
 				}
 			}
 		case <-c.p.ctx.Done():
+			if refused := c.refused(); refused != nil {
+				writeHTTPError(c.w, refused)
+			}
 			return
 		}
 	}

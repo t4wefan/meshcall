@@ -8,6 +8,11 @@ import {
   CallCancelledError, closeError, DeadlineExceededError, handshakeError, MeshCallError, PermissionDeniedError, ProtocolError,
   UnauthenticatedError, UnavailableError,
 } from "./errors.js";
+import {
+  checkE2EAgreement, checkE2EIdentity, E2EClient, ROUTER_SERVICE_PREFIX, SealedCall,
+  type ClientHandshake, type E2EIdentity, type E2ESession,
+} from "./e2e.js";
+import { buildFailoverEndpoints, ENDPOINTS_SERVICE, filterDiscoveredEndpoints, isWebSocketUrl } from "./endpoints.js";
 import { AsyncQueue, CreditWindow, INITIAL_STREAM_CREDIT } from "./flow.js";
 import {
   clientDeadlineGraceMs,
@@ -101,6 +106,16 @@ export interface MeshCallClientOptions {
   readonly retry?: RetryPolicy | false;
   /** Where the client reports background events that callers cannot see. */
   readonly logger?: RpcLogger;
+  /**
+   * Seal every call end to end towards the instance holding this pinned
+   * public key (a tunnel connection; docs/protocol.md → End-to-end encryption).
+   */
+  readonly e2eKey?: string;
+  /**
+   * This client's own key: it then authenticates itself to the instance
+   * (Noise IK, or IKpsk2 while pairing). Needs `e2eKey`.
+   */
+  readonly e2eIdentity?: E2EIdentity;
 }
 
 /**
@@ -220,10 +235,25 @@ export class MeshCallClient implements MeshCallRpc {
   private readonly streams = new Map<string, ServerStreamState<unknown>>();
   /** Trailers of settled non-stream calls, consumed once by the call entry point. */
   private readonly trailers = new Map<string, Readonly<Metadata>>();
+  /** The end-to-end session of the current connection (`e2eKey` set). */
+  private e2e: E2ESession | undefined;
+  private readonly sealedCalls = new Map<string, SealedCall>();
+  /** Handshakes every connection (`e2eKey` set) and remembers a confirmed pairing. */
+  private readonly e2eClient: E2EClient | undefined;
+  // Sealing and opening are async: frames go through these in order.
+  private outbound: Promise<void> = Promise.resolve();
+  private inbound: Promise<void> = Promise.resolve();
 
   private readonly endpoints: ReadonlyArray<WebSocketEndpoint>;
   /** Index of the endpoint in use (or to try first); advances on failure. */
   private cursor = 0;
+  private activeEndpoint: WebSocketEndpoint | undefined;
+  private discoveredOther: string[] = [];
+  private endpointsTimer: ReturnType<typeof setTimeout> | undefined;
+  private readonly internalCalls = new Map<string, {
+    resolve: (frame: Frame) => void;
+    reject: (error: unknown) => void;
+  }>();
 
   /**
    * `url` may be a list of endpoints: they are tried in order starting from
@@ -237,6 +267,16 @@ export class MeshCallClient implements MeshCallRpc {
   ) {
     this.root = this;
     this.endpoints = Array.isArray(url) ? [...(url as ReadonlyArray<WebSocketEndpoint>)] : [url as WebSocketEndpoint];
+    checkE2EAgreement(options.auth?.token, options.e2eKey);
+    if (options.e2eIdentity !== undefined) {
+      if (options.e2eKey === undefined) {
+        throw new TypeError("e2eIdentity authenticates this client to the instance whose key you pinned: pass e2eKey too");
+      }
+      checkE2EIdentity(options.e2eIdentity);
+    }
+    if (options.e2eKey !== undefined) {
+      this.e2eClient = new E2EClient(options.e2eKey, options.auth?.token ?? "", options.e2eIdentity);
+    }
     if (this.endpoints.length === 0) throw new RangeError("At least one endpoint is required");
     for (const value of [options.maxFrameSize, options.handshakeTimeoutMs, options.pingTimeoutMs]) {
       if (value !== undefined && (!Number.isSafeInteger(value) || value <= 0)) {
@@ -293,10 +333,12 @@ export class MeshCallClient implements MeshCallRpc {
   /** The endpoint of the current (or most recently used) connection. */
   public get endpoint(): WebSocketEndpoint {
     if (this.root !== this) return this.root.endpoint;
-    return this.endpoints[this.cursor % this.endpoints.length] as WebSocketEndpoint;
+    return this.activeEndpoint ?? (this.endpoints[this.cursor % this.endpoints.length] as WebSocketEndpoint);
   }
 
   private async openWithRetry(): Promise<void> {
+    // A socket that is closing may be about to say the credentials are gone.
+    if (this.socket?.readyState === WebSocket.CLOSING) await this.writer?.gone;
     if (this.refused !== undefined) throw this.refused;
     const policy = this.options.reconnect ?? {};
     const retry = (policy.enabled ?? true) && this.everConnected;
@@ -350,26 +392,64 @@ export class MeshCallClient implements MeshCallRpc {
     this.validateOptions(merged);
     const info: ClientCallInfo = { service, method, stream: "unary", options: merged, trailers: {} };
     return this.runChain(info, async (info) => {
-      this.ensureNotAborted(info.options);
-      const startedAt = performance.now();
-      await this.connectWithin(info.options, startedAt);
-      this.ensureNotAborted(info.options);
-
-      const callId = newCallId();
-      const { result } = this.registerCall<Response>(callId, info.options, startedAt);
       try {
-        await this.send(this.openFrame(callId, info.service, info.method, request, info.options));
+        return await this.unaryAttempt<Response>(info, request);
       } catch (error) {
-        this.rejectPending(callId, error);
-      }
-      try {
-        const payload = await result;
-        checkReceived(info.options.responseSchema, payload, "response");
-        return payload;
-      } finally {
-        info.trailers = this.trailerOf(callId);
+        if (!(error instanceof UnauthenticatedError) || error.reason !== "e2e_session_unknown") throw error;
+        // The instance lost the session (it reconnected): the call never ran.
+        // Handshake again on a new connection and retry once.
+        this.resetConnection();
+        return this.unaryAttempt<Response>(info, request);
       }
     }) as Promise<Response>;
+  }
+
+  private async unaryAttempt<Response>(info: ClientCallInfo, request: unknown): Promise<Response> {
+    this.ensureNotAborted(info.options);
+    const startedAt = performance.now();
+    await this.connectWithin(info.options, startedAt);
+    this.ensureNotAborted(info.options);
+
+    const callId = newCallId();
+    const { result } = this.registerCall<Response>(callId, info.options, startedAt);
+    try {
+      await this.send(this.openFrame(callId, info.service, info.method, request, info.options));
+    } catch (error) {
+      this.rejectPending(callId, error);
+    }
+    try {
+      const payload = await result;
+      checkReceived(info.options.responseSchema, payload, "response");
+      return payload;
+    } finally {
+      info.trailers = this.trailerOf(callId);
+    }
+  }
+
+  /** Drop the connection (its end-to-end session is stale); the next call reconnects. */
+  private resetConnection(): void {
+    const socket = this.socket;
+    if (socket === undefined) return;
+    this.detach(socket, new UnavailableError("End-to-end session reset", { retryable: true }));
+    socket.close(1000, "e2e session reset");
+  }
+
+  private detach(socket: WebSocket, error: unknown): void {
+    if (this.socket !== socket) return;
+    if (this.endpointsTimer !== undefined) {
+      clearTimeout(this.endpointsTimer);
+      this.endpointsTimer = undefined;
+    }
+    this.socket = undefined;
+    this.writer?.close(error instanceof Error ? error : undefined);
+    this.writer = undefined;
+    this.liveness?.stop();
+    this.liveness = undefined;
+    this.e2e = undefined;
+    this.rejectAll(error);
+    for (const pending of this.internalCalls.values()) pending.reject(error);
+    this.internalCalls.clear();
+    this.sealedCalls.clear();
   }
 
   /**
@@ -527,6 +607,10 @@ export class MeshCallClient implements MeshCallRpc {
   public async close(): Promise<void> {
     if (!this.ownsRoot) return;
     this.closed = true;
+    if (this.endpointsTimer !== undefined) {
+      clearTimeout(this.endpointsTimer);
+      this.endpointsTimer = undefined;
+    }
     const sockets = new Set([this.socket, this.connectingSocket]);
     this.socket = undefined;
     this.connectingSocket = undefined;
@@ -534,8 +618,59 @@ export class MeshCallClient implements MeshCallRpc {
     this.liveness = undefined;
     this.writer?.close();
     this.writer = undefined;
-    this.rejectAll(new UnavailableError("Client is closed"));
+    const closedErr = new UnavailableError("Client is closed");
+    this.rejectAll(closedErr);
+    for (const pending of this.internalCalls.values()) pending.reject(closedErr);
+    this.internalCalls.clear();
     await Promise.all([...sockets].map((socket) => socket === undefined ? undefined : closeSocket(socket)));
+  }
+
+  private async callInternal(socket: WebSocket, writer: FrameWriter, service: string, method: string, payload: unknown): Promise<Frame> {
+    const callId = newCallId();
+    return new Promise<Frame>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.internalCalls.delete(callId);
+        reject(new DeadlineExceededError("Endpoints request timed out"));
+      }, 5_000);
+      timer.unref?.();
+      this.internalCalls.set(callId, {
+        resolve: (frame) => { clearTimeout(timer); resolve(frame); },
+        reject: (err) => { clearTimeout(timer); reject(err); },
+      });
+      void writer.send({ kind: "call.open", call_id: callId, service, method, payload, timeout_ms: 5_000 }).catch((err) => {
+        clearTimeout(timer);
+        this.internalCalls.delete(callId);
+        reject(err);
+      });
+      void socket;
+    });
+  }
+
+  private async refreshEndpoints(socket: WebSocket, activeUrl: string): Promise<void> {
+    if (this.socket !== socket || this.writer === undefined) return;
+    let nextMs = 60_000;
+    try {
+      const frame = await this.callInternal(socket, this.writer, ENDPOINTS_SERVICE, "list", {});
+      if (this.socket !== socket) return;
+      if (frame.kind === "call.error") {
+        if (frame.error.code === "method_not_found") return;
+        nextMs = 5_000;
+      } else if (frame.kind === "call.result") {
+        const filtered = filterDiscoveredEndpoints(activeUrl, frame.payload);
+        if (filtered !== undefined) {
+          this.discoveredOther = filtered.others;
+          nextMs = filtered.refreshAfterMs;
+        }
+      }
+    } catch {
+      return;
+    }
+    if (this.socket !== socket || this.closed) return;
+    this.endpointsTimer = setTimeout(() => {
+      this.endpointsTimer = undefined;
+      void this.refreshEndpoints(socket, activeUrl);
+    }, nextMs);
+    this.endpointsTimer.unref?.();
   }
 
   public async [Symbol.asyncDispose](): Promise<void> {
@@ -558,7 +693,10 @@ export class MeshCallClient implements MeshCallRpc {
     const stream = new ServerStreamState<Item>(
       callId,
       (frame) => this.send(frame),
-      () => this.streams.delete(callId),
+      () => {
+        this.streams.delete(callId);
+        this.sealedCalls.delete(callId);
+      },
       options.itemSchema,
       duplex,
     );
@@ -683,6 +821,11 @@ export class MeshCallClient implements MeshCallRpc {
     request: unknown,
     options: CallOptions,
   ): CallOpenFrame {
+    // Every frame of a call opened on an E2E connection is sealed under its session.
+    // The Router answers its own services itself: those calls stay clear.
+    if (this.e2e !== undefined && !service.startsWith(ROUTER_SERVICE_PREFIX)) {
+      this.sealedCalls.set(callId, new SealedCall(this.e2e, service, method));
+    }
     const frame: CallOpenFrame = {
       kind: "call.open",
       call_id: callId,
@@ -702,14 +845,24 @@ export class MeshCallClient implements MeshCallRpc {
     return frame;
   }
 
-  /** One pass over the endpoints, starting from the last good one. */
+  /** One pass over candidate endpoints: discovered alternate edges first after a loss. */
   private async openAnyEndpoint(): Promise<void> {
+    const candidates: WebSocketEndpoint[] = this.everConnected && this.discoveredOther.length > 0
+      ? buildFailoverEndpoints(
+        this.discoveredOther,
+        this.endpoints,
+        this.cursor,
+        isWebSocketUrl(this.activeEndpoint) ? this.activeEndpoint : undefined,
+      )
+      : Array.from({ length: this.endpoints.length }, (_, offset) =>
+        this.endpoints[(this.cursor + offset) % this.endpoints.length] as WebSocketEndpoint);
     let last: unknown;
-    for (let offset = 0; offset < this.endpoints.length; offset += 1) {
-      const index = (this.cursor + offset) % this.endpoints.length;
+    for (const endpoint of candidates) {
       try {
-        await this.open(this.endpoints[index] as WebSocketEndpoint);
-        this.cursor = index;
+        await this.open(endpoint);
+        this.activeEndpoint = endpoint;
+        const configuredIdx = this.endpoints.indexOf(endpoint);
+        if (configuredIdx >= 0) this.cursor = configuredIdx;
         return;
       } catch (error) {
         last = error;
@@ -738,13 +891,32 @@ export class MeshCallClient implements MeshCallRpc {
           writer.close();
           socket.close();
         };
-        const timer = setTimeout(() =>
-          fail(new DeadlineExceededError("MeshCall handshake timed out")), timeout);
+        const expire = () => fail(new DeadlineExceededError("MeshCall handshake timed out"));
+        let timer = setTimeout(expire, timeout);
         socket.once("open", () => {
           void writer.send({
             kind: "hello", protocol: PROTOCOL_VERSION, role: "client", peer_id: this.peerId,
           }).catch(fail);
         });
+        const becomeReady = (session: E2ESession | undefined) => {
+          ready = true;
+          this.socket = socket;
+          this.writer = writer;
+          this.liveness = liveness;
+          this.e2e = session;
+          this.outbound = Promise.resolve();
+          this.inbound = Promise.resolve();
+          liveness.start();
+          clearTimeout(timer);
+          if (isWebSocketUrl(endpoint)) {
+            void this.refreshEndpoints(socket, endpoint);
+          }
+          resolve();
+        };
+        // After hello.ack on an E2E tunnel: the instance must answer the
+        // handshake towards the pinned key before any call is made.
+        let handshake: ClientHandshake | undefined;
+        let handshaking = false;
         socket.on("message", (data) => {
           if (ready) {
             this.handleMessage(data);
@@ -752,16 +924,34 @@ export class MeshCallClient implements MeshCallRpc {
           }
           try {
             const frame = decodeFrame(data);
+            if (handshaking) {
+              const current = handshake;
+              if (current === undefined || !("call_id" in frame) || frame.call_id !== current.callId) return;
+              current.receive(frame, newCallId()).then(async (session) => {
+                if (session !== undefined) {
+                  becomeReady(session);
+                  return;
+                }
+                // A pairing's confirmation may wait for a person at the instance.
+                clearTimeout(timer);
+                timer = setTimeout(expire, current.timeoutMs);
+                await writer.send(current.frame);
+              }).catch(fail);
+              return;
+            }
             if (frame.kind !== "hello.ack" || frame.protocol !== PROTOCOL_VERSION) {
               throw new ProtocolError("Expected compatible hello.ack");
             }
-            ready = true;
-            this.socket = socket;
-            this.writer = writer;
-            this.liveness = liveness;
-            liveness.start();
-            clearTimeout(timer);
-            resolve();
+            const e2e = this.e2eClient;
+            if (e2e === undefined) {
+              becomeReady(undefined);
+              return;
+            }
+            handshaking = true;
+            void e2e.start(newCallId()).then(async (started) => {
+              handshake = started;
+              await writer.send(started.frame);
+            }).catch(fail);
           } catch (error) {
             fail(error);
           }
@@ -785,10 +975,7 @@ export class MeshCallClient implements MeshCallRpc {
           const error = closeError(code, reason.toString()) ?? new UnavailableError("Connection was lost", { retryable: true });
           if (ready && error instanceof UnauthenticatedError) this.refused = error;
           if (this.socket === socket) {
-            this.socket = undefined;
-            this.writer = undefined;
-            this.liveness = undefined;
-            this.rejectAll(error);
+            this.detach(socket, error);
             // Start the next connect from the following endpoint: the one
             // that just died is the least likely to come back first.
             if (this.endpoints.length > 1) this.cursor = (this.cursor + 1) % this.endpoints.length;
@@ -826,6 +1013,50 @@ export class MeshCallClient implements MeshCallRpc {
       return;
     }
     if (this.liveness?.observe(frame) === true) {
+      return;
+    }
+    if (this.e2e !== undefined && "call_id" in frame) {
+      const callId = frame.call_id;
+      this.inbound = this.inbound.then(async () => {
+        const sealed = this.sealedCalls.get(callId);
+        if (sealed === undefined) {
+          this.route(frame);
+          return;
+        }
+        let opened: Frame;
+        try {
+          opened = await sealed.open(frame);
+        } catch (error) {
+          // A frame the instance did not seal: not from the other end. The
+          // session stays; only this call ends.
+          const failure = new UnauthenticatedError("Sealed frame rejected: " + (error as Error).message, {
+            details: { source: "client", reason: "e2e_frame_rejected" },
+          });
+          this.cancelPending(callId, failure, "e2e_frame_rejected");
+          const stream = this.streams.get(callId);
+          if (stream !== undefined) {
+            stream.fail(failure);
+            void this.send({ kind: "call.cancel", call_id: callId, reason: "e2e_frame_rejected" }).catch(() => undefined);
+          }
+          return;
+        }
+        this.route(opened);
+        if (opened.kind === "call.error" && opened.error.details?.reason === "e2e_session_unknown") {
+          // The instance lost the session: whatever the call shape, the next
+          // call handshakes again on a new connection.
+          this.resetConnection();
+        }
+      }).catch(() => undefined);
+      return;
+    }
+    this.route(frame);
+  }
+
+  private route(frame: Frame): void {
+    if ((frame.kind === "call.result" || frame.kind === "call.error") && this.internalCalls.has(frame.call_id)) {
+      const pending = this.internalCalls.get(frame.call_id);
+      this.internalCalls.delete(frame.call_id);
+      pending?.resolve(frame);
       return;
     }
     if (frame.kind === "stream.window") {
@@ -953,6 +1184,7 @@ export class MeshCallClient implements MeshCallRpc {
       return undefined;
     }
     this.calls.delete(callId);
+    this.sealedCalls.delete(callId);
     pending.closed = true;
     pending.input?.credit.close(closeError);
     if (pending.timer !== undefined) {
@@ -989,7 +1221,19 @@ export class MeshCallClient implements MeshCallRpc {
     if (writer === undefined) {
       throw new UnavailableError("Client is not connected");
     }
-    await writer.send(frame);
+    if (this.e2e === undefined) {
+      await writer.send(frame);
+      return;
+    }
+    // Taken now: a call settling meanwhile must not let its content out in clear.
+    const sealed = "call_id" in frame ? this.sealedCalls.get(frame.call_id) : undefined;
+    if (sealed === undefined && (frame.kind === "stream.item"
+      || (frame.kind === "call.open" && !frame.service.startsWith(ROUTER_SERVICE_PREFIX)))) {
+      throw new CallCancelledError("Call is closed");
+    }
+    const run = this.outbound.then(async () => writer.send(sealed === undefined ? frame : await sealed.seal(frame)));
+    this.outbound = run.catch(() => undefined);
+    await run;
   }
 }
 

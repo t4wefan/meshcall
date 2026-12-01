@@ -5,9 +5,10 @@ import { dirname } from "node:path";
 import WebSocket, { WebSocketServer, type RawData } from "ws";
 
 import { closeSocket, createSocket, namedPipePath, unixSocketPath, type WebSocketEndpoint } from "./endpoint.js";
+import { buildFailoverEndpoints, ENDPOINTS_SERVICE, filterDiscoveredEndpoints, isWebSocketUrl } from "./endpoints.js";
 import { bindService, contractEntry } from "./contract.js";
 import { contractWarnings, renderWarning } from "./diagnostics.js";
-import { closeError, DeadlineExceededError, handshakeError, ProtocolError, UnavailableError } from "./errors.js";
+import { closeError, DeadlineExceededError, handshakeError, ProtocolError, UnauthenticatedError, UnavailableError } from "./errors.js";
 import {
   DEFAULT_IDLE_TIMEOUT_MS, DEFAULT_PING_INTERVAL_MS, DEFAULT_PING_TIMEOUT_MS, Liveness,
   reconnectDelays, type ReconnectPolicy,
@@ -22,7 +23,7 @@ import { DEFAULT_MAX_FRAME_SIZE, FrameWriter } from "./transport.js";
 import { methodValidators } from "./validation.js";
 
 import type { RouterCredentials } from "./router-auth.js";
-import { TUNNEL_CAPABILITY, TunnelHost, type TunnelPolicy } from "./tunnel.js";
+import { TUNNEL_CAPABILITY, TunnelHost, type E2EPairingPskHook, type E2EPeerHook, type TunnelPolicy } from "./tunnel.js";
 
 export type { RpcContext, ServerCallNext, ServerInterceptor, DuplexChannel } from "./service.js";
 
@@ -38,9 +39,14 @@ export interface RouterConnectionOptions {
 }
 
 interface RouterLink {
-  readonly endpoint: WebSocketEndpoint;
+  readonly configuredEndpoint: WebSocketEndpoint;
+  endpoint: WebSocketEndpoint;
+  discoveredOther: string[];
   socket: WebSocket | undefined;
   timer: ReturnType<typeof setTimeout> | undefined;
+  endpointsTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The Router refused the credentials; no more attempts. */
+  refused?: boolean;
 }
 
 export interface MeshCallServerOptions {
@@ -83,6 +89,16 @@ export interface MeshCallServerOptions {
   readonly logger?: RpcLogger;
   /** Router mode: tunnel consent per service name (`mesh.mount(..., { acceptTunnels })`). */
   readonly tunnelPolicies?: ReadonlyMap<string, TunnelPolicy>;
+  /** Router mode: this instance's E2E private key, for end-to-end sealed tunnels. */
+  readonly e2ePrivateKey?: string;
+  /**
+   * Router mode: which client keys this instance accepts on end-to-end
+   * tunnels (IK, and IKpsk2 once a pairing client proved its PSK, with
+   * `peer.pairingId` set). Without it any client key is accepted.
+   */
+  readonly authorizeE2EPeer?: E2EPeerHook;
+  /** Router mode: the PSK of an unused pairing id, for clients pairing with IKpsk2. */
+  readonly e2ePairingPsk?: E2EPairingPskHook;
 }
 
 export class MeshCallServer {
@@ -101,9 +117,27 @@ export class MeshCallServer {
   private readonly handshakeTimeout: number;
   private readonly instanceId: string;
   private readonly tunnels: TunnelHost;
+  /** Services served only to authenticated end-to-end clients. */
+  private readonly requirePeer: ReadonlySet<string>;
+  private settleRefused!: (error: UnauthenticatedError) => void;
+  /**
+   * Router mode: settles with the error once every Router refused this
+   * instance's credentials, so it can no longer register anywhere.
+   */
+  public readonly refused = new Promise<UnauthenticatedError>((resolve) => { this.settleRefused = resolve; });
 
   public constructor(private readonly options: MeshCallServerOptions) {
-    this.tunnels = new TunnelHost(options.tunnelPolicies ?? new Map());
+    const policies = [...(options.tunnelPolicies?.values() ?? [])];
+    if (options.e2ePrivateKey === undefined && policies.some((p) => p.requireE2E === true)) {
+      throw new TypeError("requireE2E needs e2ePrivateKey");
+    }
+    if (options.e2ePrivateKey === undefined && policies.some((p) => p.requireE2EPeer === true)) {
+      throw new TypeError("requireE2EPeer needs e2ePrivateKey");
+    }
+    if (options.authorizeE2EPeer === undefined && policies.some((p) => p.requireE2EPeer === true)) {
+      // Otherwise any client key would do: the Router alone would decide.
+      throw new TypeError("requireE2EPeer needs authorizeE2EPeer");
+    }
     if (options.router !== undefined &&
       (options.host !== undefined || options.port !== undefined || options.unixPath !== undefined || options.pipe !== undefined)) {
       throw new TypeError("Router mode cannot be combined with a Direct listener");
@@ -122,6 +156,15 @@ export class MeshCallServer {
       throw new RangeError("maxInflight must be a positive integer");
     }
     this.instanceId = options.router?.instanceId ?? options.instanceId ?? randomUUID().replaceAll("-", "");
+    this.tunnels = new TunnelHost(options.tunnelPolicies ?? new Map(), {
+      instanceId: this.instanceId,
+      ...(options.e2ePrivateKey === undefined ? {} : { e2ePrivateKey: options.e2ePrivateKey }),
+      ...(options.authorizeE2EPeer === undefined ? {} : { authorizeE2EPeer: options.authorizeE2EPeer }),
+      ...(options.e2ePairingPsk === undefined ? {} : { e2ePairingPsk: options.e2ePairingPsk }),
+    });
+    this.requirePeer = new Set(
+      [...(options.tunnelPolicies?.entries() ?? [])].filter(([, p]) => p.requireE2EPeer === true).map(([name]) => name),
+    );
     this.logger = options.logger ?? new ConsoleRpcLogger({}, options.colorize ?? false);
     const services = new Map<string, Map<string, RuntimeMethod>>();
     this.registration = [];
@@ -210,12 +253,37 @@ export class MeshCallServer {
         if (!this.routerConnected) this.running = false;
         return;
       }
+      const attemptConnect = async (): Promise<void> => {
+        const candidates = link.discoveredOther.length > 0
+          ? buildFailoverEndpoints(
+            link.discoveredOther,
+            [link.configuredEndpoint],
+            0,
+            isWebSocketUrl(link.endpoint) ? link.endpoint : undefined,
+          )
+          : [link.endpoint];
+        let lastError: unknown;
+        for (const candidate of candidates) {
+          try {
+            await this.startRouterLink(router, link, candidate);
+            this.logger.info("Router connection restored for instance %s at %s", this.instanceId, JSON.stringify(candidate));
+            return;
+          } catch (error) {
+            if (error instanceof UnauthenticatedError) throw error;
+            lastError = error;
+          }
+        }
+        throw lastError;
+      };
       link.timer = setTimeout(() => {
         link.timer = undefined;
         if (this.stopping) return;
-        this.startRouterLink(router, link).then(
-          () => this.logger.info("Router connection restored for %s", where),
+        attemptConnect().catch(
           (error: unknown) => {
+            if (error instanceof UnauthenticatedError) {
+              this.refuseLink(link, error);
+              return;
+            }
             this.logger.warning("Router re-registration failed for %s: %s", where, error);
             attempt();
           },
@@ -223,6 +291,17 @@ export class MeshCallServer {
       }, next.value);
     };
     attempt();
+  }
+
+  /** The same credentials fail the same way again: stop reconnecting this link. */
+  private refuseLink(link: RouterLink, error: UnauthenticatedError): void {
+    this.logger.error("Router %s refused the credentials of instance %s; not retrying: %s",
+      JSON.stringify(link.endpoint), this.instanceId, error);
+    link.refused = true;
+    if (this.routerLinks.every((candidate) => candidate.refused === true)) {
+      this.running = false;
+      this.settleRefused(error);
+    }
   }
 
   public start(): Promise<void> {
@@ -290,7 +369,9 @@ export class MeshCallServer {
     this.running = false;
     for (const link of this.routerLinks) {
       if (link.timer !== undefined) clearTimeout(link.timer);
+      if (link.endpointsTimer !== undefined) clearTimeout(link.endpointsTimer);
       link.timer = undefined;
+      link.endpointsTimer = undefined;
       link.socket = undefined;
     }
     this.routerLinks.length = 0;
@@ -327,18 +408,25 @@ export class MeshCallServer {
       interceptors: this.options.interceptors ?? [],
       instanceId: this.instanceId,
       targeted: this.targeted,
+      requirePeer: this.requirePeer,
       inflight: () => [...this.sessions.values()].reduce((sum, s) => sum + s.inFlight, 0),
       ...(this.options.maxInflight === undefined ? {} : { maxInflight: this.options.maxInflight }),
       ...(role === "router" ? { tunnels: this.tunnels } : {}),
     }, liveness);
     this.sessions.set(socket, session);
-    socket.on("close", () => {
+    socket.on("close", (code: number, reason: Buffer) => {
       session.close();
       this.sessions.delete(socket);
       const link = this.routerLinks.find((candidate) => candidate.socket === socket);
       if (link !== undefined) {
         link.socket = undefined;
-        this.scheduleRouterReconnect(link);
+        if (link.endpointsTimer !== undefined) {
+          clearTimeout(link.endpointsTimer);
+          link.endpointsTimer = undefined;
+        }
+        const refusal = closeError(code, reason.toString());
+        if (refusal instanceof UnauthenticatedError && !this.stopping) this.refuseLink(link, refusal);
+        else this.scheduleRouterReconnect(link);
       }
     });
     socket.on("error", () => {
@@ -413,7 +501,12 @@ export class MeshCallServer {
       ? [...(router.endpoint as ReadonlyArray<WebSocketEndpoint>)] : [router.endpoint as WebSocketEndpoint];
     if (endpoints.length === 0) throw new RangeError("At least one Router endpoint is required");
     this.routerLinks.length = 0;
-    for (const endpoint of endpoints) this.routerLinks.push({ endpoint, socket: undefined, timer: undefined });
+    for (const endpoint of endpoints) {
+      this.routerLinks.push({
+        configuredEndpoint: endpoint, endpoint, discoveredOther: [],
+        socket: undefined, timer: undefined, endpointsTimer: undefined,
+      });
+    }
     const results = await Promise.allSettled(this.routerLinks.map((link) => this.startRouterLink(router, link)));
     if (results.every((r) => r.status === "rejected")) {
       throw (results[0] as PromiseRejectedResult).reason;
@@ -421,6 +514,10 @@ export class MeshCallServer {
     results.forEach((result, index) => {
       if (result.status === "rejected") {
         const link = this.routerLinks[index] as RouterLink;
+        if (result.reason instanceof UnauthenticatedError) {
+          this.refuseLink(link, result.reason);
+          return;
+        }
         this.logger.warning("Router %s refused instance %s at start (%s); retrying in the background",
           JSON.stringify(link.endpoint), this.instanceId, result.reason);
         this.scheduleRouterReconnect(link, true);
@@ -428,8 +525,12 @@ export class MeshCallServer {
     });
   }
 
-  private async startRouterLink(router: RouterConnectionOptions, link: RouterLink): Promise<void> {
-    const socket = createSocket(link.endpoint, this.maxFrameSize, this.handshakeTimeout, router.auth);
+  private async startRouterLink(
+    router: RouterConnectionOptions,
+    link: RouterLink,
+    targetEndpoint: WebSocketEndpoint = link.endpoint,
+  ): Promise<void> {
+    const socket = createSocket(targetEndpoint, this.maxFrameSize, this.handshakeTimeout, router.auth);
     // link.socket is set only once registered: a failed attempt is retried by
     // the caller, and must neither start a second reconnect loop when it
     // closes nor displace a registration another attempt already holds.
@@ -483,8 +584,12 @@ export class MeshCallServer {
               fail(new UnavailableError("Server is stopping"));
               return;
             }
+            link.endpoint = targetEndpoint;
             link.socket = socket;
             liveness.start();
+            if (isWebSocketUrl(targetEndpoint)) {
+              void this.refreshLinkEndpoints(link, socket, session, targetEndpoint);
+            }
             resolve();
           } else {
             session.handle(frame);
@@ -494,10 +599,42 @@ export class MeshCallServer {
             session.rejectFrame(error.callId, error.message);
             return;
           }
-          fail(error);
-        }
+            fail(error);
+          }
+        });
       });
-    });
+    }
+
+  private async refreshLinkEndpoints(
+    link: RouterLink,
+    socket: WebSocket,
+    session: ServerSession,
+    activeUrl: string,
+  ): Promise<void> {
+    if (link.socket !== socket || this.stopping) return;
+    let nextMs = 60_000;
+    try {
+      const frame = await session.callRouter(ENDPOINTS_SERVICE, "list", {});
+      if (link.socket !== socket || this.stopping) return;
+      if (frame.kind === "call.error") {
+        if (frame.error.code === "method_not_found") return;
+        nextMs = 5_000;
+      } else if (frame.kind === "call.result") {
+        const filtered = filterDiscoveredEndpoints(activeUrl, frame.payload);
+        if (filtered !== undefined) {
+          link.discoveredOther = filtered.others;
+          nextMs = filtered.refreshAfterMs;
+        }
+      }
+    } catch {
+      return;
+    }
+    if (link.socket !== socket || this.stopping) return;
+    link.endpointsTimer = setTimeout(() => {
+      link.endpointsTimer = undefined;
+      void this.refreshLinkEndpoints(link, socket, session, activeUrl);
+    }, nextMs);
+    link.endpointsTimer.unref?.();
   }
 }
 
