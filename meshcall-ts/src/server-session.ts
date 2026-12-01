@@ -1,4 +1,5 @@
-import { SealedCall } from "./e2e.js";
+import { randomUUID } from "node:crypto";
+import { ROUTER_SERVICE_PREFIX, SealedCall } from "./e2e.js";
 import {
   CallCancelledError, DeadlineExceededError, ErrorCode, InvalidArgumentError, MeshCallError, PermissionDeniedError,
   ProtocolError, UnauthenticatedError, UnavailableError,
@@ -48,6 +49,10 @@ export interface SessionOptions {
 
 export class ServerSession {
   private readonly calls = new Map<string, ServerCall>();
+  private readonly routerCalls = new Map<string, {
+    resolve: (frame: Frame) => void;
+    reject: (error: unknown) => void;
+  }>();
   private closed = false;
   private drainAcked: (() => void) | undefined;
   private readonly drainAck = new Promise<void>((resolve) => { this.drainAcked = resolve; });
@@ -133,6 +138,14 @@ export class ServerSession {
       this.drainAcked?.();
       return;
     }
+    if (frame.kind === "call.result" || frame.kind === "call.error") {
+      const pending = this.routerCalls.get(frame.call_id);
+      if (pending !== undefined) {
+        this.routerCalls.delete(frame.call_id);
+        pending.resolve(frame);
+      }
+      return;
+    }
     if (frame.kind === "call.open" && frame.service === TUNNEL_HOST_SERVICE && this.options.tunnels !== undefined) {
       // The Router's own calls: answered by the runtime, outside max_inflight and the access log.
       const tunnels = this.options.tunnels;
@@ -179,9 +192,11 @@ export class ServerSession {
         void this.writer.send({
           kind: "call.error", call_id: frame.call_id,
           error: { code: "method_not_found", message: "Unknown method " + frame.service + "." + frame.method },
-        }).catch(() => undefined).finally(() =>
-          this.logAccess(frame, "method_not_found", started, this.options.logger),
-        );
+        }).catch(() => undefined).finally(() => {
+          if (!frame.service.startsWith(ROUTER_SERVICE_PREFIX)) {
+            this.logAccess(frame, "method_not_found", started, this.options.logger);
+          }
+        });
         return;
       }
       // Targeting, applied the same way the Router does (protocol.md →
@@ -274,10 +289,36 @@ export class ServerSession {
     }).catch(() => undefined);
   }
 
+  public callRouter(service: string, method: string, payload: unknown, timeoutMs = 5_000): Promise<Frame> {
+    if (this.closed) {
+      return Promise.reject(new UnavailableError("Server session is closed"));
+    }
+    const callId = randomUUID().replaceAll("-", "");
+    return new Promise<Frame>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.routerCalls.delete(callId);
+        reject(new DeadlineExceededError("Endpoints request timed out"));
+      }, timeoutMs);
+      timer.unref?.();
+      this.routerCalls.set(callId, {
+        resolve: (frame) => { clearTimeout(timer); resolve(frame); },
+        reject: (err) => { clearTimeout(timer); reject(err); },
+      });
+      void this.writer.send({ kind: "call.open", call_id: callId, service, method, payload, timeout_ms: timeoutMs }).catch((err) => {
+        clearTimeout(timer);
+        this.routerCalls.delete(callId);
+        reject(err);
+      });
+    });
+  }
+
   public close(): void {
     if (this.closed) return;
     this.closed = true;
     this.liveness?.stop();
+    const closedErr = new UnavailableError("Server session is closed");
+    for (const pending of this.routerCalls.values()) pending.reject(closedErr);
+    this.routerCalls.clear();
     for (const call of [...this.calls.values()]) call.disconnect();
     this.writer.close();
   }

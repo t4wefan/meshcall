@@ -75,7 +75,10 @@ type APIKey struct {
 	InstanceIDs []string `json:"instance_ids,omitempty"`
 }
 
-const apiKeyPrefix = "mk_"
+const (
+	apiKeyPrefix = "mk_"
+	tokenPrefix  = "mt_"
+)
 
 // mayIssueTokens: tokens, API keys and anonymous callers cannot delegate.
 func (u *User) mayIssueTokens() bool { return u != nil && u.kind == identityAccount }
@@ -101,14 +104,24 @@ type Auth struct {
 	tokenDigests map[[32]byte]string
 	verified     map[[32]byte]verifiedBasic // successful Basic checks, a cache
 	// Token limits, set by the Router (Config.TokenMaxTTL, MaxTokens).
-	tokenMaxTTL time.Duration
-	maxTokens   int
+	tokenMaxTTL    time.Duration
+	maxTokens      int
+	clusterManaged bool
 }
 
 func (a *Auth) setTokenLimits(maxTTL time.Duration, maxTokens int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.tokenMaxTTL, a.maxTokens = maxTTL, maxTokens
+}
+
+func (a *Auth) setClusterManaged(enabled bool) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.clusterManaged = enabled
+	a.mu.Unlock()
 }
 
 type apiKeyEntry struct {
