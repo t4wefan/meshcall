@@ -643,3 +643,10 @@ def handshake_failed(why: str, source: str) -> UnauthenticatedError:
         f"End-to-end handshake failed: {why}",
         details={"source": source, "reason": "e2e_handshake_failed"},
     )
+
+
+def pairing_unknown(source: str = "server") -> UnauthenticatedError:
+    return UnauthenticatedError(
+        "End-to-end handshake failed: pairing is not valid",
+        details={"source": source, "reason": "pairing_unknown"},
+    )

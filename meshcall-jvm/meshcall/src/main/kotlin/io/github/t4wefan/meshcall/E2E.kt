@@ -558,7 +558,8 @@ internal fun handshakeFailed(why: String, source: String = "client"): Unauthenti
 private fun handshakeAnswer(reply: Frame): JsonObject {
     if (reply is Frame.CallError) {
         val details = reply.error.details
-        if ((details?.get("reason") as? JsonPrimitive)?.content == "e2e_handshake_failed") {
+        val reason = (details?.get("reason") as? JsonPrimitive)?.content
+        if (reason == "e2e_handshake_failed" || reason == "pairing_unknown") {
             // The instance's own answer: it refused the handshake.
             throw UnauthenticatedException(reply.error.message, details = details)
         }

@@ -915,7 +915,12 @@ export class MeshCallClient implements MeshCallRpc {
         let ready = false;
         let handshaking = false;
         const withStage = (error: unknown): unknown => {
-          if (!handshaking || !(error instanceof MeshCallError) || error.reason === "e2e_handshake_failed") {
+          if (
+            !handshaking ||
+            !(error instanceof MeshCallError) ||
+            error.reason === "e2e_handshake_failed" ||
+            error.reason === "pairing_unknown"
+          ) {
             return error;
           }
           return MeshCallError.fromCode(error.code, error.message, {

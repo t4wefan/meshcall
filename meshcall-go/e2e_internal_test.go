@@ -322,11 +322,18 @@ func TestInstanceRefusesBadHandshakesAlike(t *testing.T) {
 		}
 		raw, _ := json.Marshal(request)
 		_, err = host.handle(hookCtx, "handshake", raw, metadata)
-		if !handshakeFailed(err) {
-			t.Fatalf("%s: %v", name, err)
+		if name == "unknown pairing" {
+			e, ok := AsError(err)
+			if !ok || e.Code != CodeUnauthenticated || e.Reason() != "pairing_unknown" {
+				t.Fatalf("%s: %v", name, err)
+			}
+		} else {
+			if !handshakeFailed(err) {
+				t.Fatalf("%s: %v", name, err)
+			}
+			e, _ := AsError(err)
+			messages = append(messages, e.Message)
 		}
-		e, _ := AsError(err)
-		messages = append(messages, e.Message)
 		if len(host.sessions.byTunnel["t1"])+len(host.sessions.pending["t1"]) != 0 {
 			t.Fatalf("%s left a session", name)
 		}

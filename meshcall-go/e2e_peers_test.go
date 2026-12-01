@@ -220,7 +220,7 @@ func TestE2EPeersPairThenReconnectWithIK(t *testing.T) {
 
 	// Another client cannot reuse the spent pairing.
 	again := client(tunnel(), &meshcall.E2EIdentity{PrivateKey: malloryPriv, InstanceID: "dev-a", Pairing: pairing})
-	if _, err := whoami(again, "test.v1.Device"); reason(err) != "unauthenticated/e2e_handshake_failed" {
+	if _, err := whoami(again, "test.v1.Device"); reason(err) != "unauthenticated/pairing_unknown" {
 		t.Fatalf("a spent pairing: %v", err)
 	}
 	if _, paired := o.has("pair-1", malloryPub); paired {

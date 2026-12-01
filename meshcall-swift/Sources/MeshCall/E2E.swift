@@ -597,7 +597,8 @@ private func handshakeAnswer(_ reply: Frame) throws -> JSONValue {
     if reply.kind == "call.error" {
         let error = reply["error"]?.objectValue ?? [:]
         let details = error["details"]?.objectValue ?? [:]
-        if details["reason"]?.stringValue == "e2e_handshake_failed" {
+        let reason = details["reason"]?.stringValue
+        if reason == "e2e_handshake_failed" || reason == "pairing_unknown" {
             // The instance's own answer: it refused the handshake.
             throw MeshCallError(.unauthenticated, error["message"]?.stringValue ?? "", details: details)
         }

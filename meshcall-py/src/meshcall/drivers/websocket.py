@@ -236,7 +236,7 @@ class WebSocketClientDriver(ClientDriver):
                     connection.e2e = await self._e2e_handshake(connection)
                 except PeerClosedError as exc:
                     err = exc.error
-                    if err.reason != "e2e_handshake_failed":
+                    if err.reason not in ("e2e_handshake_failed", "pairing_unknown"):
                         err = MeshCallError.from_code(
                             err.code,
                             err.message,
@@ -246,7 +246,10 @@ class WebSocketClientDriver(ClientDriver):
                     raise err from exc
                 except MeshCallError as exc:
                     details = exc.details or {}
-                    if exc.reason != "e2e_handshake_failed" and "stage" not in details:
+                    if (
+                        exc.reason not in ("e2e_handshake_failed", "pairing_unknown")
+                        and "stage" not in details
+                    ):
                         raise MeshCallError.from_code(
                             exc.code,
                             exc.message,
@@ -843,7 +846,7 @@ async def _tunnel_host_call(
                 continue
             if isinstance(frame, CallErrorFrame):
                 details = frame.error.details or {}
-                if details.get("reason") == "e2e_handshake_failed":
+                if details.get("reason") in ("e2e_handshake_failed", "pairing_unknown"):
                     # The instance's own answer: it refused the handshake.
                     raise UnauthenticatedError(frame.error.message, details=details)
                 raise MeshCallError.from_code(

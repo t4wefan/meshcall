@@ -750,6 +750,12 @@ export function handshakeFailed(why: string, source: "client" | "server"): Unaut
   });
 }
 
+export function pairingUnknown(source: "client" | "server" = "server"): UnauthenticatedError {
+  return new UnauthenticatedError("End-to-end handshake failed: pairing is not valid", {
+    details: { source, reason: "pairing_unknown" },
+  });
+}
+
 /** Constant-time equality of two base64url keys. */
 export function sameKey(a: string, b: string): boolean {
   let x: Uint8Array;
@@ -912,9 +918,10 @@ export async function respondHandshake(request: HandshakeRequest, options: {
 }
 
 function handshakeError(frame: CallErrorFrame): MeshCallError {
-  if (frame.error.details?.reason === "e2e_handshake_failed") {
+  const reason = frame.error.details?.reason;
+  if (reason === "e2e_handshake_failed" || reason === "pairing_unknown") {
     // The instance's own answer: it refused the handshake.
-    return new UnauthenticatedError(frame.error.message, { details: frame.error.details });
+    return new UnauthenticatedError(frame.error.message, { details: frame.error.details ?? null });
   }
   return MeshCallError.fromCode(frame.error.code, frame.error.message, {
     ...(frame.error.retryable === undefined ? {} : { retryable: frame.error.retryable }),

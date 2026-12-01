@@ -451,9 +451,9 @@ it is refused like any reserved method it may not call (`permission_denied`
 with `reason: "tunnel_scope"` on a plain tunnel; elsewhere `method_not_found`,
 or `permission_denied` first for a connection without call permission). Only
 key, verification, and instance handshake refusals (a malformed key, the
-instance's own `e2e_handshake_failed` answer, an unverifiable message 2, or an
+instance's own `e2e_handshake_failed` or `pairing_unknown` answer, an unverifiable message 2, or an
 unexpected handshake frame) produce `unauthenticated` with
-`reason: "e2e_handshake_failed"`. Any other failure interrupting the handshake
+`reason: "e2e_handshake_failed"` (or `"pairing_unknown"` when `pairing_id` has no usable PSK). Any other failure interrupting the handshake
 (`instance_offline`, `unavailable`, `deadline_exceeded`, `cancelled`, or
 transport loss) preserves its original `code` and `retryable` flag with
 `details.stage = "e2e_handshake"`, so retry and reconnect logic keep working.
@@ -550,8 +550,8 @@ device), the instance's id and public key, a `pairing_id` and a 32-byte
 pre-shared key (PSK, base64url without padding), usable once and briefly. The
 handshake request carries `pairing_id` in clear (1 to 128 bytes; it is not a
 secret, it tells the instance which PSK to use); the instance looks the PSK up
-(`e2e_pairing_psk`), refusing an unknown or used `pairing_id` with
-`e2e_handshake_failed`, and answers message 2 with the PSK mixed in. Since
+(`e2e_pairing_psk`), refusing an unknown, expired, or used `pairing_id` with
+`unauthenticated` / `pairing_unknown` (with a uniform message so callers cannot tell those cases apart), and answers message 2 with the PSK mixed in. Since
 the PSK enters only at the end of message 2, message 1 does not prove the
 client knows it: anyone who saw a `pairing_id` can send a message 1 with
 their own key. So a pairing session is **pending**: calls naming it are
@@ -924,7 +924,7 @@ from `TunnelService/open`: the instance refused or does not accept tunnels),
 outside the tunnel's view), `tunnel_e2e_required` (a `permission_denied`: a
 plain call on an end-to-end tunnel), `e2e_peer_required` (a
 `permission_denied` from an instance: the service needs an authenticated
-end-to-end client), `e2e_handshake_failed` /
+end-to-end client), `e2e_handshake_failed` / `pairing_unknown` /
 `e2e_session_unknown` / `e2e_frame_rejected` (an `unauthenticated` from the client or the instance,
 see [End-to-end encryption](#end-to-end-encryption)), `tunnel_revoked` / `tunnel_closed` /
 `key_changed` (an `unauthenticated` for calls on a tunnel connection the Router
