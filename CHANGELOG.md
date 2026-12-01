@@ -77,6 +77,9 @@ matching `meshcall-go/vX.Y.Z` tag.
   local deadline passed while its `call.open` frame was still being written
   (a busy socket) left an unhandled promise rejection, which takes down
   processes that exit on those. The caller still receives the same error.
+- TypeScript: an `e2e_session_unknown` retry now drops only the stale
+  socket that received the error instead of closing a newer connection
+  opened concurrently by another call (#77).
 
 ## [0.4.0] - 2026-11-21
 

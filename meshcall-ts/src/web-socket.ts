@@ -523,8 +523,7 @@ export class WebSocketTransport implements MeshCallRpc {
       } catch (error) {
         if (!(error instanceof UnauthenticatedError) || error.reason !== "e2e_session_unknown") throw error;
         // The instance lost the session (it reconnected): the call never ran.
-        // Handshake again on a new connection and retry once.
-        this.root.reset();
+        // The stale connection was already closed when the error arrived; retry once.
         payload = await attempt();
       }
       checkReceived(merged.responseSchema, payload, "response");
