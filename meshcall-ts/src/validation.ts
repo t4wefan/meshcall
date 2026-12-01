@@ -33,13 +33,142 @@ export class InvalidOutputError extends InternalError {
   }
 }
 
+interface ZodDefLike {
+  readonly type?: string;
+  readonly innerType?: z.ZodType;
+  readonly in?: z.ZodType;
+  readonly options?: ReadonlyArray<z.ZodType>;
+  readonly shape?: Readonly<Record<string, z.ZodType>>;
+  readonly element?: z.ZodType;
+  readonly valueType?: z.ZodType;
+}
+
+function zodDef(schema: z.ZodType | undefined): ZodDefLike | undefined {
+  return (schema as unknown as { readonly def?: ZodDefLike } | undefined)?.def;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function acceptsNull(schema: z.ZodType | undefined): boolean {
+  const def = zodDef(schema);
+  if (def === undefined) return false;
+  switch (def.type) {
+    case "nullable":
+    case "null":
+    case "any":
+    case "unknown":
+      return true;
+    case "optional":
+    case "default":
+    case "prefault":
+    case "readonly":
+    case "catch":
+    case "nonoptional":
+      return acceptsNull(def.innerType);
+    case "union":
+    case "discriminatedUnion":
+      return Array.isArray(def.options) && def.options.some((opt) => acceptsNull(opt));
+    case "pipe":
+      return acceptsNull(def.in);
+    default:
+      return false;
+  }
+}
+
+function isOptionalInput(schema: z.ZodType | undefined): boolean {
+  const def = zodDef(schema);
+  if (def === undefined) return false;
+  switch (def.type) {
+    case "optional":
+    case "default":
+    case "prefault":
+      return true;
+    case "readonly":
+    case "catch":
+      return isOptionalInput(def.innerType);
+    default:
+      return false;
+  }
+}
+
+/**
+ * Treat `null` for an optional (non-nullable) input field as omitted so
+ * Python/Go clients that serialize unset fields as `null` interoperate with
+ * Zod `.optional()` and `.default(...)` schemas, while `.nullable()`, `.nullish()`,
+ * and required non-nullable fields keep their exact semantics.
+ */
+export function normalizeNullOptionals(schema: z.ZodType, value: unknown): unknown {
+  let current: z.ZodType | undefined = schema;
+  let def = zodDef(current);
+  while (
+    def !== undefined &&
+    (def.type === "optional" ||
+      def.type === "default" ||
+      def.type === "prefault" ||
+      def.type === "nullable" ||
+      def.type === "readonly" ||
+      def.type === "catch")
+  ) {
+    current = def.innerType;
+    def = zodDef(current);
+  }
+  if (def === undefined) return value;
+  if (def.type === "pipe" && def.in !== undefined) {
+    return normalizeNullOptionals(def.in, value);
+  }
+  if (def.type === "object" && def.shape !== undefined && isPlainObject(value)) {
+    let copy: Record<string, unknown> | undefined;
+    for (const [key, fieldSchema] of Object.entries(def.shape)) {
+      if (!Object.hasOwn(value, key)) continue;
+      const raw = value[key];
+      if (raw === null && isOptionalInput(fieldSchema) && !acceptsNull(fieldSchema)) {
+        copy ??= { ...value };
+        delete copy[key];
+        continue;
+      }
+      const next = normalizeNullOptionals(fieldSchema, raw);
+      if (next !== raw) {
+        copy ??= { ...value };
+        copy[key] = next;
+      }
+    }
+    return copy ?? value;
+  }
+  if (def.type === "array" && def.element !== undefined && Array.isArray(value)) {
+    let copy: unknown[] | undefined;
+    for (let i = 0; i < value.length; i += 1) {
+      const next = normalizeNullOptionals(def.element, value[i]);
+      if (next !== value[i]) {
+        copy ??= [...value];
+        copy[i] = next;
+      }
+    }
+    return copy ?? value;
+  }
+  if (def.type === "record" && def.valueType !== undefined && isPlainObject(value)) {
+    let copy: Record<string, unknown> | undefined;
+    for (const [key, entryVal] of Object.entries(value)) {
+      const next = normalizeNullOptionals(def.valueType, entryVal);
+      if (next !== entryVal) {
+        copy ??= { ...value };
+        copy[key] = next;
+      }
+    }
+    return copy ?? value;
+  }
+  return value;
+}
+
 /**
  * Parse a payload: the parsed value (defaults applied, unknown fields dropped)
  * or the error for whoever is at fault.
  */
 export function validatePayload(schema: z.ZodType | undefined, value: unknown, subject: ValidationSubject): unknown {
   if (schema === undefined) return value;
-  const result = schema.safeParse(value);
+  const input = subject === "request" || subject === "input_item" ? normalizeNullOptionals(schema, value) : value;
+  const result = schema.safeParse(input);
   if (result.success) return result.data;
   const violations = result.error.issues.map((issue) => zodViolation(issue, value));
   if (subject === "response" || subject === "output_item") {

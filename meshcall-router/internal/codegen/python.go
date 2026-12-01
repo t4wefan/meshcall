@@ -256,9 +256,58 @@ func pyParameterNames(m *contract.Method) []string {
 	return names
 }
 
+func pySchemaAllowsNull(schema *contract.Object) bool {
+	if schema == nil {
+		return false
+	}
+	if schema.Str("type") == "null" {
+		return true
+	}
+	if t, ok := schema.Values["type"].([]any); ok {
+		for _, item := range t {
+			if item == "null" {
+				return true
+			}
+		}
+	}
+	for _, keyword := range []string{"anyOf", "oneOf"} {
+		if variants, ok := schema.Values[keyword].([]any); ok {
+			for _, v := range variants {
+				if obj, _ := v.(*contract.Object); obj != nil && pySchemaAllowsNull(obj) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func pyRequiredAfter(m *contract.Method, required map[string]bool) []bool {
+	out := make([]bool, len(m.Parameters))
+	later := m.Stream == "client_stream"
+	for i := len(m.Parameters) - 1; i >= 0; i-- {
+		out[i] = later
+		if required[m.Parameters[i]] {
+			later = true
+		}
+	}
+	return out
+}
+
+func pyOmitWhenNone(m *contract.Method, field string, prop *contract.Object, required map[string]bool, requiredAfter bool) bool {
+	if required[field] {
+		return false
+	}
+	if prop != nil && prop.Has("default") && prop.Values["default"] != nil {
+		return requiredAfter && m.Stream != "client_stream"
+	}
+	return true
+}
+
 func pyParameters(m *contract.Method, registry *typeRegistry) []string {
 	properties := m.Request.Schema.Obj("properties")
 	required := stringSet(m.Request.Schema.Strings("required"))
+	requiredAfter := pyRequiredAfter(m, required)
 	defNames := registry.DefinitionNames(m.Request)
 	locals := pyParameterNames(m)
 	var params []string
@@ -269,13 +318,29 @@ func pyParameters(m *contract.Method, registry *typeRegistry) []string {
 			panic(genError("Request parameter " + pyStringRepr(field) + " is missing from " + m.Request.Qualname))
 		}
 		t := pyType(prop, defNames)
+		optT := t
+		if !pySchemaAllowsNull(prop) {
+			optT += " | None"
+		}
 		switch {
-		case required[field] || m.Stream == "client_stream":
+		case required[field]:
 			params = append(params, local+": "+t)
-		case prop.Has("default"):
-			params = append(params, local+": "+t+" = "+pyRepr(prop.Values["default"]))
+		case prop.Has("default") && prop.Values["default"] != nil:
+			if requiredAfter[i] {
+				if m.Stream == "client_stream" {
+					params = append(params, local+": "+t)
+				} else {
+					params = append(params, local+": "+optT)
+				}
+			} else {
+				params = append(params, local+": "+t+" = "+pyRepr(prop.Values["default"]))
+			}
 		default:
-			params = append(params, local+": "+t+" | None = None")
+			if requiredAfter[i] {
+				params = append(params, local+": "+optT)
+			} else {
+				params = append(params, local+": "+optT+" = None")
+			}
 		}
 	}
 	return params
@@ -285,17 +350,56 @@ func pyRequestLines(m *contract.Method, requestName string) []string {
 	if len(m.Parameters) == 0 {
 		return []string{"        request = " + requestName + "()"}
 	}
+	properties := m.Request.Schema.Obj("properties")
+	required := stringSet(m.Request.Schema.Strings("required"))
+	requiredAfter := pyRequiredAfter(m, required)
 	locals := pyParameterNames(m)
-	lines := []string{"        request = " + requestName + "("}
+	hasOmit := false
 	for i, field := range m.Parameters {
-		local := locals[i]
-		if pyFieldName(field) != field {
-			lines = append(lines, "            **{"+pyStringRepr(field)+": "+local+"},")
-		} else {
-			lines = append(lines, "            "+field+"="+local+",")
+		if pyOmitWhenNone(m, field, properties.Obj(field), required, requiredAfter[i]) {
+			hasOmit = true
+			break
 		}
 	}
-	return append(lines, "        )")
+	if !hasOmit {
+		lines := []string{"        request = " + requestName + "("}
+		for i, field := range m.Parameters {
+			local := locals[i]
+			if pyFieldName(field) != field {
+				lines = append(lines, "            **{"+pyStringRepr(field)+": "+local+"},")
+			} else {
+				lines = append(lines, "            "+field+"="+local+",")
+			}
+		}
+		return append(lines, "        )")
+	}
+	var always [][2]string
+	var conditional [][2]string
+	for i, field := range m.Parameters {
+		local := locals[i]
+		if pyOmitWhenNone(m, field, properties.Obj(field), required, requiredAfter[i]) {
+			conditional = append(conditional, [2]string{field, local})
+		} else {
+			always = append(always, [2]string{field, local})
+		}
+	}
+	var lines []string
+	if len(always) == 0 {
+		lines = append(lines, "        _request_data: dict[str, object] = {}")
+	} else {
+		lines = append(lines, "        _request_data: dict[str, object] = {")
+		for _, pair := range always {
+			lines = append(lines, "            "+pyStringRepr(pair[0])+": "+pair[1]+",")
+		}
+		lines = append(lines, "        }")
+	}
+	for _, pair := range conditional {
+		lines = append(lines,
+			"        if "+pair[1]+" is not None:",
+			"            _request_data["+pyStringRepr(pair[0])+"] = "+pair[1],
+		)
+	}
+	return append(lines, "        request = "+requestName+".model_validate(_request_data)")
 }
 
 func renderPythonModelDeclarations(registry *typeRegistry) []string {
@@ -375,7 +479,7 @@ func renderPythonModel(name string, schema *contract.Object, defNames map[string
 		fieldName := pyFieldName(propName)
 		fieldType := pyType(prop, defNames)
 		isRequired := required[propName]
-		if !isRequired && !prop.Has("default") {
+		if !isRequired && !prop.Has("default") && !pySchemaAllowsNull(prop) {
 			fieldType += " | None"
 		}
 		def := ""

@@ -78,6 +78,12 @@ matching `meshcall-go/vX.Y.Z` tag.
   `name: T | undefined` instead of `name?: T`, which TypeScript rejected
   (TS1016). Optional fields of client-stream methods are no longer typed as
   required.
+- **Unified optional and nullable field semantics** (Part of #83). Generated
+  Python clients now omit `None` optional fields on the wire via
+  `model_validate` (and accept `None` before later required parameters without
+  syntax errors), while TypeScript servers normalize `null` on `.optional()` and
+  `.default(...)` input fields as omitted while keeping `.nullable()`,
+  `.nullish()`, and required fields strict.
 - **Request parameters that clash with generated names.** A TypeScript client
   method whose request has a field named `options`, `items` or a word strict
   mode reserves (`default`, `delete`, `this`, …) no longer produces a
