@@ -152,3 +152,124 @@ func TestTypeScriptClientImportsEveryModelItUses(t *testing.T) {
 		}
 	}
 }
+
+func TestPythonClientStreamItemsClash(t *testing.T) {
+	contractJSON := `{
+  "protocol": "meshcall/1",
+  "services": [
+    {
+      "name": "test.v1.Files",
+      "source_qualname": "Files",
+      "methods": [
+        {
+          "name": "upload",
+          "stream": "client_stream",
+          "parameters": ["items"],
+          "request": {
+            "qualname": "UploadRequest",
+            "schema": {
+              "type": "object",
+              "properties": {"items": {"type": "integer"}},
+              "required": ["items"]
+            }
+          },
+          "input_item": {
+            "qualname": "Chunk",
+            "schema": {
+              "type": "object",
+              "properties": {"data": {"type": "string"}},
+              "required": ["data"]
+            }
+          },
+          "response": {
+            "qualname": "UploadResult",
+            "schema": {
+              "type": "object",
+              "properties": {"count": {"type": "integer"}},
+              "required": ["count"]
+            }
+          }
+        },
+        {
+          "name": "upload_both",
+          "stream": "client_stream",
+          "parameters": ["items", "items_value"],
+          "request": {
+            "qualname": "UploadBothRequest",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "items": {"type": "integer"},
+                "items_value": {"type": "string"}
+              },
+              "required": ["items", "items_value"]
+            }
+          },
+          "input_item": {
+            "qualname": "Chunk",
+            "schema": {
+              "type": "object",
+              "properties": {"data": {"type": "string"}},
+              "required": ["data"]
+            }
+          },
+          "response": {
+            "qualname": "UploadResult",
+            "schema": {
+              "type": "object",
+              "properties": {"count": {"type": "integer"}},
+              "required": ["count"]
+            }
+          }
+        },
+        {
+          "name": "batch",
+          "stream": "unary",
+          "parameters": ["items"],
+          "request": {
+            "qualname": "BatchRequest",
+            "schema": {
+              "type": "object",
+              "properties": {"items": {"type": "array", "items": {"type": "string"}}},
+              "required": ["items"]
+            }
+          },
+          "response": {
+            "qualname": "UploadResult",
+            "schema": {
+              "type": "object",
+              "properties": {"count": {"type": "integer"}},
+              "required": ["count"]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}`
+	path := filepath.Join(t.TempDir(), "contract.json")
+	if err := os.WriteFile(path, []byte(contractJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := contract.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := doc.Select("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := RenderPythonClient(service, PythonOptions{})
+	for _, want := range []string{
+		"async def upload(\n        self,\n        items_value: int,\n        items: AsyncIterable[Chunk],\n    ) -> UploadResult:",
+		"request = UploadRequest(\n            items=items_value,\n        )",
+		"async def upload_both(\n        self,\n        items_value2: int,\n        items_value: str,\n        items: AsyncIterable[Chunk],\n    ) -> UploadResult:",
+		"request = UploadBothRequest(\n            items=items_value2,\n            items_value=items_value,\n        )",
+		"async def batch(\n        self,\n        items: list[str],\n    ) -> UploadResult:",
+		"request = BatchRequest(\n            items=items,\n        )",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("generated Python missing %q\n---\n%s", want, got)
+		}
+	}
+}
