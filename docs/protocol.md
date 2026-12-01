@@ -722,7 +722,6 @@ URLs (`--cluster-public-url`):
   discovered `ws://` / `wss://` URLs follow configured endpoints, skipping the
   just-failed node/URL when alternatives exist and never downgrading an active
   `wss://` configuration to `ws://`.
->>>>>>> origin/main
 
 ## Timeouts
 
