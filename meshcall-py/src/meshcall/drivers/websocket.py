@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import time
 import uuid
 from collections.abc import Sequence
@@ -70,11 +69,16 @@ from meshcall.protocol import (
 from meshcall.router_auth import RouterCredentials
 from meshcall.transport import (
     DEFAULT_MAX_FRAME_SIZE,
+    ENDPOINTS_SERVICE,
     FrameConnection,
     PeerClosedError,
+    build_failover_uris,
+    filter_discovered_endpoints,
     handshake_error,
+    is_ws_uri,
 )
 from meshcall.tunnel import TUNNEL_CAPABILITY, TUNNEL_HOST_SERVICE
+from meshcall.worker import cancel_and_wait
 
 if TYPE_CHECKING:
     from meshcall.server import ServerRuntime
@@ -140,6 +144,8 @@ class WebSocketClientDriver(ClientDriver):
             raise ValueError("uri list must not be empty")
         self.uri = self.uris[0] if self.uris else None
         self._cursor = 0
+        self._active_uri: str | None = None
+        self._discovered_other: tuple[str, ...] = ()
         self.peer_id = peer_id or uuid.uuid4().hex
         self.max_frame_size = max_frame_size
         self.auth = auth
@@ -150,7 +156,15 @@ class WebSocketClientDriver(ClientDriver):
     @property
     def endpoint(self) -> str | None:
         """The URI of the current (or most recently used) connection."""
+        if self._active_uri is not None:
+            return self._active_uri
         return self.uris[self._cursor % len(self.uris)] if self.uris else None
+
+    def update_discovered_endpoints(
+        self, active_uri: str, other_uris: tuple[str, ...]
+    ) -> None:
+        if self._active_uri == active_uri:
+            self._discovered_other = other_uris
 
     async def connect(self) -> FrameConnection:
         if self._connection is not None:
@@ -158,16 +172,25 @@ class WebSocketClientDriver(ClientDriver):
         if not self.uris:  # a Unix socket or a named pipe
             self._connection = await self._connect_one(None)
             return self._connection
-        # One pass over the endpoints, starting from the last good one.
+        if self._discovered_other:
+            candidates = build_failover_uris(
+                self._discovered_other, self.uris, self._cursor, self._active_uri
+            )
+        else:
+            candidates = [
+                self.uris[(self._cursor + offset) % len(self.uris)]
+                for offset in range(len(self.uris))
+            ]
         last: BaseException | None = None
-        for offset in range(len(self.uris)):
-            index = (self._cursor + offset) % len(self.uris)
+        for uri in candidates:
             try:
-                connection = await self._connect_one(self.uris[index])
+                connection = await self._connect_one(uri)
             except (OSError, ConnectionError, MeshCallError) as exc:
                 last = exc
                 continue
-            self._cursor = index
+            self._active_uri = uri
+            if uri in self.uris:
+                self._cursor = self.uris.index(uri)
             self._connection = connection
             return connection
         assert last is not None
@@ -529,13 +552,16 @@ class _RouterLink:
         self, driver: WebSocketRouterServerDriver, endpoint: str | None
     ) -> None:
         self.driver = driver
+        self.configured_endpoint = endpoint
         self.endpoint = endpoint
         self.connection: FrameConnection | None = None
         self.task: asyncio.Task[None] | None = None
+        self._endpoints_task: asyncio.Task[None] | None = None
+        self._discovered_other: tuple[str, ...] = ()
         self.refused = False
 
     async def register(self, runtime: ServerRuntime) -> None:
-        self.connection = await self._open(runtime)
+        self.connection = await self._open(runtime, self.endpoint)
 
     def refuse(self, runtime: ServerRuntime, error: UnauthenticatedError) -> None:
         """The same credentials fail the same way again: stop reconnecting."""
@@ -548,15 +574,18 @@ class _RouterLink:
         self.refused = True
         self.driver._link_refused(error)
 
-    async def _open(self, runtime: ServerRuntime) -> FrameConnection:
+    async def _open(
+        self, runtime: ServerRuntime, uri: str | None = None
+    ) -> FrameConnection:
         driver = self.driver
         auth = driver.auth
         if driver.auth_source is not None:
             auth = RouterCredentials.bearer(
                 await ask_credential_source(driver.auth_source)
             )
+        target_uri = uri if uri is not None else self.endpoint
         websocket = await _connect_endpoint(
-            uri=self.endpoint,
+            uri=target_uri,
             unix_path=driver.unix_path,
             pipe=driver.pipe,
             max_frame_size=driver.max_frame_size,
@@ -637,27 +666,59 @@ class _RouterLink:
                 initial_failure = False
                 for delay in driver.reconnect.delays():
                     await asyncio.sleep(delay)
-                    try:
-                        self.connection = await self._open(runtime)
-                    except UnauthenticatedError as exc:
-                        if driver.auth_source is None:
-                            self.refuse(runtime, exc)
-                            return
-                        runtime.logger.warning(  # noqa: PLE1205
-                            "Router refused the credential of {}; asking the source again: {}",
-                            where,
-                            exc,
-                        )
-                        continue
-                    except (OSError, ConnectionError, MeshCallError) as exc:
-                        runtime.logger.warning(  # noqa: PLE1205
-                            "Router re-registration failed for {}: {}", where, exc
-                        )
-                        continue
-                    runtime.logger.info(  # noqa: PLE1205
-                        "Router connection restored for {}", where
+                    configured = (
+                        (self.configured_endpoint,)
+                        if self.configured_endpoint is not None
+                        else ()
                     )
-                    break
+                    candidates: list[str | None]
+                    if self._discovered_other and configured:
+                        candidates = list(
+                            build_failover_uris(
+                                self._discovered_other,
+                                configured,
+                                0,
+                                self.endpoint,
+                            )
+                        )
+                    else:
+                        candidates = [self.endpoint]
+                    last_exc: Exception | None = None
+                    for candidate in candidates:
+                        try:
+                            self.connection = await self._open(runtime, candidate)
+                        except UnauthenticatedError as exc:
+                            if driver.auth_source is None:
+                                self.refuse(runtime, exc)
+                                return
+                            runtime.logger.warning(  # noqa: PLE1205
+                                "Router refused the credential of {}; asking the source again: {}",
+                                where,
+                                exc,
+                            )
+                            last_exc = exc
+                            break
+                        except (OSError, ConnectionError, MeshCallError) as exc:
+                            last_exc = exc
+                            continue
+                        self.endpoint = candidate
+                        runtime.logger.info(  # noqa: PLE1205
+                            "Router connection restored for instance {} at {}",
+                            driver.instance_id,
+                            candidate,
+                        )
+                        break
+                    if self.connection is not None:
+                        break
+                    if last_exc is not None and not isinstance(
+                        last_exc, UnauthenticatedError
+                    ):
+                        runtime.logger.warning(  # noqa: PLE1205
+                            "Router re-registration failed for {}: {}", where, last_exc
+                        )
+                    runtime.logger.warning(  # noqa: PLE1205
+                        "Router re-registration failed for {}: {}", where, last_exc
+                    )
                 else:
                     runtime.logger.error(  # noqa: PLE1205
                         "Giving up on Router reconnection for {}", where
@@ -665,7 +726,21 @@ class _RouterLink:
                     return
             connection = self.connection
             assert connection is not None
-            await runtime.serve_connection(connection, from_router=True)
+            endpoints_task: asyncio.Task[None] | None = None
+            if is_ws_uri(self.endpoint):
+                assert self.endpoint is not None
+                endpoints_task = asyncio.create_task(
+                    self._refresh_endpoints_loop(connection, self.endpoint),
+                    name=f"meshcall-server-endpoints-{driver.instance_id}",
+                )
+                self._endpoints_task = endpoints_task
+            try:
+                await runtime.serve_connection(connection, from_router=True)
+            finally:
+                if self._endpoints_task is endpoints_task:
+                    self._endpoints_task = None
+                if endpoints_task is not None and not endpoints_task.done():
+                    await cancel_and_wait(endpoints_task)
             if self.connection is not connection:
                 return  # stop() took the connection away
             self.connection = None
@@ -682,15 +757,39 @@ class _RouterLink:
                     refusal,
                 )
 
+    async def _refresh_endpoints_loop(
+        self, connection: FrameConnection, active_uri: str
+    ) -> None:
+        while self.connection is connection:
+            try:
+                response = await connection.call_router(ENDPOINTS_SERVICE, "list", {})
+            except (OSError, ConnectionError, MeshCallError, TimeoutError):
+                return
+            if isinstance(response, CallErrorFrame):
+                if response.error.code == "method_not_found":
+                    return
+                await asyncio.sleep(5.0)
+                continue
+            assert isinstance(response, CallResultFrame)
+            filtered = filter_discovered_endpoints(active_uri, response.payload)
+            if filtered is None:
+                refresh_after = 60.0
+            else:
+                others, refresh_after = filtered
+                if self.connection is connection and self.endpoint == active_uri:
+                    self._discovered_other = others
+            await asyncio.sleep(refresh_after)
+
     async def close(self) -> None:
+        endpoints_task, self._endpoints_task = self._endpoints_task, None
         connection, self.connection = self.connection, None
         task, self.task = self.task, None
+        if endpoints_task is not None:
+            await cancel_and_wait(endpoints_task)
         if connection is not None:
             await connection.close()
         if task is not None:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            await cancel_and_wait(task)
 
 
 async def _tunnel_host_call(

@@ -13,6 +13,7 @@ import {
   type ClientHandshake, type E2EIdentity, type E2ESession,
 } from "./e2e.js";
 import { askCredentialSource, CredentialSourceError, isRouterRefusal, type CredentialSource } from "./credentials.js";
+import { buildFailoverEndpoints, ENDPOINTS_SERVICE, filterDiscoveredEndpoints, isWebSocketUrl } from "./endpoints.js";
 import { AsyncQueue, CreditWindow, INITIAL_STREAM_CREDIT } from "./flow.js";
 import {
   clientDeadlineGraceMs,
@@ -252,6 +253,13 @@ export class MeshCallClient implements MeshCallRpc {
   private readonly endpoints: ReadonlyArray<WebSocketEndpoint>;
   /** Index of the endpoint in use (or to try first); advances on failure. */
   private cursor = 0;
+  private activeEndpoint: WebSocketEndpoint | undefined;
+  private discoveredOther: string[] = [];
+  private endpointsTimer: ReturnType<typeof setTimeout> | undefined;
+  private readonly internalCalls = new Map<string, {
+    resolve: (frame: Frame) => void;
+    reject: (error: unknown) => void;
+  }>();
 
   /**
    * `url` may be a list of endpoints: they are tried in order starting from
@@ -331,7 +339,7 @@ export class MeshCallClient implements MeshCallRpc {
   /** The endpoint of the current (or most recently used) connection. */
   public get endpoint(): WebSocketEndpoint {
     if (this.root !== this) return this.root.endpoint;
-    return this.endpoints[this.cursor % this.endpoints.length] as WebSocketEndpoint;
+    return this.activeEndpoint ?? (this.endpoints[this.cursor % this.endpoints.length] as WebSocketEndpoint);
   }
 
   private async openWithRetry(): Promise<void> {
@@ -441,6 +449,10 @@ export class MeshCallClient implements MeshCallRpc {
 
   private detach(socket: WebSocket, error: unknown): void {
     if (this.socket !== socket) return;
+    if (this.endpointsTimer !== undefined) {
+      clearTimeout(this.endpointsTimer);
+      this.endpointsTimer = undefined;
+    }
     this.socket = undefined;
     this.writer?.close(error instanceof Error ? error : undefined);
     this.writer = undefined;
@@ -448,6 +460,8 @@ export class MeshCallClient implements MeshCallRpc {
     this.liveness = undefined;
     this.e2e = undefined;
     this.rejectAll(error);
+    for (const pending of this.internalCalls.values()) pending.reject(error);
+    this.internalCalls.clear();
     this.sealedCalls.clear();
   }
 
@@ -606,6 +620,10 @@ export class MeshCallClient implements MeshCallRpc {
   public async close(): Promise<void> {
     if (!this.ownsRoot) return;
     this.closed = true;
+    if (this.endpointsTimer !== undefined) {
+      clearTimeout(this.endpointsTimer);
+      this.endpointsTimer = undefined;
+    }
     const sockets = new Set([this.socket, this.connectingSocket]);
     this.socket = undefined;
     this.connectingSocket = undefined;
@@ -613,8 +631,59 @@ export class MeshCallClient implements MeshCallRpc {
     this.liveness = undefined;
     this.writer?.close();
     this.writer = undefined;
-    this.rejectAll(new UnavailableError("Client is closed"));
+    const closedErr = new UnavailableError("Client is closed");
+    this.rejectAll(closedErr);
+    for (const pending of this.internalCalls.values()) pending.reject(closedErr);
+    this.internalCalls.clear();
     await Promise.all([...sockets].map((socket) => socket === undefined ? undefined : closeSocket(socket)));
+  }
+
+  private async callInternal(socket: WebSocket, writer: FrameWriter, service: string, method: string, payload: unknown): Promise<Frame> {
+    const callId = newCallId();
+    return new Promise<Frame>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.internalCalls.delete(callId);
+        reject(new DeadlineExceededError("Endpoints request timed out"));
+      }, 5_000);
+      timer.unref?.();
+      this.internalCalls.set(callId, {
+        resolve: (frame) => { clearTimeout(timer); resolve(frame); },
+        reject: (err) => { clearTimeout(timer); reject(err); },
+      });
+      void writer.send({ kind: "call.open", call_id: callId, service, method, payload, timeout_ms: 5_000 }).catch((err) => {
+        clearTimeout(timer);
+        this.internalCalls.delete(callId);
+        reject(err);
+      });
+      void socket;
+    });
+  }
+
+  private async refreshEndpoints(socket: WebSocket, activeUrl: string): Promise<void> {
+    if (this.socket !== socket || this.writer === undefined) return;
+    let nextMs = 60_000;
+    try {
+      const frame = await this.callInternal(socket, this.writer, ENDPOINTS_SERVICE, "list", {});
+      if (this.socket !== socket) return;
+      if (frame.kind === "call.error") {
+        if (frame.error.code === "method_not_found") return;
+        nextMs = 5_000;
+      } else if (frame.kind === "call.result") {
+        const filtered = filterDiscoveredEndpoints(activeUrl, frame.payload);
+        if (filtered !== undefined) {
+          this.discoveredOther = filtered.others;
+          nextMs = filtered.refreshAfterMs;
+        }
+      }
+    } catch {
+      return;
+    }
+    if (this.socket !== socket || this.closed) return;
+    this.endpointsTimer = setTimeout(() => {
+      this.endpointsTimer = undefined;
+      void this.refreshEndpoints(socket, activeUrl);
+    }, nextMs);
+    this.endpointsTimer.unref?.();
   }
 
   public async [Symbol.asyncDispose](): Promise<void> {
@@ -681,6 +750,12 @@ export class MeshCallClient implements MeshCallRpc {
       resolveResult = resolve;
       rejectResult = reject;
     });
+    // The caller awaits `result` only after the call.open frame is written,
+    // which waits for the socket. A deadline or abort in that window rejects
+    // it with nobody holding it yet; Node would report an unhandled rejection
+    // and hosts that exit on those would go down. The caller still receives
+    // the same error from the same promise.
+    result.catch(() => undefined);
     const pending: PendingCall = {
       resolve: (value) => resolveResult(value as Response),
       reject: rejectResult,
@@ -789,14 +864,24 @@ export class MeshCallClient implements MeshCallRpc {
     return frame;
   }
 
-  /** One pass over the endpoints, starting from the last good one. */
+  /** One pass over candidate endpoints: discovered alternate edges first after a loss. */
   private async openAnyEndpoint(): Promise<void> {
+    const candidates: WebSocketEndpoint[] = this.everConnected && this.discoveredOther.length > 0
+      ? buildFailoverEndpoints(
+        this.discoveredOther,
+        this.endpoints,
+        this.cursor,
+        isWebSocketUrl(this.activeEndpoint) ? this.activeEndpoint : undefined,
+      )
+      : Array.from({ length: this.endpoints.length }, (_, offset) =>
+        this.endpoints[(this.cursor + offset) % this.endpoints.length] as WebSocketEndpoint);
     let last: unknown;
-    for (let offset = 0; offset < this.endpoints.length; offset += 1) {
-      const index = (this.cursor + offset) % this.endpoints.length;
+    for (const endpoint of candidates) {
       try {
-        await this.open(this.endpoints[index] as WebSocketEndpoint, await this.currentAuth());
-        this.cursor = index;
+        await this.open(endpoint, await this.currentAuth());
+        this.activeEndpoint = endpoint;
+        const configuredIdx = this.endpoints.indexOf(endpoint);
+        if (configuredIdx >= 0) this.cursor = configuredIdx;
         return;
       } catch (error) {
         last = error;
@@ -852,6 +937,9 @@ export class MeshCallClient implements MeshCallRpc {
           this.inbound = Promise.resolve();
           liveness.start();
           clearTimeout(timer);
+          if (isWebSocketUrl(endpoint)) {
+            void this.refreshEndpoints(socket, endpoint);
+          }
           resolve();
         };
         // After hello.ack on an E2E tunnel: the instance must answer the
@@ -995,6 +1083,12 @@ export class MeshCallClient implements MeshCallRpc {
   }
 
   private route(frame: Frame): void {
+    if ((frame.kind === "call.result" || frame.kind === "call.error") && this.internalCalls.has(frame.call_id)) {
+      const pending = this.internalCalls.get(frame.call_id);
+      this.internalCalls.delete(frame.call_id);
+      pending?.resolve(frame);
+      return;
+    }
     if (frame.kind === "stream.window") {
       this.handleWindow(frame);
     } else if (frame.kind === "stream.item") {

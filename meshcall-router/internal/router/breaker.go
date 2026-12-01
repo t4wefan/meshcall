@@ -40,21 +40,34 @@ func (h *health) state(now time.Time) breakerState {
 	}
 }
 
-// admit reports whether the instance may receive a call now; for a half-open
-// breaker only one probe is admitted at a time.
-func (h *health) admit(now time.Time) bool {
+// canAdmit reports whether the instance may receive a call now without
+// consuming a half-open probe slot.
+func (h *health) canAdmit(now time.Time) bool {
 	switch h.state(now) {
 	case breakerClosed:
 		return true
 	case breakerHalfOpen:
-		if h.probing {
-			return false
-		}
-		h.probing = true
-		return true
+		return !h.probing
 	default:
 		return false
 	}
+}
+
+// markProbe marks an active half-open probe when an instance is actually chosen.
+func (h *health) markProbe(now time.Time) {
+	if h.state(now) == breakerHalfOpen {
+		h.probing = true
+	}
+}
+
+// admit reports whether the instance may receive a call now; for a half-open
+// breaker only one probe is admitted at a time.
+func (h *health) admit(now time.Time) bool {
+	if !h.canAdmit(now) {
+		return false
+	}
+	h.markProbe(now)
+	return true
 }
 
 // observe records the outcome of a call routed to the instance. Called under

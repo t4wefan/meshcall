@@ -49,10 +49,14 @@ from meshcall.protocol import (
 from meshcall.server import INITIAL_STREAM_CREDIT
 from meshcall.streams import RpcDuplexClient, RpcServerStream
 from meshcall.transport import (
+    ENDPOINTS_SERVICE,
     FrameConnection,
     connection_lost,
+    filter_discovered_endpoints,
     is_frame_too_large,
+    is_ws_uri,
 )
+from meshcall.worker import cancel_and_wait
 
 if TYPE_CHECKING:
     from meshcall.router import Mesh
@@ -122,6 +126,7 @@ class ClientBase:
         self._background: set[asyncio.Task[None]] = set()
         self._state_lock = asyncio.Lock()
         self._receive_task: asyncio.Task[None] | None = None
+        self._endpoints_task: asyncio.Task[None] | None = None
         self._ever_connected = False
         # The Router's 4401 answer (revoked or expired credentials): later
         # calls fail with it, reason included, instead of reconnecting.
@@ -224,6 +229,15 @@ class ClientBase:
                 self._receive_loop(self._connection),
                 name="meshcall-client-receiver",
             )
+            endpoint = getattr(self.driver, "endpoint", None)
+            if callable(
+                getattr(self.driver, "update_discovered_endpoints", None)
+            ) and is_ws_uri(endpoint):
+                assert isinstance(endpoint, str)
+                self._endpoints_task = asyncio.create_task(
+                    self._refresh_endpoints_loop(self._connection, endpoint),
+                    name="meshcall-client-endpoints",
+                )
 
     async def _reset_connection(self, stale: object | None = None) -> None:
         """Drop the connection (its session is stale); the next call reconnects.
@@ -233,6 +247,9 @@ class ClientBase:
             if self._connection is not None and stale in (None, self._connection):
                 self._connection = None
                 self._receive_task = None
+                endpoints_task, self._endpoints_task = self._endpoints_task, None
+                if endpoints_task is not None:
+                    await cancel_and_wait(endpoints_task)
                 with contextlib.suppress(Exception):
                     await self.driver.close()
 
@@ -242,13 +259,14 @@ class ClientBase:
                 await self._root.stop()
             return
         async with self._state_lock:
+            endpoints_task, self._endpoints_task = self._endpoints_task, None
             receive_task, self._receive_task = self._receive_task, None
             self._connection = None
             await self.driver.close()
+            if endpoints_task is not None:
+                await cancel_and_wait(endpoints_task)
             if receive_task is not None:
-                receive_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await receive_task
+                await cancel_and_wait(receive_task)
             calls = tuple(self._calls.values())
             self._calls.clear()
             for call in calls:
@@ -429,10 +447,7 @@ class ClientBase:
                 raise
             finally:
                 info.trailers = call.trailers
-                if not pump.done():
-                    pump.cancel()
-                with contextlib.suppress(asyncio.CancelledError, MeshCallError):
-                    await pump
+                await cancel_and_wait(pump, MeshCallError)
             return result
 
         return await root._run_chain(info, innermost)
@@ -658,12 +673,41 @@ class ClientBase:
                 if self._connection is connection:
                     self._connection = None
                     self._receive_task = None
+                    endpoints_task, self._endpoints_task = self._endpoints_task, None
+                    if endpoints_task is not None:
+                        endpoints_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await endpoints_task
                     with contextlib.suppress(Exception):
                         await self.driver.close()
                 calls = tuple(self._calls.values())
                 self._calls.clear()
                 for call in calls:
                     await call.fail(failure)
+
+    async def _refresh_endpoints_loop(
+        self, connection: FrameConnection, active_uri: str
+    ) -> None:
+        while self._connection is connection:
+            try:
+                response = await connection.call_router(ENDPOINTS_SERVICE, "list", {})
+            except (OSError, ConnectionError, MeshCallError, TimeoutError):
+                return
+            if isinstance(response, CallErrorFrame):
+                if response.error.code == "method_not_found":
+                    return
+                await asyncio.sleep(5.0)
+                continue
+            assert isinstance(response, CallResultFrame)
+            filtered = filter_discovered_endpoints(active_uri, response.payload)
+            if filtered is None:
+                refresh_after = 60.0
+            else:
+                others, refresh_after = filtered
+                updater = getattr(self.driver, "update_discovered_endpoints", None)
+                if self._connection is connection and callable(updater):
+                    updater(active_uri, others)
+            await asyncio.sleep(refresh_after)
 
     async def _dispatch(self, frame: Frame) -> None:
         call_id = getattr(frame, "call_id", None)

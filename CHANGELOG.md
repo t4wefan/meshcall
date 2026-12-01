@@ -27,6 +27,57 @@ matching `meshcall-go/vX.Y.Z` tag.
   `CredentialSourceError`. Swift and the JVM do not have it yet. See
   docs/protocol.md → Credential sources.
 
+### Changed
+
+- **Generated clients of targeted services are bound to one instance**
+  (breaking). The instance is passed once, when the client is constructed,
+  instead of on every call, in every generated language:
+  `ActorClient(mesh, instance="a")` (Python), `new ActorClient(mesh, "a")`
+  (TypeScript), `NewActorClient(mesh, "a")` (Go),
+  `ActorClient(rpc, instance: "a")` (Swift), `ActorClient(rpc, "a")`
+  (Kotlin). Methods no longer take `instance`, per-call options cannot
+  override it, and `with_options` / `withOptions` keep it. On a tunnel,
+  construct the client with the tunnel's instance id. To call another
+  instance, make another client; it shares the Mesh. Raw calls
+  (`mesh.call_unary(..., instance=...)`, `mesh.unary(..., { instance })`) are
+  unchanged.
+- **Generated TypeScript clients take any `MeshCallRpc`.** A service with a
+  duplex method used to require `MeshCallClient`; every generated client now
+  accepts `MeshCallClient`, `meshcall/web`'s `HttpTransport`, a `Mesh` or an
+  application's own wrapper, and a duplex method throws a `TypeError` when the
+  client it was given has no duplex calls.
+- **Python handlers run on the server's own event loop.** `RpcServer`,
+  `mesh.serve()` and `mesh.run()` now run handlers, validation and stream
+  iteration on the loop that started the server instead of a dedicated
+  worker thread, so handlers can use the application's async clients, pools
+  and locks (asyncpg, redis.asyncio, httpx, another `Mesh`) without bridging
+  back to that loop. Handlers must not block the loop synchronously; move
+  blocking work to `asyncio.to_thread`. `isolate_handlers=True` restores the
+  previous worker-thread behaviour.
+
+### Fixed
+
+- **Nested objects in TypeScript contracts get named types.** zod inlines
+  every nested object, so generated TypeScript typed them as
+  `Record<string, unknown>`. The generator now emits an interface for each,
+  named by its path (`ListResponse` → `ListResponseSessionsItem`), while the
+  client still validates received payloads against the original schema.
+- **Generated TypeScript for targeted services compiles** (#73). Optional
+  request fields that come before a required parameter (a later required
+  field, a targeted method's `options`, a client stream's `items`) are now
+  `name: T | undefined` instead of `name?: T`, which TypeScript rejected
+  (TS1016). Optional fields of client-stream methods are no longer typed as
+  required.
+- **Request parameters that clash with generated names.** A TypeScript client
+  method whose request has a field named `options`, `items` or a word strict
+  mode reserves (`default`, `delete`, `this`, …) no longer produces a
+  duplicate or invalid parameter; the parameter gets a `Value` suffix and the
+  request still sends the field under its own name.
+- TypeScript: a unary or client-stream call whose signal aborted or whose
+  local deadline passed while its `call.open` frame was still being written
+  (a busy socket) left an unhandled promise rejection, which takes down
+  processes that exit on those. The caller still receives the same error.
+
 ## [0.4.0] - 2026-11-21
 
 ### Added

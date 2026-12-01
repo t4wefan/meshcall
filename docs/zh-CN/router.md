@@ -60,7 +60,7 @@ Router 在内存中仅维护四张轻量表：客户端连接表、服务实例�
   - 实例已达 `max_inflight` 上限 → 返回 `resource_exhausted`（`reason: "overloaded"`，可重试）。
 - **强制定向服务（`targeted=True`）**：当服务每个实例持有独立状态（例如加载了不同模型的 GPU Worker、内存 Actor）时，可在定义服务时声明 `targeted=True`（Python `@service(..., targeted=True)`，TS `@service(name, { targeted: true, … })`）：
   - 未携带 `instance_id` 的调用会在路由前被直接拒绝，返回 `invalid_argument`（`reason: "instance_required"`）；所有实例必须在该标志上保持一致；
-  - 生成的客户端会将 `instance` 作为必填参数，在编译期杜绝漏传；`router inspect` 将此类服务标记为 `[targeted]`，`meshcall call … --instance ID` 可点名调用。
+  - 生成的客户端在构造时绑定一个 `instance`（例如 `new ActorClient(mesh, "a")`），在编译期杜绝漏传，单次调用也无法改投别的实例；`router inspect` 将此类服务标记为 `[targeted]`，`meshcall call … --instance ID` 可点名调用。
 
 ---
 
@@ -83,15 +83,20 @@ Router 在内存中仅维护四张轻量表：客户端连接表、服务实例�
 
 ---
 
-## 4. 无状态多 Router 高可用部署（Multi-Router HA）
+## 4. Router 集群高可用部署（Multi-Router Cluster）
 
-MeshCall 不需要复杂的分布式共识（Raft/Etcd）即可实现 Router 层高可用：
+多个边缘 `meshcall-router` 节点可通过共享 **etcd** 组成集群，共享成员状态与实例目录，并在节点之间保持经过认证的长连接链路转发调用：
 
-直接部署多个相互独立的 `meshcall-router` 进程，并将端点列表传入 `Router`：Python `Router(["ws://r1:8765", "ws://r2:8765"])`、TypeScript `new Router(["ws://r1:8765", "ws://r2:8765"])`、Go `meshcall.NewRouter("ws://r1:8765", "ws://r2:8765")`，然后传给 `Mesh(router)`：
-- **挂载服务时**：`Mesh` 会为列表中的每个 Router 建立独立的注册连接与重连循环，只要任意一个 Router 接受即启动成功。
-- **发起客户端调用时**：`Mesh` 优先使用当前活跃 Router，一旦连接失败立即切换到列表中的下一个 Router，并在重连时从最近健康的节点恢复。
-
-由于每个 Router 都能看到每个实例，且不持有对端无法重建的状态，Router 之间无需协调。负载均衡、去重与熔断都是按 Router 独立进行的：发往两个不同 Router 的重复幂等调用可能执行两次，遵守幂等键的 Handler 可以容忍这一点。
+- **单引导地址接入**：服务与客户端只需向 `Router(...)` 配置一个引导地址（或边缘节点前的 DNS / 负载均衡器）。边缘节点可通过 `--cluster-public-url` 广播集群公网地址，Go、Python 与 TypeScript 运行时会自动调用 `meshcall.router.v1.Endpoints/list` 发现集群其余边缘并在断线重连时自动故障转移。本机 Router（`--unix-socket` / `--pipe` 或 `LocalRouter`）始终独立运行，不加入集群。
+- **已实现集群范围与后续规划**：现已支持集群成员租约、共享实例目录、跨节点定向实例调用（`instance_id`）、跨节点无目标负载均衡（`round_robin` / `least_inflight` / `random` 优先本机并在满载或熔断时跨节点溢出，`sticky` 与 `disabled` 全集群一致）、基于一致性哈希去重归属节点的跨节点幂等去重、跨节点共享临时 Token（`AuthService`）、共享隧道（`TunnelService`/`TunnelHost`，含端到端加密与跨节点宿主故障转移）、全局吊销与全集群视图（`Registry` / `GET /v1/services` / `router inspect`），以及内置 `meshcall.router.v1.Endpoints` 服务和 Go / Python / TypeScript 客户端与服务端的自动边缘故障转移（Swift 与 JVM 运行时将在 #88 后续跟进）。
+- **集群配置参数**（均支持 `MESHCALL_ROUTER_<FLAG>` 环境变量）：
+  - `--cluster-etcd`：逗号分隔的 etcd 端点，设置即开启集群模式（不可与 `--unix-socket` 或 `--pipe` 同用）。
+  - `--cluster-public-url`：逗号分隔的 `ws://` / `wss://` 公网接入地址，经由 `meshcall.router.v1.Endpoints/list` 对外广播。
+  - `--cluster-listen`：节点间私网链路监听地址；若其他节点需要拨号不同地址，另设 `--cluster-advertise`。
+  - `--cluster-key-file`（或内联环境变量 `MESHCALL_ROUTER_CLUSTER_KEY`）：节点间链路共享密钥（至少 16 字节）；可选配 `--cluster-tls-cert`、`--cluster-tls-key`、`--cluster-tls-ca` 开启双向 TLS。
+  - `--cluster-name`（默认 `meshcall`）、`--node-id`（默认随机）、`--cluster-lease-ttl`（默认 `10s`）、`--cluster-offline-grace`（默认 `60s`）、`--cluster-store-grace`（默认 `5m`），以及 etcd TLS/账密参数（`--cluster-etcd-ca`、`--cluster-etcd-cert`、`--cluster-etcd-key`、`MESHCALL_ROUTER_CLUSTER_ETCD_USERNAME`、`MESHCALL_ROUTER_CLUSTER_ETCD_PASSWORD`）。
+- **etcd 不可用时的降级语义**：需要写入存储的操作（如新实例注册、Token 签发/续期/吊销、隧道签发/吊销）会返回可重试的 `4503` / `cluster_store_unavailable`。在 `--cluster-store-grace` 宽限期内，已缓存的临时 Token 与隧道仍允许新连接接入；超时后新的临时 Token/隧道握手将返回 HTTP `503` / `cluster_store_unavailable`（避免存储长期失联时绕过吊销），但静态 Basic/API Key 与已建立连接、在途调用不受影响；`/readyz` 保持返回 `200` 并在响应中报告 `"cluster_store":"unavailable"`（避免负载均衡器在存储抖动时摘除全部边缘节点），同时在指标与 `meshcall router inspect` 中体现。
+- **节点丢失与重连**：边缘节点退出或租约过期后，其他节点在 `--cluster-offline-grace` 宽限期内对发往其原实例的定向调用返回可重试的 `instance_offline`（链路中断的在途转发调用返回可重试的 `node_lost`）；若原实例在旧租约过期前抢先重连到新边缘，新边缘会返回可重试的 `4503` `instance_id_held`，让实例退避重试而非永久放弃。
 
 ### 发送队列与背压
 
@@ -202,6 +207,10 @@ meshcall call demo.v1.Counter.add '{"a": 1, "b": 2}' --http   # 通过 HTTP 调�
 | `meshcall_router_instance_inflight` | gauge | `service`, `instance` |
 | `meshcall_router_instance_breaker_open` | gauge | `service`, `instance` |
 | `meshcall_router_outbox_drops_total` | counter | |
+| `meshcall_router_cluster_store_up` | gauge | |
+| `meshcall_router_cluster_nodes` | gauge | |
+| `meshcall_router_cluster_links` | gauge | |
+| `meshcall_router_cluster_forwarded_calls_total` | counter | `direction`（`out`, `in`） |
 
 调用在结束时计数（实例应答、客户端取消、Router 超时或随实例丢失）；在 `call.open` 时被 Router 拒绝的调用以拒绝的错误码计数。调用无人注册的服务或方法时，`service` 与 `method` 标签为空，调用方无法借此制造标签值。时长从 Router 看到 `call.open` 计到终止帧。所有指标随进程重置。
 

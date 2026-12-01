@@ -5,6 +5,7 @@ import { dirname } from "node:path";
 import WebSocket, { WebSocketServer, type RawData } from "ws";
 
 import { closeSocket, createSocket, namedPipePath, unixSocketPath, type WebSocketEndpoint } from "./endpoint.js";
+import { buildFailoverEndpoints, ENDPOINTS_SERVICE, filterDiscoveredEndpoints, isWebSocketUrl } from "./endpoints.js";
 import { bindService, contractEntry } from "./contract.js";
 import { contractWarnings, renderWarning } from "./diagnostics.js";
 import { closeError, DeadlineExceededError, handshakeError, ProtocolError, UnauthenticatedError, UnavailableError } from "./errors.js";
@@ -45,9 +46,12 @@ export interface RouterConnectionOptions {
 }
 
 interface RouterLink {
-  readonly endpoint: WebSocketEndpoint;
+  readonly configuredEndpoint: WebSocketEndpoint;
+  endpoint: WebSocketEndpoint;
+  discoveredOther: string[];
   socket: WebSocket | undefined;
   timer: ReturnType<typeof setTimeout> | undefined;
+  endpointsTimer: ReturnType<typeof setTimeout> | undefined;
   /** The Router refused the credentials; no more attempts. */
   refused?: boolean;
 }
@@ -256,11 +260,32 @@ export class MeshCallServer {
         if (!this.routerConnected) this.running = false;
         return;
       }
+      const attemptConnect = async (): Promise<void> => {
+        const candidates = link.discoveredOther.length > 0
+          ? buildFailoverEndpoints(
+            link.discoveredOther,
+            [link.configuredEndpoint],
+            0,
+            isWebSocketUrl(link.endpoint) ? link.endpoint : undefined,
+          )
+          : [link.endpoint];
+        let lastError: unknown;
+        for (const candidate of candidates) {
+          try {
+            await this.startRouterLink(router, link, candidate);
+            this.logger.info("Router connection restored for instance %s at %s", this.instanceId, JSON.stringify(candidate));
+            return;
+          } catch (error) {
+            if (error instanceof UnauthenticatedError) throw error;
+            lastError = error;
+          }
+        }
+        throw lastError;
+      };
       link.timer = setTimeout(() => {
         link.timer = undefined;
         if (this.stopping) return;
-        this.startRouterLink(router, link).then(
-          () => this.logger.info("Router connection restored for %s", where),
+        attemptConnect().catch(
           (error: unknown) => {
             if (error instanceof UnauthenticatedError && router.authSource === undefined) {
               this.refuseLink(link, error);
@@ -358,7 +383,9 @@ export class MeshCallServer {
     this.running = false;
     for (const link of this.routerLinks) {
       if (link.timer !== undefined) clearTimeout(link.timer);
+      if (link.endpointsTimer !== undefined) clearTimeout(link.endpointsTimer);
       link.timer = undefined;
+      link.endpointsTimer = undefined;
       link.socket = undefined;
     }
     this.routerLinks.length = 0;
@@ -407,6 +434,10 @@ export class MeshCallServer {
       const link = this.routerLinks.find((candidate) => candidate.socket === socket);
       if (link !== undefined) {
         link.socket = undefined;
+        if (link.endpointsTimer !== undefined) {
+          clearTimeout(link.endpointsTimer);
+          link.endpointsTimer = undefined;
+        }
         const refusal = closeError(code, reason.toString());
         if (refusal instanceof UnauthenticatedError && !this.stopping) this.refuseLink(link, refusal);
         else this.scheduleRouterReconnect(link);
@@ -484,7 +515,12 @@ export class MeshCallServer {
       ? [...(router.endpoint as ReadonlyArray<WebSocketEndpoint>)] : [router.endpoint as WebSocketEndpoint];
     if (endpoints.length === 0) throw new RangeError("At least one Router endpoint is required");
     this.routerLinks.length = 0;
-    for (const endpoint of endpoints) this.routerLinks.push({ endpoint, socket: undefined, timer: undefined });
+    for (const endpoint of endpoints) {
+      this.routerLinks.push({
+        configuredEndpoint: endpoint, endpoint, discoveredOther: [],
+        socket: undefined, timer: undefined, endpointsTimer: undefined,
+      });
+    }
     const results = await Promise.allSettled(this.routerLinks.map((link) => this.startRouterLink(router, link)));
     if (results.every((r) => r.status === "rejected")) {
       throw (results[0] as PromiseRejectedResult).reason;
@@ -503,9 +539,13 @@ export class MeshCallServer {
     });
   }
 
-  private async startRouterLink(router: RouterConnectionOptions, link: RouterLink): Promise<void> {
+  private async startRouterLink(
+    router: RouterConnectionOptions,
+    link: RouterLink,
+    targetEndpoint: WebSocketEndpoint = link.endpoint,
+  ): Promise<void> {
     const auth = router.authSource === undefined ? router.auth : { token: await askCredentialSource(router.authSource) };
-    const socket = createSocket(link.endpoint, this.maxFrameSize, this.handshakeTimeout, auth);
+    const socket = createSocket(targetEndpoint, this.maxFrameSize, this.handshakeTimeout, auth);
     // link.socket is set only once registered: a failed attempt is retried by
     // the caller, and must neither start a second reconnect loop when it
     // closes nor displace a registration another attempt already holds.
@@ -559,8 +599,12 @@ export class MeshCallServer {
               fail(new UnavailableError("Server is stopping"));
               return;
             }
+            link.endpoint = targetEndpoint;
             link.socket = socket;
             liveness.start();
+            if (isWebSocketUrl(targetEndpoint)) {
+              void this.refreshLinkEndpoints(link, socket, session, targetEndpoint);
+            }
             resolve();
           } else {
             session.handle(frame);
@@ -570,10 +614,42 @@ export class MeshCallServer {
             session.rejectFrame(error.callId, error.message);
             return;
           }
-          fail(error);
-        }
+            fail(error);
+          }
+        });
       });
-    });
+    }
+
+  private async refreshLinkEndpoints(
+    link: RouterLink,
+    socket: WebSocket,
+    session: ServerSession,
+    activeUrl: string,
+  ): Promise<void> {
+    if (link.socket !== socket || this.stopping) return;
+    let nextMs = 60_000;
+    try {
+      const frame = await session.callRouter(ENDPOINTS_SERVICE, "list", {});
+      if (link.socket !== socket || this.stopping) return;
+      if (frame.kind === "call.error") {
+        if (frame.error.code === "method_not_found") return;
+        nextMs = 5_000;
+      } else if (frame.kind === "call.result") {
+        const filtered = filterDiscoveredEndpoints(activeUrl, frame.payload);
+        if (filtered !== undefined) {
+          link.discoveredOther = filtered.others;
+          nextMs = filtered.refreshAfterMs;
+        }
+      }
+    } catch {
+      return;
+    }
+    if (link.socket !== socket || this.stopping) return;
+    link.endpointsTimer = setTimeout(() => {
+      link.endpointsTimer = undefined;
+      void this.refreshLinkEndpoints(link, socket, session, activeUrl);
+    }, nextMs);
+    link.endpointsTimer.unref?.();
   }
 }
 

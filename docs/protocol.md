@@ -158,7 +158,7 @@ can tell a temporary refusal from a permanent one:
 | HTTP 401 | close 4401 | `unauthenticated` (not retryable) | unknown, expired or revoked credential |
 | HTTP 403 | close 4403 | `permission_denied` (not retryable) | reserved for refusals of a valid identity |
 | HTTP 429 | close 4429 | `resource_exhausted` (retryable) | a tunnel at its `max_connections` |
-| HTTP 503 | close 4503 | `unavailable` (retryable) | the Router is busy verifying passwords |
+| HTTP 503 | close 4503 | `unavailable` (retryable) | the Router is busy verifying passwords, the cluster store is unavailable, or another cluster node still holds the `instance_id` |
 
 The close reason is the Router's message (for example `tunnel connection
 limit reached`).
@@ -694,6 +694,29 @@ An end-to-end client binds each session to the credential of its connection
 instance confirmed stays confirmed. The pinned key and the client's identity
 do not change with the credential.
 
+## Cluster endpoint discovery
+
+`meshcall.router.v1.Endpoints` (`list {}` ->
+`{endpoints: [{url, node?}], refresh_after_seconds, stale?}`) lets WebSocket
+clients and server instances discover every healthy edge Router's public WebSocket
+URLs (`--cluster-public-url`):
+
+- **Ordering**: the answering Router puts its own public URL(s) first and orders
+  remaining live cluster edges per connection using rendezvous hashing so large
+  fleets spread cleanly if their current edge goes away.
+- **Access**: any authenticated WebSocket peer — including `server`-role tokens
+  and tunnel / E2E tunnel connections — may call `Endpoints/list` without a
+  `call` ACL entry. Calls to `meshcall.router.v1.Endpoints` travel in clear like
+  other built-in Router services and are never sealed.
+- **Store outage resilience**: when the cluster store (`etcd`) is unreachable,
+  edges continue serving their last known peer URLs with `"stale": true`.
+- **Runtime failover**: runtimes query `Endpoints/list` after `hello.ack` and
+  refresh every `refresh_after_seconds` (clamped to `[5s, 300s]`). On reconnect,
+  discovered `ws://` / `wss://` URLs follow configured endpoints, skipping the
+  just-failed node/URL when alternatives exist and never downgrading an active
+  `wss://` configuration to `ws://`.
+>>>>>>> origin/main
+
 ## Timeouts
 
 `timeout_ms` is the total budget for the call, measured by each peer from the
@@ -889,7 +912,7 @@ was cancelled by its first caller), `instance_unknown` / `instance_draining`
 (a targeted call named an instance that is not registered or is leaving) and
 `instance_required` (an `invalid_argument` for a targeted service called
 without `instance_id`), `instance_offline` (a retryable `unavailable`: a
-tunnel's target is not connected), `tunnel_rejected` (a `permission_denied`
+tunnel's target is not connected, or a cluster instance's node was lost within the offline grace window), `node_lost` (a retryable `unavailable`: an in-flight call forwarded across a cluster node link lost that node or link), `instance_id_held` (close 4503, retryable `unavailable`: another cluster node still holds the requested `instance_id`), `cluster_store_unavailable` (retryable `unavailable` / close 4503: the cluster store cannot be reached to write membership or instance state), `tunnel_rejected` (a `permission_denied`
 from `TunnelService/open`: the instance refused or does not accept tunnels),
 `tunnel_scope` (a `permission_denied` on a tunnel connection: the call is
 outside the tunnel's view), `tunnel_e2e_required` (a `permission_denied`: a
