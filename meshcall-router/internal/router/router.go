@@ -81,6 +81,13 @@ type Config struct {
 	// MetricsListen, when set, serves Prometheus metrics on this TCP address
 	// (never on the public listener: labels name services and methods).
 	MetricsListen string
+	// PublicURLs advertises ws:// / wss:// addresses for this Router via
+	// meshcall.router.v1.Endpoints/list. EndpointsRefresh sets refresh_after_seconds.
+	PublicURLs       []string
+	EndpointsRefresh time.Duration
+	// Cluster, when set, makes this Router one node of a Router cluster
+	// (cluster.go). Only a TCP Router can be one.
+	Cluster *ClusterConfig
 }
 
 const (
@@ -149,6 +156,9 @@ type Ready struct {
 	Pipe     string `json:"pipe,omitempty"`
 	// Metrics is the address /metrics is served on, when enabled.
 	Metrics string `json:"metrics,omitempty"`
+	// Node and ClusterAddress identify a cluster node and its node links.
+	Node           string `json:"node,omitempty"`
+	ClusterAddress string `json:"cluster_address,omitempty"`
 }
 
 type peer struct {
@@ -172,9 +182,19 @@ type peer struct {
 	admitted     bool                   // counted against a tunnel's connections
 	tokenCounted bool                   // counted against its token's connections
 	refusal      atomic.Pointer[string] // why the Router is ending it, once refused
+	// home is set on an instance registered on another cluster node: it has
+	// no connection here, and its calls go over the home node's link.
+	home         *clusterNode
+	remoteOwner  string
+	remotePeerID string
+	// node is set on a node link (role "node"): the node at the other end.
+	node *clusterNode
 }
 
 func (p *peer) send(f frame) {
+	if p.out == nil {
+		return // another node's instance; routes reach it through route.link
+	}
 	if !p.out.push(f) {
 		if p.drops != nil {
 			p.drops.Add(1)
@@ -229,9 +249,27 @@ type route struct {
 	deadline time.Time
 	index    int         // position in Router.deadlines, or -1
 	dedup    *dedupEntry // set when the call carries an idempotency key
+	// link is set when instance is on another cluster node: the node link
+	// the call was opened on, which carries all its frames. outID is set when
+	// rt.client == rt.link (I -> O -> I loopback) so the outbound call uses a
+	// distinct wire call_id on the shared link.
+	link  *peer
+	outID string
 	// Item credit outstanding in each direction: granted by the consumer's
 	// stream.window frames, spent by the producer's stream.item frames.
 	clientCredit, serverCredit int64
+}
+
+// toInstance sends a frame towards the route's instance.
+func (rt *route) toInstance(f frame) {
+	if rt.link != nil {
+		if rt.outID != "" && f.CallID != rt.outID {
+			f = withCallID(f, rt.outID)
+		}
+		rt.link.send(f)
+		return
+	}
+	rt.instance.send(f)
 }
 
 // credit applies a stream.window or stream.item to the route's credit and
@@ -277,6 +315,7 @@ type Router struct {
 	instances    map[string]*peer
 	services     map[string]*pool
 	routes       map[string]*route
+	forwarded    map[string]*route
 	deadlines    deadlineHeap
 	deadlineWake chan struct{}
 	dedup        map[string]*dedupEntry
@@ -293,6 +332,7 @@ type Router struct {
 	httpInflight  atomic.Int64
 	metrics       *metrics
 	metricsServer *http.Server
+	cluster       *cluster // nil unless Config.Cluster is set
 	dedupOrder    *list.List
 	wg            sync.WaitGroup
 	closeOnce     sync.Once
@@ -376,8 +416,14 @@ func Start(config Config) (*Router, error) {
 	if config.Port < 0 || config.Port > 65535 {
 		return nil, errors.New("port must be between 0 and 65535")
 	}
-	var listener net.Listener
+	if config.Cluster != nil && (config.Pipe != "" || config.UnixPath != "") {
+		return nil, errors.New("a cluster node listens on TCP: a Router on a Unix socket or named pipe is local and never joins a cluster")
+	}
 	var err error
+	if config.PublicURLs, err = validatePublicURLs(config.PublicURLs); err != nil {
+		return nil, err
+	}
+	var listener net.Listener
 	if config.Pipe != "" {
 		if config.Host != "" || config.Port != 0 || config.UnixPath != "" {
 			return nil, errors.New("a named pipe cannot be combined with host, port or a Unix socket")
@@ -429,7 +475,7 @@ func Start(config Config) (*Router, error) {
 	r := &Router{
 		config: config, listener: listener, socketInfo: socketInfo, ctx: ctx, cancel: cancel,
 		peers: make(map[*peer]struct{}), instances: make(map[string]*peer),
-		services: make(map[string]*pool), routes: make(map[string]*route), done: make(chan struct{}),
+		services: make(map[string]*pool), routes: make(map[string]*route), forwarded: make(map[string]*route), done: make(chan struct{}),
 		drained: make(chan struct{}), peersGone: make(chan struct{}),
 		deadlineWake: make(chan struct{}, 1),
 		dedup:        make(map[string]*dedupEntry),
@@ -450,6 +496,17 @@ func Start(config Config) (*Router, error) {
 			_ = listener.Close()
 			return nil, err
 		}
+	}
+	if config.Cluster != nil {
+		if r.cluster, err = startCluster(r, *config.Cluster); err != nil {
+			cancel()
+			_ = listener.Close()
+			if r.metricsServer != nil {
+				_ = r.metricsServer.Close()
+			}
+			return nil, err
+		}
+		r.ready.Node, r.ready.ClusterAddress = r.cluster.id, r.cluster.advertise
 	}
 	r.http = &http.Server{
 		Handler: http.HandlerFunc(r.handle), ReadHeaderTimeout: 5 * time.Second,
@@ -482,6 +539,8 @@ type Snapshot struct {
 	Health map[string]InstanceHealth
 	// Tunnels lists open tunnels, without credentials.
 	Tunnels []TunnelInfo
+	// Cluster is this node's view of its cluster, when it is a node.
+	Cluster *ClusterStatus
 }
 
 type InstanceHealth struct {
@@ -490,6 +549,10 @@ type InstanceHealth struct {
 	Breaker     string // closed | open | half_open
 	Failures    int
 	Draining    bool
+	// Node is the cluster node the instance is connected to, in a cluster.
+	// For another node's instance, Inflight and the breaker are this node's
+	// view of the calls it forwarded.
+	Node string
 }
 
 func (r *Router) Snapshot() Snapshot {
@@ -505,11 +568,15 @@ func (r *Router) Snapshot() Snapshot {
 		Health:    make(map[string]InstanceHealth, len(r.instances)),
 		Tunnels:   r.tunnelSnapshot(),
 	}
+	if r.cluster != nil {
+		snapshot.Cluster = r.cluster.status()
+	}
 	now := time.Now()
 	for id, p := range r.instances {
 		snapshot.Health[id] = InstanceHealth{
 			Inflight: p.inflight, MaxInflight: p.maxInflight,
 			Breaker: string(p.health.state(now)), Failures: p.health.failures, Draining: p.draining,
+			Node: r.nodeOf(p),
 		}
 	}
 	for name, pool := range r.services {
@@ -539,10 +606,23 @@ func (r *Router) DropInstance(instanceID string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	p := r.instances[instanceID]
-	if p != nil {
-		p.cancel()
+	if p == nil || p.home != nil {
+		return false
 	}
-	return p != nil
+	p.cancel()
+	return true
+}
+
+// nodeOf names the cluster node an instance is connected to ("" outside a
+// cluster). Called under r.mu.
+func (r *Router) nodeOf(p *peer) string {
+	switch {
+	case r.cluster == nil:
+		return ""
+	case p.home != nil:
+		return p.home.id
+	}
+	return r.cluster.id
 }
 
 func (r *Router) Ready() Ready          { return r.ready }
@@ -618,7 +698,7 @@ func (r *Router) Close() {
 			}
 			r.finishRoute(rt, "unavailable")
 			rt.client.send(shutdown)
-			rt.instance.send(frame{Kind: "call.cancel", CallID: id, Reason: "router_shutdown"})
+			rt.toInstance(frame{Kind: "call.cancel", CallID: id, Reason: "router_shutdown"})
 			r.endRoute(id, rt)
 		}
 		r.markDrained()
@@ -626,6 +706,9 @@ func (r *Router) Close() {
 			close(r.peersGone) // remove closes it otherwise, never both
 		}
 		r.mu.Unlock()
+		if r.cluster != nil {
+			r.cluster.stop() // other nodes see this node's instances go offline at once
+		}
 		grace, stop := context.WithTimeout(context.Background(), closeGrace)
 		_ = r.http.Shutdown(grace) // HTTP calls end with the frames queued above
 		_ = r.listener.Close()     // Also covers Close racing with the Serve goroutine.
@@ -789,6 +872,11 @@ func (r *Router) handle(w http.ResponseWriter, req *http.Request) {
 		}
 		if err := r.register(p, registration); err != nil {
 			slog.Warn("registration rejected", "reason", err)
+			if retry := (*registrationRetry)(nil); errors.As(err, &retry) {
+				// Retryable: the SDKs reconnect with backoff, as after a loss.
+				_ = conn.Close(StatusAuthUnavailable, retry.reason)
+				return
+			}
 			_ = conn.Close(websocket.StatusPolicyViolation, closeReason("registration rejected: "+err.Error()))
 			return
 		}
@@ -826,7 +914,7 @@ func (r *Router) handle(w http.ResponseWriter, req *http.Request) {
 			p.send(frame{Kind: "server.drain.ack", InstanceID: p.instanceID})
 			continue
 		}
-		if !allowedFrame(p.role, f) {
+		if !allowedFrame(p.role, f) && !(p.role == "server" && f.Kind == "call.open" && f.Service == EndpointsService) {
 			_ = conn.Close(websocket.StatusPolicyViolation, "frame not allowed for role")
 			return
 		}
@@ -912,9 +1000,49 @@ func (r *Router) register(p *peer, f frame) error {
 			methods[m.Name] = true
 		}
 	}
+	if r.cluster != nil {
+		// Check before claiming the id cluster-wide, and again after: the
+		// claim waits for the store without holding r.mu.
+		r.mu.Lock()
+		err := r.checkRegistration(f)
+		r.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		if err := r.cluster.claim(p, f); err != nil {
+			return err
+		}
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.instances[f.InstanceID] != nil {
+	if r.cluster != nil {
+		// The claim succeeded, so an entry still cached here for another node
+		// is one whose removal has not arrived yet.
+		r.cluster.removeRemote(f.InstanceID, false)
+		delete(r.cluster.tombstones, f.InstanceID)
+	}
+	if err := r.checkRegistration(f); err != nil {
+		if r.cluster != nil {
+			r.cluster.unclaim(f.InstanceID)
+		}
+		return err
+	}
+	p.instanceID, p.services, p.maxInflight = f.InstanceID, f.Services, f.MaxInflight
+	r.instances[p.instanceID] = p
+	// Queue the ack before exposing the instance to calls.
+	p.send(frame{Kind: "server.register.ack", InstanceID: p.instanceID})
+	r.joinPools(p)
+	r.instanceRegistered(p)
+	return nil
+}
+
+// checkRegistration checks a registration against what is registered.
+// Called under r.mu.
+func (r *Router) checkRegistration(f frame) error {
+	if existing := r.instances[f.InstanceID]; existing != nil {
+		if existing.home != nil {
+			return errInstanceHeld
+		}
 		return errors.New("duplicate instance_id")
 	}
 	for _, s := range f.Services {
@@ -934,11 +1062,13 @@ func (r *Router) register(p *peer, f frame) error {
 			}
 		}
 	}
-	p.instanceID, p.services, p.maxInflight = f.InstanceID, f.Services, f.MaxInflight
-	r.instances[p.instanceID] = p
-	// Queue the ack before exposing the instance to calls.
-	p.send(frame{Kind: "server.register.ack", InstanceID: p.instanceID})
-	for _, s := range f.Services {
+	return nil
+}
+
+// joinPools adds an instance to the pool of each service it registered.
+// Called under r.mu.
+func (r *Router) joinPools(p *peer) {
+	for _, s := range p.services {
 		if r.services[s.Name] == nil {
 			r.services[s.Name] = &pool{targeted: s.Targeted, methods: make(map[string]method), cursors: make(map[string]int)}
 		}
@@ -953,8 +1083,6 @@ func (r *Router) register(p *peer, f frame) error {
 		pool.instances = append(pool.instances, p)
 		slices.SortFunc(pool.instances, func(a, b *peer) int { return strings.Compare(a.instanceID, b.instanceID) })
 	}
-	r.instanceRegistered(p)
-	return nil
 }
 
 func (r *Router) forward(p *peer, f frame) {
@@ -985,7 +1113,7 @@ func (r *Router) forward(p *peer, f frame) {
 			}
 			p.send(e)
 		}
-		if !(f.Service == AuthService && f.Method == "whoami") && !p.user.allowsCall(f.Service, f.Method) {
+		if !(f.Service == AuthService && f.Method == "whoami") && !(f.Service == EndpointsService && f.Method == "list") && !p.user.allowsCall(f.Service, f.Method) {
 			if t := p.user.tunnelOf(); t != nil {
 				refuse(tunnelScopeError(f.CallID, t))
 				return
@@ -1017,6 +1145,7 @@ func (r *Router) forward(p *peer, f frame) {
 		} else {
 			f = applyRouterMetadata(f, p.user.tokenPrincipal())
 		}
+		f.ClusterScope, f.ClusterTarget = "", ""
 		if limit := r.config.MaxCallsPerConnection; limit > 0 && p.calls >= limit {
 			refuse(routerError(f.CallID, "resource_exhausted", "Too many calls in flight on this connection", true, "overloaded", ""))
 			return
@@ -1030,13 +1159,34 @@ func (r *Router) forward(p *peer, f frame) {
 			refuse(routerError(f.CallID, "invalid_argument", "Duplex calls are never replayed and take no idempotency key", false, "idempotency_key_on_duplex", ""))
 			return
 		}
+		// A call to another node's instance is deduplicated there: every
+		// targeted call to that instance passes through its home node.
+		remoteTargeted := f.InstanceID != "" && r.instances[f.InstanceID] != nil && r.instances[f.InstanceID].home != nil
+		keyedUnary := f.Idempotency != "" && stream == "unary" && f.Sealed == ""
+		isTargetedSvc := r.services[f.Service] != nil && r.services[f.Service].targeted
+		if r.cluster != nil && f.InstanceID == "" && !isTargetedSvc && keyedUnary {
+			scope := dedupScope(p)
+			key := dedupKeyFor(f, scope)
+			if owner := r.cluster.dedupOwner(key); owner != nil {
+				rt := &route{id: f.CallID, service: f.Service, method: f.Method, started: time.Now(), client: p, link: owner.link, index: -1}
+				r.routes[f.CallID] = rt
+				p.calls++
+				if f.TimeoutMS != nil {
+					r.track(rt, time.Duration(*f.TimeoutMS)*time.Millisecond+2*clusterDeadlineSlack)
+				}
+				f.ClusterScope, f.ClusterTarget, f.raw = scope, "", nil
+				r.cluster.forwardedOut.Add(1)
+				rt.toInstance(f)
+				return
+			}
+		}
 		// A sealed call's terminal frame opens only in its own session: never
 		// replay it to another caller.
-		dedup := f.Idempotency != "" && stream == "unary" && f.Sealed == ""
+		dedup := !remoteTargeted && keyedUnary
 		var entry *dedupEntry
 		var avoid *peer
 		if dedup {
-			key := dedupKey(f, p)
+			key := dedupKeyFor(f, dedupScope(p))
 			if entry = r.dedupLookup(key); entry != nil {
 				if entry.result != nil {
 					p.send(withCallID(*entry.result, f.CallID))
@@ -1055,7 +1205,7 @@ func (r *Router) forward(p *peer, f frame) {
 		var instance *peer
 		var errorFrame *frame
 		if handshake {
-			instance = p.user.tunnelOf().host // tunnelCall checked it is online
+			instance = r.instances[p.user.tunnelOf().instanceID] // tunnelCall checked it is online
 		} else {
 			instance, errorFrame = r.selectInstance(f, avoid)
 		}
@@ -1064,52 +1214,91 @@ func (r *Router) forward(p *peer, f frame) {
 			return
 		}
 		rt := &route{id: f.CallID, service: f.Service, method: f.Method, started: time.Now(), client: p, instance: instance, index: -1}
+		var slack time.Duration
+		if instance.home != nil {
+			// targetInstance / selectInstance checked the link is up. The home
+			// node runs the deadline; this one is a backstop.
+			rt.link, slack = instance.home.link, clusterDeadlineSlack
+			if f.InstanceID != "" {
+				f.ClusterScope, f.ClusterTarget, f.raw = dedupScope(p), "", nil
+			} else {
+				f.ClusterTarget, f.ClusterScope, f.raw = instance.instanceID, "", nil
+			}
+			r.cluster.forwardedOut.Add(1)
+		}
 		r.routes[f.CallID] = rt
 		instance.inflight++
 		p.calls++
 		if f.TimeoutMS != nil {
-			r.track(rt, time.Duration(*f.TimeoutMS)*time.Millisecond)
+			r.track(rt, time.Duration(*f.TimeoutMS)*time.Millisecond+slack)
 		}
 		if dedup {
-			r.dedupInsert(dedupKey(f, p), rt)
+			r.dedupInsert(dedupKeyFor(f, dedupScope(p)), rt)
 		}
-		instance.send(f)
+		rt.toInstance(f)
 		return
 	}
 	rt := r.routes[f.CallID]
 	if rt == nil {
+		if p.role == "client" && f.Kind == "call.cancel" {
+			r.dedupCancelWaiter(p, f.CallID)
+		}
 		return
 	}
 	if p.role == "client" && rt.client == p {
-		if !rt.credit(f) {
-			r.flowViolation(rt, false)
-			return
-		}
-		rt.instance.send(f)
-		if f.Kind == "call.cancel" {
-			// The client has given up; forget the route now so a service that
-			// ignores cancellation cannot pin router capacity.
-			r.finishRoute(rt, "cancelled")
-			r.endRoute(f.CallID, rt)
-		}
+		r.relayFromClient(rt, f)
 	} else if p.role == "server" && rt.instance == p {
-		if !rt.credit(f) {
-			r.flowViolation(rt, true)
-			return
+		r.relayFromInstance(rt, f)
+	}
+}
+
+// relayFromClient forwards a caller's frame on an open call. Called under r.mu.
+func (r *Router) relayFromClient(rt *route, f frame) {
+	if !rt.credit(f) {
+		r.flowViolation(rt, false)
+		return
+	}
+	rt.toInstance(f)
+	if f.Kind == "call.cancel" {
+		if rt.dedup != nil && rt.dedup.route == rt {
+			r.dedupFail(rt.dedup, routerError(rt.id, "cancelled", "Call cancelled", true, "cancelled", ""), nil)
 		}
-		rt.client.send(f)
-		if f.Kind == "call.result" || f.Kind == "call.error" {
-			r.observe(p, !instanceFailed(f))
-			if rt.dedup != nil {
+		// The client has given up; forget the route now so a service that
+		// ignores cancellation cannot pin router capacity.
+		r.finishRoute(rt, "cancelled")
+		r.endRoute(f.CallID, rt)
+	}
+}
+
+// relayFromInstance forwards an instance's frame on an open call. Called
+// under r.mu.
+func (r *Router) relayFromInstance(rt *route, f frame) {
+	if !rt.credit(f) {
+		r.flowViolation(rt, true)
+		return
+	}
+	rt.client.send(f)
+	if f.Kind == "call.result" || f.Kind == "call.error" {
+		if rt.instance != nil {
+			r.observe(rt.instance, !instanceFailed(f))
+		}
+		if rt.dedup != nil {
+			if fail, avoidInst := dedupTransportFailure(f); rt.link != nil && fail {
+				var lost *peer
+				if avoidInst {
+					lost = rt.instance
+				}
+				r.dedupFail(rt.dedup, f, lost)
+			} else {
 				r.dedupSettle(rt.dedup, f)
 			}
-			code := "ok"
-			if f.Error != nil {
-				code = f.Error.Code
-			}
-			r.finishRoute(rt, code)
-			r.endRoute(f.CallID, rt)
 		}
+		code := "ok"
+		if f.Error != nil {
+			code = f.Error.Code
+		}
+		r.finishRoute(rt, code)
+		r.endRoute(f.CallID, rt)
 	}
 }
 
@@ -1120,15 +1309,18 @@ func (r *Router) forward(p *peer, f frame) {
 func (r *Router) flowViolation(rt *route, byInstance bool) {
 	message, instance := "Client sent a stream item beyond granted credit", ""
 	if byInstance {
-		message, instance = "Service instance sent a stream item beyond granted credit", rt.instance.instanceID
-		r.observe(rt.instance, false)
+		if rt.instance != nil {
+			instance = rt.instance.instanceID
+			r.observe(rt.instance, false)
+		}
+		message = "Service instance sent a stream item beyond granted credit"
 	}
 	violation := routerError(rt.id, "protocol_error", message, false, "flow_control_violation", instance)
 	if rt.dedup != nil && rt.dedup.route == rt {
 		r.dedupFail(rt.dedup, violation, nil)
 	}
 	rt.client.send(violation)
-	rt.instance.send(frame{Kind: "call.cancel", CallID: rt.id, Reason: "flow_control_violation"})
+	rt.toInstance(frame{Kind: "call.cancel", CallID: rt.id, Reason: "flow_control_violation"})
 	r.endRoute(rt.id, rt)
 }
 
@@ -1152,6 +1344,9 @@ func (r *Router) drain(p *peer) {
 	}
 	p.draining = true
 	r.leavePools(p)
+	if r.cluster != nil {
+		r.cluster.update(p.instanceID, r.cluster.entryFor(p))
+	}
 }
 
 func (r *Router) leavePools(p *peer) {
@@ -1183,6 +1378,9 @@ func (r *Router) remove(p *peer) {
 	if r.instances[p.instanceID] == p {
 		delete(r.instances, p.instanceID)
 		r.leavePools(p)
+		if r.cluster != nil {
+			r.cluster.unclaim(p.instanceID)
+		}
 	}
 	r.tunnelPeerGone(p)
 	r.release(p)
@@ -1191,7 +1389,7 @@ func (r *Router) remove(p *peer) {
 		case rt.client == p:
 			r.finishRoute(rt, "cancelled")
 			r.endRoute(id, rt)
-			rt.instance.send(frame{Kind: "call.cancel", CallID: id, Reason: "client_disconnected"})
+			rt.toInstance(frame{Kind: "call.cancel", CallID: id, Reason: "client_disconnected"})
 		case rt.instance == p:
 			lost := routerError(id, "unavailable", "Service instance disconnected", true, "instance_lost", p.instanceID)
 			if rt.dedup != nil && rt.dedup.route == rt {

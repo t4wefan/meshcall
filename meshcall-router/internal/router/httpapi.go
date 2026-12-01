@@ -92,6 +92,17 @@ func (r *Router) serveHealth(w http.ResponseWriter, req *http.Request) {
 			_, _ = w.Write([]byte(`{"status":"stopping"}` + "\n"))
 			return
 		}
+		// A cluster store outage does not make the node unready: calls on
+		// established connections keep flowing, and taking every edge out of
+		// a load balancer would end them too. It is reported instead.
+		if r.cluster != nil {
+			store := "up"
+			if !r.cluster.storeUp.Load() || r.cluster.lease.Load() == 0 {
+				store = "unavailable"
+			}
+			_, _ = w.Write([]byte(`{"status":"ready","cluster_store":"` + store + `"}` + "\n"))
+			return
+		}
 		_, _ = w.Write([]byte(`{"status":"ready"}` + "\n"))
 		return
 	}

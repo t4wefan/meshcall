@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/t4wefan/meshcall/meshcall-router/internal/router"
 )
@@ -57,6 +60,7 @@ func run() error {
 	var config router.Config
 	var authPath string
 	var parentStdin, showVersion bool
+	var clusterFlags clusterOptions
 	flag.StringVar(&config.Host, "host", "", "TCP host (default 127.0.0.1)")
 	flag.IntVar(&config.Port, "port", 0, "TCP port (0 chooses an available port)")
 	flag.StringVar(&config.UnixPath, "unix-socket", "", "Unix socket path, exclusive with host/port (not on Windows: use --pipe)")
@@ -86,6 +90,25 @@ func run() error {
 	flag.DurationVar(&config.TokenMaxTTL, "token-max-ttl", router.DefaultTokenMaxTTL, "longest ttl issue_token and renew_token accept (expiry bounds new connections only)")
 	flag.IntVar(&config.MaxTokens, "max-tokens", router.DefaultMaxTokens, "outstanding temporary tokens, expired ones still holding connections included")
 	flag.StringVar(&config.MetricsListen, "metrics-listen", "", "serve Prometheus /metrics on this TCP address (e.g. 127.0.0.1:9464); off by default, never on the public port")
+	flag.StringVar(&clusterFlags.etcdEndpoints, "cluster-etcd", "", "comma-separated etcd endpoints; enables cluster mode (cannot be combined with --unix-socket or --pipe)")
+	flag.StringVar(&clusterFlags.name, "cluster-name", "meshcall", "cluster name separating clusters sharing one etcd")
+	flag.StringVar(&clusterFlags.nodeID, "node-id", "", "cluster node id (default random)")
+	flag.StringVar(&clusterFlags.listen, "cluster-listen", "", "private TCP address for inter-node cluster links")
+	flag.StringVar(&clusterFlags.advertise, "cluster-advertise", "", "address other cluster nodes dial (default bound --cluster-listen)")
+	flag.StringVar(&clusterFlags.keyFile, "cluster-key-file", "", "path to shared cluster link key (at least 16 bytes; or set MESHCALL_ROUTER_CLUSTER_KEY)")
+	flag.StringVar(&clusterFlags.tlsCert, "cluster-tls-cert", "", "TLS certificate for inter-node cluster links")
+	flag.StringVar(&clusterFlags.tlsKey, "cluster-tls-key", "", "TLS private key for inter-node cluster links")
+	flag.StringVar(&clusterFlags.tlsCA, "cluster-tls-ca", "", "CA certificate for mutual TLS on inter-node cluster links")
+	flag.StringVar(&clusterFlags.etcdCA, "cluster-etcd-ca", "", "CA certificate for etcd TLS")
+	flag.StringVar(&clusterFlags.etcdCert, "cluster-etcd-cert", "", "client certificate for etcd TLS")
+	flag.StringVar(&clusterFlags.etcdKey, "cluster-etcd-key", "", "client private key for etcd TLS")
+	flag.DurationVar(&clusterFlags.leaseTTL, "cluster-lease-ttl", router.DefaultClusterLeaseTTL, "cluster membership and instance directory lease TTL")
+	flag.DurationVar(&clusterFlags.offlineGrace, "cluster-offline-grace", router.DefaultClusterOfflineGrace, "how long calls to a lost node's instances return instance_offline")
+	flag.DurationVar(&clusterFlags.storeGrace, "cluster-store-grace", router.DefaultClusterStoreGrace, "how long cached temporary tokens and tunnels authenticate new connections while the cluster store is unreachable")
+	flag.Func("cluster-public-url", "public ws:// or wss:// URL(s) advertised via meshcall.router.v1.Endpoints (repeatable or comma-separated)", func(v string) error {
+		config.PublicURLs = append(config.PublicURLs, splitCSV(v)...)
+		return nil
+	})
 	flag.BoolVar(&parentStdin, "shutdown-on-stdin-close", false, "exit when the owning process closes stdin")
 	flag.BoolVar(&showVersion, "version", false, "print version and exit")
 	flag.Usage = func() {
@@ -127,6 +150,13 @@ func run() error {
 	var err error
 	if config.Auth, err = loadAuth(authPath); err != nil {
 		return err
+	}
+	var clusterStore router.ClusterStore
+	if config.Cluster, clusterStore, err = loadCluster(clusterFlags, config.UnixPath != "" || config.Pipe != ""); err != nil {
+		return err
+	}
+	if clusterStore != nil {
+		defer clusterStore.Close()
 	}
 	r, err := router.Start(config)
 	if err != nil {
@@ -199,4 +229,167 @@ func loadAuth(path string) (*router.Auth, error) {
 		return auth, nil
 	}
 	return router.LoadAuth(path)
+}
+
+type clusterOptions struct {
+	etcdEndpoints string
+	name          string
+	nodeID        string
+	listen        string
+	advertise     string
+	keyFile       string
+	tlsCert       string
+	tlsKey        string
+	tlsCA         string
+	etcdCA        string
+	etcdCert      string
+	etcdKey       string
+	leaseTTL      time.Duration
+	offlineGrace  time.Duration
+	storeGrace    time.Duration
+}
+
+func loadCluster(opts clusterOptions, localTransport bool) (*router.ClusterConfig, router.ClusterStore, error) {
+	endpoints := splitCSV(opts.etcdEndpoints)
+	if len(endpoints) == 0 {
+		return nil, nil, nil
+	}
+	if localTransport {
+		return nil, nil, fmt.Errorf("--cluster-etcd cannot be combined with --unix-socket or --pipe")
+	}
+	key, err := loadClusterKey(opts.keyFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	serverTLS, clientTLS, err := loadLinkTLS(opts.tlsCert, opts.tlsKey, opts.tlsCA)
+	if err != nil {
+		return nil, nil, err
+	}
+	etcdTLS, err := loadEtcdTLS(opts.etcdCA, opts.etcdCert, opts.etcdKey)
+	if err != nil {
+		return nil, nil, err
+	}
+	store, err := router.NewEtcdStore(router.EtcdConfig{
+		Endpoints: endpoints,
+		TLS:       etcdTLS,
+		Username:  os.Getenv(envPrefix + "CLUSTER_ETCD_USERNAME"),
+		Password:  os.Getenv(envPrefix + "CLUSTER_ETCD_PASSWORD"),
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return &router.ClusterConfig{
+		Store:        store,
+		Name:         opts.name,
+		NodeID:       opts.nodeID,
+		Listen:       opts.listen,
+		Advertise:    opts.advertise,
+		Key:          key,
+		TLS:          serverTLS,
+		ClientTLS:    clientTLS,
+		LeaseTTL:     opts.leaseTTL,
+		OfflineGrace: opts.offlineGrace,
+		StoreGrace:   opts.storeGrace,
+	}, store, nil
+}
+
+func splitCSV(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func loadClusterKey(path string) ([]byte, error) {
+	inline, hasInline := os.LookupEnv(envPrefix + "CLUSTER_KEY")
+	if hasInline && path != "" {
+		return nil, fmt.Errorf("set either %sCLUSTER_KEY or --cluster-key-file, not both", envPrefix)
+	}
+	var raw string
+	if hasInline {
+		raw = inline
+	} else if path != "" {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("cluster key file: %w", err)
+		}
+		raw = string(data)
+	} else {
+		return nil, fmt.Errorf("cluster mode needs --cluster-key-file or %sCLUSTER_KEY", envPrefix)
+	}
+	return []byte(strings.TrimRight(raw, "\r\n")), nil
+}
+
+func loadLinkTLS(certFile, keyFile, caFile string) (serverTLS, clientTLS *tls.Config, err error) {
+	if certFile == "" && keyFile == "" && caFile == "" {
+		return nil, nil, nil
+	}
+	if certFile == "" || keyFile == "" {
+		return nil, nil, fmt.Errorf("--cluster-tls-cert and --cluster-tls-key must both be set")
+	}
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, nil, fmt.Errorf("cluster TLS keypair: %w", err)
+	}
+	pool, err := loadCAPool(caFile)
+	if err != nil {
+		return nil, nil, fmt.Errorf("cluster TLS CA: %w", err)
+	}
+	serverTLS = &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{cert},
+	}
+	clientTLS = &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{cert},
+	}
+	if pool != nil {
+		serverTLS.ClientCAs = pool
+		serverTLS.ClientAuth = tls.RequireAndVerifyClientCert
+		clientTLS.RootCAs = pool
+	}
+	return serverTLS, clientTLS, nil
+}
+
+func loadEtcdTLS(caFile, certFile, keyFile string) (*tls.Config, error) {
+	if caFile == "" && certFile == "" && keyFile == "" {
+		return nil, nil
+	}
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if certFile != "" || keyFile != "" {
+		if certFile == "" || keyFile == "" {
+			return nil, fmt.Errorf("--cluster-etcd-cert and --cluster-etcd-key must both be set")
+		}
+		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+		if err != nil {
+			return nil, fmt.Errorf("etcd TLS keypair: %w", err)
+		}
+		cfg.Certificates = []tls.Certificate{cert}
+	}
+	pool, err := loadCAPool(caFile)
+	if err != nil {
+		return nil, fmt.Errorf("etcd TLS CA: %w", err)
+	}
+	if pool != nil {
+		cfg.RootCAs = pool
+	}
+	return cfg, nil
+}
+
+func loadCAPool(caFile string) (*x509.CertPool, error) {
+	if caFile == "" {
+		return nil, nil
+	}
+	pemData, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, err
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pemData) {
+		return nil, fmt.Errorf("no valid PEM certificates in %s", caFile)
+	}
+	return pool, nil
 }

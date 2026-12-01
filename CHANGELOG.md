@@ -21,6 +21,13 @@ matching `meshcall-go/vX.Y.Z` tag.
   blocking work to `asyncio.to_thread`. `isolate_handlers=True` restores the
   previous worker-thread behaviour.
 
+### Fixed
+
+- TypeScript: a unary or client-stream call whose signal aborted or whose
+  local deadline passed while its `call.open` frame was still being written
+  (a busy socket) left an unhandled promise rejection, which takes down
+  processes that exit on those. The caller still receives the same error.
+
 ## [0.4.0] - 2026-11-21
 
 ### Added

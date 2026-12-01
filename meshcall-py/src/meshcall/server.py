@@ -434,17 +434,18 @@ class _ServerSession:
                     )
                 )
             finally:
-                _log_access(
-                    self.logger,
-                    enabled=self.access_log,
-                    call_id=frame.call_id,
-                    service=frame.service,
-                    method=frame.method,
-                    started_at=started_at,
-                    status=ErrorCode.METHOD_NOT_FOUND.value,
-                    level=self.log_level,
-                    colorize=self.colorize,
-                )
+                if not frame.service.startswith("meshcall.router."):
+                    _log_access(
+                        self.logger,
+                        enabled=self.access_log,
+                        call_id=frame.call_id,
+                        service=frame.service,
+                        method=frame.method,
+                        started_at=started_at,
+                        status=ErrorCode.METHOD_NOT_FOUND.value,
+                        level=self.log_level,
+                        colorize=self.colorize,
+                    )
             return
         # Targeting, applied the same way the Router does (protocol.md →
         # Targeted calls), so direct and routed services behave alike.
