@@ -74,6 +74,8 @@ type tunnel struct {
 	hostPeerID     string
 	online         bool
 	closed         bool
+	expiredGC      bool
+	rawEntry       []byte // last serialized cluster store value for CAS updates
 	expiry         *time.Timer
 	user           *User // the identity of every connection on the tunnel
 }
@@ -207,6 +209,9 @@ func (r *Router) admit(p *peer) bool {
 	}
 	t.connections++
 	p.admitted = true
+	if r.cluster != nil && time.Until(t.expires) <= r.cluster.config.LeaseTTL*2 {
+		r.cluster.pinTunnelLocked(t.id)
+	}
 	return true
 }
 
@@ -223,8 +228,15 @@ func (r *Router) release(p *peer) {
 	p.admitted = false
 	t := p.user.tunnel
 	t.connections--
-	if r.cluster == nil && !t.closed && t.connections == 0 && !time.Now().Before(t.expires) {
-		r.closeTunnel(t, "expired")
+	if t.connections == 0 && r.cluster != nil {
+		r.cluster.unpinTunnelLocked(t.id)
+	}
+	if !t.closed && t.connections == 0 && !time.Now().Before(t.expires) {
+		if r.cluster == nil {
+			r.closeTunnel(t, "expired")
+		} else if t.expiredGC {
+			r.closeTunnelLocal(t, "expired")
+		}
 	}
 }
 
@@ -325,9 +337,10 @@ func (r *Router) tunnelService(p *peer, f frame) {
 			fail("invalid_argument", "list expects an empty object")
 			return
 		}
+		now := time.Now()
 		tunnels := []TunnelInfo{}
 		for _, t := range r.tunnels {
-			if t.owner == p.user.owner() {
+			if t.owner == p.user.owner() && (now.Before(t.expires) || t.connections > 0) {
 				tunnels = append(tunnels, t.info(r))
 			}
 		}
@@ -407,7 +420,14 @@ func (r *Router) openTunnel(p *peer, f frame, request OpenTunnelRequest) {
 		p.send(routerError(f.CallID, "permission_denied", "Instance "+request.InstanceID+" does not accept tunnels", false, "tunnel_rejected", request.InstanceID))
 		return
 	}
-	if len(r.tunnels)+len(r.offers) >= maxTunnels {
+	now := time.Now()
+	activeTunnels := 0
+	for _, existing := range r.tunnels {
+		if !existing.closed && (now.Before(existing.expires) || existing.connections > 0) {
+			activeTunnels++
+		}
+	}
+	if activeTunnels+len(r.offers) >= maxTunnels {
 		p.send(routerError(f.CallID, "resource_exhausted", "Router tunnel capacity reached", true, "overloaded", ""))
 		return
 	}
@@ -524,8 +544,11 @@ func (r *Router) answerOffer(o *offer, f frame) {
 			t.hostNode = r.cluster.id
 			t.hostPeerID = o.instance.id
 			data, _ := json.Marshal(tunnelEntryFromTunnel(t))
+			t.rawEntry = data
+			key := r.cluster.tunnelKey(t.id)
 			r.cluster.async(func(ctx context.Context) error {
-				return r.cluster.config.Store.Put(ctx, r.cluster.tunnelKey(t.id), data)
+				_, err := r.cluster.config.Store.PutIfExists(ctx, key, data)
+				return err
 			})
 		}
 		return
@@ -564,6 +587,16 @@ func (r *Router) answerOffer(o *offer, f frame) {
 				r.mu.Unlock()
 				return
 			}
+			if o.client.ctx.Err() != nil {
+				// Issuer disconnected while Store.Put was in flight: clean up the orphaned tunnel.
+				r.notifyClosed(o.instance, t, "abandoned")
+				r.mu.Unlock()
+				ctx2, cancel2 := context.WithTimeout(r.cluster.ctx, clusterOpTimeout)
+				_ = r.cluster.config.Store.DeleteKey(ctx2, key)
+				cancel2()
+				return
+			}
+			t.rawEntry = data
 			r.installTunnelLocked(t)
 			payload, _ := json.Marshal(struct {
 				Credential string `json:"credential"`
@@ -630,7 +663,8 @@ func (p *peer) refuse(reason string) {
 }
 
 // closeTunnel ends a tunnel locally and, in cluster mode, propagates the close
-// reason to the cluster store. Called under r.mu.
+// reason to the cluster store with bounded retries (never silently dropped by a full async queue).
+// Called under r.mu.
 func (r *Router) closeTunnel(t *tunnel, reason string) {
 	if t.closed {
 		return
@@ -642,12 +676,28 @@ func (r *Router) closeTunnel(t *tunnel, reason string) {
 		entry.ClosedReason = reason
 		data, _ := json.Marshal(entry)
 		key := r.cluster.tunnelKey(t.id)
-		r.cluster.async(func(ctx context.Context) error {
-			if err := r.cluster.config.Store.Put(ctx, key, data); err != nil {
-				return err
+		c := r.cluster
+		go func() {
+			for attempt := range 3 {
+				ctx, cancel := context.WithTimeout(c.ctx, clusterOpTimeout)
+				err := c.config.Store.Put(ctx, key, data)
+				cancel()
+				if err == nil {
+					ctx2, cancel2 := context.WithTimeout(c.ctx, clusterOpTimeout)
+					err = c.config.Store.DeleteKey(ctx2, key)
+					cancel2()
+				}
+				c.observe(err)
+				if err == nil || c.ctx.Err() != nil {
+					return
+				}
+				select {
+				case <-c.ctx.Done():
+					return
+				case <-time.After(time.Duration(100*(attempt+1)) * time.Millisecond):
+				}
 			}
-			return r.cluster.config.Store.DeleteKey(ctx, key)
-		})
+		}()
 	}
 }
 
@@ -661,6 +711,9 @@ func (r *Router) closeTunnelLocal(t *tunnel, reason string) {
 	t.online = false
 	if t.expiry != nil {
 		t.expiry.Stop()
+	}
+	if r.cluster != nil {
+		r.cluster.unpinTunnelLocked(t.id)
 	}
 	delete(r.tunnels, t.id)
 	delete(r.tunnelsByDigest, t.digest)
@@ -714,8 +767,15 @@ func (r *Router) notifyClosed(instance *peer, t *tunnel, reason string) {
 // same identity must come back: a tunnel is never handed to whoever
 // registers the id next. Called under r.mu.
 func (r *Router) instanceRegistered(p *peer) {
+	now := time.Now()
 	for _, t := range r.tunnels {
 		if t.instanceID != p.instanceID || t.host == p {
+			continue
+		}
+		if !now.Before(t.expires) {
+			if t.connections == 0 {
+				r.closeTunnel(t, "expired")
+			}
 			continue
 		}
 		if !slices.Contains(p.capabilities, TunnelCapability) || p.user.owner() != t.hostUser {
@@ -732,13 +792,20 @@ func (r *Router) instanceRegistered(p *peer) {
 func (r *Router) tunnelPeerGone(p *peer) {
 	for _, t := range r.tunnels {
 		if t.host == p {
+			expected := slices.Clone(t.rawEntry)
 			t.host = nil
 			t.online = false
 			if r.cluster != nil && !t.closed && t.hostNode == r.cluster.id && t.hostPeerID == p.id {
 				data, _ := json.Marshal(tunnelEntryFromTunnel(t))
+				t.rawEntry = data
 				key := r.cluster.tunnelKey(t.id)
 				r.cluster.async(func(ctx context.Context) error {
-					return r.cluster.config.Store.Put(ctx, key, data)
+					if len(expected) > 0 {
+						_, err := r.cluster.config.Store.CompareAndPut(ctx, key, expected, data)
+						return err
+					}
+					_, err := r.cluster.config.Store.PutIfExists(ctx, key, data)
+					return err
 				})
 			}
 		}

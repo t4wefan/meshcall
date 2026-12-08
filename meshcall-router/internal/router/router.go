@@ -189,6 +189,59 @@ type peer struct {
 	remotePeerID string
 	// node is set on a node link (role "node"): the node at the other end.
 	node *clusterNode
+	// Active liveness probe state used when the same principal reconnects with
+	// a duplicate instance_id (e.g. after sleep or NAT drop).
+	probeMu    sync.Mutex
+	probeNonce string
+	probeAck   chan struct{}
+}
+
+func (p *peer) notifyPong(nonce string) {
+	p.probeMu.Lock()
+	if p.probeAck != nil && (p.probeNonce == "" || nonce == p.probeNonce) {
+		ch := p.probeAck
+		p.probeAck = nil
+		p.probeNonce = ""
+		close(ch)
+	}
+	p.probeMu.Unlock()
+}
+
+// probeAlive sends a protocol ping and waits up to timeout for a matching pong.
+// Returns true iff the peer responds before timeout and its context stays alive.
+func (p *peer) probeAlive(timeout time.Duration) bool {
+	if p.ctx == nil || p.ctx.Err() != nil || p.out == nil {
+		return false
+	}
+	nonce := "probe-" + randomHex(8)
+	ack := make(chan struct{})
+	p.probeMu.Lock()
+	if p.probeAck != nil {
+		// Join an already in-flight probe on this peer.
+		ack = p.probeAck
+		p.probeMu.Unlock()
+	} else {
+		p.probeNonce = nonce
+		p.probeAck = ack
+		p.probeMu.Unlock()
+		p.send(frame{Kind: "ping", Nonce: nonce})
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ack:
+		return true
+	case <-p.ctx.Done():
+		return false
+	case <-timer.C:
+		p.probeMu.Lock()
+		if p.probeAck == ack {
+			p.probeAck = nil
+			p.probeNonce = ""
+		}
+		p.probeMu.Unlock()
+		return false
+	}
 }
 
 func (p *peer) send(f frame) {
@@ -246,6 +299,7 @@ type route struct {
 	started  time.Time
 	client   *peer
 	instance *peer
+	probe    bool // claimed a half-open circuit breaker probe slot
 	deadline time.Time
 	index    int         // position in Router.deadlines, or -1
 	dedup    *dedupEntry // set when the call carries an idempotency key
@@ -338,6 +392,7 @@ type Router struct {
 	closeOnce     sync.Once
 	done          chan struct{}
 	ready         Ready
+	probeTimeout  time.Duration // liveness probe wait on same-principal duplicate instance_id (default 2s)
 }
 
 func Start(config Config) (*Router, error) {
@@ -510,6 +565,7 @@ func Start(config Config) (*Router, error) {
 	}
 	r.http = &http.Server{
 		Handler: http.HandlerFunc(r.handle), ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:    120 * time.Second,
 		MaxHeaderBytes: 16 * 1024,
 	}
 	go func() {
@@ -902,6 +958,7 @@ func (r *Router) handle(w http.ResponseWriter, req *http.Request) {
 			continue
 		}
 		if f.Kind == "pong" {
+			p.notifyPong(f.Nonce)
 			continue
 		}
 		if f.Kind == "server.drain" {
@@ -978,6 +1035,52 @@ func allowedFrame(role string, f frame) bool {
 		(f.Kind == "stream.window" && f.Direction == "client")
 }
 
+func sameAuthenticatedPrincipal(a, b *User) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return a.owner() == b.owner() && a.tokenPrincipal() == b.tokenPrincipal()
+}
+
+func (r *Router) effectiveProbeTimeout() time.Duration {
+	if r.probeTimeout > 0 {
+		return r.probeTimeout
+	}
+	return 2 * time.Second
+}
+
+// tryEvictDeadDuplicate probes an existing local peer holding instanceID when
+// the same authenticated principal reconnects. If the old peer fails to answer
+// a ping within probeTimeout (e.g. half-open TCP after OS sleep / Wi-Fi drop),
+// it is evicted immediately so the new connection can take over without waiting
+// for IdleTimeout. Called without r.mu.
+func (r *Router) tryEvictDeadDuplicate(p *peer, instanceID string) {
+	r.mu.Lock()
+	existing := r.instances[instanceID]
+	canProbe := existing != nil && existing != p && existing.home == nil && !existing.draining &&
+		sameAuthenticatedPrincipal(existing.user, p.user)
+	r.mu.Unlock()
+	if !canProbe {
+		return
+	}
+	if existing.probeAlive(r.effectiveProbeTimeout()) {
+		return
+	}
+	r.mu.Lock()
+	evicted := r.instances[instanceID] == existing
+	if evicted {
+		slog.Info("evicting unresponsive duplicate instance", "instance", instanceID, "old_peer", existing.id)
+		delete(r.instances, instanceID)
+		r.leavePools(existing)
+		r.tunnelPeerGone(existing)
+		existing.cancel()
+	}
+	r.mu.Unlock()
+	if evicted && r.cluster != nil {
+		_ = r.cluster.unclaimSync(instanceID)
+	}
+}
+
 func (r *Router) register(p *peer, f frame) error {
 	seen := make(map[string]bool)
 	for _, s := range f.Services {
@@ -1000,6 +1103,9 @@ func (r *Router) register(p *peer, f frame) error {
 			methods[m.Name] = true
 		}
 	}
+	// If the same authenticated principal already holds this instance_id on this
+	// node via an unresponsive half-open socket, probe and evict it before checking.
+	r.tryEvictDeadDuplicate(p, f.InstanceID)
 	if r.cluster != nil {
 		// Check before claiming the id cluster-wide, and again after: the
 		// claim waits for the store without holding r.mu.
@@ -1040,7 +1146,7 @@ func (r *Router) register(p *peer, f frame) error {
 // Called under r.mu.
 func (r *Router) checkRegistration(f frame) error {
 	if existing := r.instances[f.InstanceID]; existing != nil {
-		if existing.home != nil {
+		if existing.home != nil || existing.draining {
 			return errInstanceHeld
 		}
 		return errors.New("duplicate instance_id")
@@ -1070,7 +1176,7 @@ func (r *Router) checkRegistration(f frame) error {
 func (r *Router) joinPools(p *peer) {
 	for _, s := range p.services {
 		if r.services[s.Name] == nil {
-			r.services[s.Name] = &pool{targeted: s.Targeted, methods: make(map[string]method), cursors: make(map[string]int)}
+			r.services[s.Name] = &pool{name: s.Name, targeted: s.Targeted, methods: make(map[string]method), cursors: make(map[string]int)}
 		}
 		pool := r.services[s.Name]
 		for _, m := range s.Methods {
@@ -1203,17 +1309,18 @@ func (r *Router) forward(p *peer, f frame) {
 			}
 		}
 		var instance *peer
+		var isProbe bool
 		var errorFrame *frame
 		if handshake {
 			instance = r.instances[p.user.tunnelOf().instanceID] // tunnelCall checked it is online
 		} else {
-			instance, errorFrame = r.selectInstance(f, avoid)
+			instance, isProbe, errorFrame = r.selectInstance(f, avoid)
 		}
 		if errorFrame != nil {
 			refuse(*errorFrame)
 			return
 		}
-		rt := &route{id: f.CallID, service: f.Service, method: f.Method, started: time.Now(), client: p, instance: instance, index: -1}
+		rt := &route{id: f.CallID, service: f.Service, method: f.Method, started: time.Now(), client: p, instance: instance, probe: isProbe, index: -1}
 		var slack time.Duration
 		if instance.home != nil {
 			// targetInstance / selectInstance checked the link is up. The home
@@ -1387,6 +1494,10 @@ func (r *Router) remove(p *peer) {
 	for id, rt := range r.routes {
 		switch {
 		case rt.client == p:
+			if rt.dedup != nil && rt.dedup.route == rt {
+				r.dedupFail(rt.dedup, routerError(id, "cancelled", "Client disconnected", true, "cancelled", ""), nil)
+				rt.dedup = nil
+			}
 			r.finishRoute(rt, "cancelled")
 			r.endRoute(id, rt)
 			rt.toInstance(frame{Kind: "call.cancel", CallID: id, Reason: "client_disconnected"})
@@ -1399,6 +1510,13 @@ func (r *Router) remove(p *peer) {
 			r.finishRoute(rt, "unavailable")
 			r.endRoute(id, rt)
 			rt.client.send(lost)
+		}
+	}
+	for _, entry := range r.dedup {
+		before := len(entry.waiters)
+		entry.waiters = slices.DeleteFunc(entry.waiters, func(w dedupWaiter) bool { return w.client == p })
+		for range before - len(entry.waiters) {
+			r.callEnded(p)
 		}
 	}
 }

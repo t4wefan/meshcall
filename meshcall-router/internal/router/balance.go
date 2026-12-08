@@ -20,6 +20,7 @@ import (
 // (a rolling upgrade adds a method on new instances first); a call is
 // balanced over the instances that registered its method.
 type pool struct {
+	name     string
 	targeted bool
 	methods  map[string]method
 	contract json.RawMessage
@@ -40,11 +41,14 @@ func (p *peer) serves(service, name string) bool {
 	return false
 }
 
-// rebuildMethods recomputes the union after an instance left.
+// rebuildMethods recomputes the union for this pool's service after an instance left.
 func (p *pool) rebuildMethods() {
 	p.methods = make(map[string]method)
 	for _, inst := range p.instances {
 		for _, s := range inst.services {
+			if s.Name != p.name {
+				continue
+			}
 			for _, m := range s.Methods {
 				p.methods[m.Name] = m
 			}
@@ -54,18 +58,20 @@ func (p *pool) rebuildMethods() {
 
 // selectInstance picks an instance for f. A non-nil avoid is skipped when any
 // other instance exists (redelivery after that instance lost the call).
-func (r *Router) selectInstance(f frame, avoid *peer) (*peer, *frame) {
-	fail := func(code, message string) (*peer, *frame) {
+// The returned bool is true when this selection claimed a half-open breaker probe slot.
+func (r *Router) selectInstance(f frame, avoid *peer) (*peer, bool, *frame) {
+	fail := func(code, message string) (*peer, bool, *frame) {
 		reason := ""
 		if code == "unavailable" {
 			reason = "no_instances"
 		}
 		err := routerError(f.CallID, code, message, code == "unavailable", reason, "")
-		return nil, &err
+		return nil, false, &err
 	}
 	p := r.services[f.Service]
 	if p == nil && f.InstanceID != "" && (r.instances[f.InstanceID] != nil || (r.cluster != nil && r.cluster.offline(f.InstanceID))) {
-		return r.targetInstance(f)
+		inst, errFrame := r.targetInstance(f)
+		return inst, false, errFrame
 	}
 	if p == nil || (len(p.instances) == 0 && f.InstanceID == "") {
 		return fail("unavailable", "No instances registered for "+f.Service)
@@ -75,11 +81,12 @@ func (r *Router) selectInstance(f frame, avoid *peer) (*peer, *frame) {
 		return fail("method_not_found", "Unknown method "+f.Service+"."+f.Method)
 	}
 	if f.InstanceID != "" {
-		return r.targetInstance(f)
+		inst, errFrame := r.targetInstance(f)
+		return inst, false, errFrame
 	}
 	if p.targeted {
 		err := routerError(f.CallID, "invalid_argument", f.Service+" is a targeted service: call.open needs instance_id", false, "instance_required", "")
-		return nil, &err
+		return nil, false, &err
 	}
 	// Eligibility: registered this method, not avoided, not at its cap,
 	// breaker admits it.
@@ -124,11 +131,11 @@ func (r *Router) selectInstance(f frame, avoid *peer) (*peer, *frame) {
 	if len(eligible) == 0 {
 		if full > 0 {
 			err := routerError(f.CallID, "resource_exhausted", "Every instance of "+f.Service+" is at its max_inflight", true, "overloaded", "")
-			return nil, &err
+			return nil, false, &err
 		}
 		if tripped > 0 {
 			err := routerError(f.CallID, "unavailable", "Every instance of "+f.Service+" has an open circuit", true, "circuit_open", "")
-			return nil, &err
+			return nil, false, &err
 		}
 		_ = unreachable
 		return fail("unavailable", "No instances registered for "+f.Service)
@@ -190,12 +197,12 @@ func (r *Router) selectInstance(f frame, avoid *peer) (*peer, *frame) {
 		if len(candidates) != 1 {
 			// Retryable: during a handover the old and new instance overlap.
 			err := routerError(f.CallID, "unavailable", "Balance is disabled for "+f.Service+"."+f.Method+" and several instances are registered", true, "balance_disabled", "")
-			return nil, &err
+			return nil, false, &err
 		}
 		chosen = candidates[0]
 	}
-	chosen.health.markProbe(now)
-	return chosen, nil
+	isProbe := chosen.health.markProbe(now)
+	return chosen, isProbe, nil
 }
 
 // rendezvous picks the instance with the highest hash of (instance id, key):

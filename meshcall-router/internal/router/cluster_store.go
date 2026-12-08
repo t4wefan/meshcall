@@ -1,6 +1,7 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -33,6 +34,13 @@ type ClusterStore interface {
 	Delete(ctx context.Context, key string, lease int64) (bool, error)
 	// Put writes key without a lease, for shared state that survives node loss.
 	Put(ctx context.Context, key string, value []byte) error
+	// PutIfExists overwrites key only if it already exists, so an update cannot
+	// resurrect a concurrently deleted key.
+	PutIfExists(ctx context.Context, key string, value []byte) (bool, error)
+	// CompareAndPut overwrites key only if it currently exists with value expected.
+	CompareAndPut(ctx context.Context, key string, expected, value []byte) (bool, error)
+	// Get reads a single key's current value.
+	Get(ctx context.Context, key string) ([]byte, bool, error)
 	// DeleteKey removes an unleased key.
 	DeleteKey(ctx context.Context, key string) error
 	// List returns every key under prefix and the store revision it reflects.
@@ -275,6 +283,47 @@ func (s *MemoryStore) Put(ctx context.Context, key string, value []byte) error {
 	}
 	s.put(key, value, 0)
 	return nil
+}
+
+func (s *MemoryStore) PutIfExists(ctx context.Context, key string, value []byte) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.check(ctx); err != nil {
+		return false, err
+	}
+	k, exists := s.keys[key]
+	if !exists {
+		return false, nil
+	}
+	s.put(key, value, k.lease)
+	return true, nil
+}
+
+func (s *MemoryStore) CompareAndPut(ctx context.Context, key string, expected, value []byte) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.check(ctx); err != nil {
+		return false, err
+	}
+	k, exists := s.keys[key]
+	if !exists || !bytes.Equal(k.value, expected) {
+		return false, nil
+	}
+	s.put(key, value, k.lease)
+	return true, nil
+}
+
+func (s *MemoryStore) Get(ctx context.Context, key string) ([]byte, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.check(ctx); err != nil {
+		return nil, false, err
+	}
+	k, exists := s.keys[key]
+	if !exists {
+		return nil, false, nil
+	}
+	return append([]byte(nil), k.value...), true, nil
 }
 
 func (s *MemoryStore) DeleteKey(ctx context.Context, key string) error {

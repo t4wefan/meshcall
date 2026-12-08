@@ -521,7 +521,9 @@ func (c *httpCall) clientStream(body *bufio.Reader) {
 	}
 	want := make(chan struct{})
 	lines := make(chan line)
+	readerDone := make(chan struct{})
 	go func() {
+		defer close(readerDone)
 		defer close(lines)
 		for range want {
 			// The idle clock runs only while the Router wants a line: time
@@ -539,8 +541,20 @@ func (c *httpCall) clientStream(body *bufio.Reader) {
 			}
 		}
 	}()
-	defer close(want)
 	credit, sequence, ended, reading := int64(0), int64(0), false, false
+	defer func() {
+		c.p.cancel()
+		close(want)
+		if reading {
+			// Unblock any in-progress body read immediately so the reader goroutine cannot leak.
+			_ = http.NewResponseController(c.w).SetReadDeadline(time.Now())
+			_ = c.req.Body.Close()
+		}
+		<-readerDone
+		if reading {
+			_ = http.NewResponseController(c.w).SetReadDeadline(time.Time{})
+		}
+	}()
 	fail := func(message string) {
 		c.send(frame{Kind: "call.cancel", Reason: "invalid_input"})
 		writeHTTPError(c.w, routerHTTPError("invalid_argument", message, "http_body"))
