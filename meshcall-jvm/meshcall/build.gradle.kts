@@ -7,7 +7,7 @@ plugins {
 }
 
 group = "io.github.t4wefan"
-version = "0.5.0"
+version = "0.5.1"
 
 kotlin {
     jvmToolchain(17)

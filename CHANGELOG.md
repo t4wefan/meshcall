@@ -10,6 +10,39 @@ matching `meshcall-go/vX.Y.Z` tag.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-09
+
+### Fixed
+
+- **Router cluster GC, CAS updates, active duplicate takeover, and leak fixes**
+  (#104).
+  - **Cluster GC & leased tunnel pins**: Deterministic cluster leader now
+    periodically garbage-collects expired idle temporary tokens and expired
+    unpinned tunnels from the cluster store, while leased
+    `pins/tunnels/<tid>/<nodeID>` entries keep active cross-node tunnels alive
+    until clients disconnect.
+  - **CAS updates & watch-lag resilience**: `renew_token` uses `PutIfExists` so
+    it can never resurrect revoked tokens; `revoke_token` writes a revoked
+    tombstone before deleting so watchers disconnect live peers;
+    `tunnelPeerGone` and tunnel self-heal use `CompareAndPut` against the
+    previous serialized entry so stale offline writes never clobber a failover
+    host; `closeTunnel` retries store propagation; cross-node tunnel opens
+    fetch through on watch lag before returning `instance_offline`.
+  - **Active duplicate `instance_id` takeover**: Reconnecting with the same
+    authenticated principal now probes the existing local peer with a `ping`
+    (2s timeout) and immediately evicts unresponsive half-open TCP ghosts (and
+    unclaims in cluster mode) instead of blocking until `IdleTimeout`; live
+    peers still reject with `1008` and draining peers return retryable
+    `4503 instance_id_held`.
+  - **Cross-service pool isolation & resource leak fixes**:
+    `pool.rebuildMethods()` now filters strictly by `s.Name == p.name` so
+    multi-service disconnects never contaminate sibling service pools;
+    half-open circuit-breaker `probing` flags are unconditionally cleared when
+    a probe route ends; disconnecting clients fail owned dedup entries and
+    prune waiters; HTTP `clientStream` cleanly releases interrupted body reader
+    goroutines without disturbing HTTP/1.1 keep-alive connections, and the HTTP
+    server sets a `120s` `IdleTimeout`.
+
 ## [0.5.0] - 2026-12-01
 
 ### Added
@@ -631,7 +664,8 @@ runtimes, the standalone Go Router, and the unified `meshcall` CLI.
   - `meshcall-conformance` runner in Go with reference fixtures for Python and
     TypeScript.
 
-[Unreleased]: https://github.com/t4wefan/meshcall/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/t4wefan/meshcall/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/t4wefan/meshcall/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/t4wefan/meshcall/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/t4wefan/meshcall/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/t4wefan/meshcall/compare/v0.2.1...v0.3.0

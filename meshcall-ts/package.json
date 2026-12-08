@@ -1,6 +1,6 @@
 {
   "name": "meshcall",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Async typed RPC for TypeScript services: WebSocket direct or through the MeshCall Router",
   "license": "MIT",
   "repository": {
