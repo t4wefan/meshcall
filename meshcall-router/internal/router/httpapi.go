@@ -541,15 +541,20 @@ func (c *httpCall) clientStream(body *bufio.Reader) {
 			}
 		}
 	}()
+	credit, sequence, ended, reading := int64(0), int64(0), false, false
 	defer func() {
 		c.p.cancel()
 		close(want)
-		// Unblock any in-progress body read immediately so the reader goroutine cannot leak.
-		_ = http.NewResponseController(c.w).SetReadDeadline(time.Now())
-		_ = c.req.Body.Close()
+		if reading {
+			// Unblock any in-progress body read immediately so the reader goroutine cannot leak.
+			_ = http.NewResponseController(c.w).SetReadDeadline(time.Now())
+			_ = c.req.Body.Close()
+		}
 		<-readerDone
+		if reading {
+			_ = http.NewResponseController(c.w).SetReadDeadline(time.Time{})
+		}
 	}()
-	credit, sequence, ended, reading := int64(0), int64(0), false, false
 	fail := func(message string) {
 		c.send(frame{Kind: "call.cancel", Reason: "invalid_input"})
 		writeHTTPError(c.w, routerHTTPError("invalid_argument", message, "http_body"))
