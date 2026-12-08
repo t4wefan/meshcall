@@ -323,6 +323,10 @@ func (r *Router) forwardFromNode(link *peer, f frame) {
 // openFromNode routes a call the ingress node has already authenticated,
 // authorised and annotated with the caller's identity. Called under r.mu.
 func (r *Router) openFromNode(link *peer, f frame) {
+	r.openFromNodeInner(link, f, false)
+}
+
+func (r *Router) openFromNodeInner(link *peer, f frame, fetched bool) {
 	refuse := func(e frame) {
 		r.refuse(f, e.Error.Code)
 		link.send(e)
@@ -363,6 +367,27 @@ func (r *Router) openFromNode(link *peer, f frame) {
 		}
 		if tid := forwardedTunnelID(f.Metadata); tid != "" {
 			t := r.tunnels[tid]
+			if t == nil && !fetched && r.cluster != nil && r.cluster.storeReachable() {
+				// Watch lag: fetch the newly opened tunnel directly from the cluster store once.
+				c := r.cluster
+				key := c.tunnelKey(tid)
+				go func() {
+					ctx, cancel := context.WithTimeout(c.ctx, clusterOpTimeout)
+					val, found, err := c.config.Store.Get(ctx, key)
+					cancel()
+					c.observe(err)
+					r.mu.Lock()
+					defer r.mu.Unlock()
+					if link.ctx.Err() != nil {
+						return
+					}
+					if err == nil && found {
+						c.tunnelPut(tid, val)
+					}
+					r.openFromNodeInner(link, f, true)
+				}()
+				return
+			}
 			if t == nil || t.closed || t.host != instance {
 				refuse(routerError(f.CallID, "unavailable", "Instance "+f.InstanceID+" is offline", true, "instance_offline", f.InstanceID))
 				return
@@ -447,12 +472,12 @@ func (r *Router) openFromNode(link *peer, f frame) {
 		avoid = entry.lastInstance
 		r.dedupRemove(entry)
 	}
-	instance, refusal := r.selectInstance(f, avoid)
+	instance, isProbe, refusal := r.selectInstance(f, avoid)
 	if refusal != nil {
 		refuse(*refusal)
 		return
 	}
-	rt := &route{id: f.CallID, service: f.Service, method: f.Method, started: time.Now(), client: link, instance: instance, index: -1}
+	rt := &route{id: f.CallID, service: f.Service, method: f.Method, started: time.Now(), client: link, instance: instance, probe: isProbe, index: -1}
 	var slack time.Duration
 	if instance.home != nil {
 		rt.link, slack = instance.home.link, clusterDeadlineSlack

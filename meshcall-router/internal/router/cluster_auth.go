@@ -19,6 +19,7 @@ type tokenEntry struct {
 	InstanceIDs       []string            `json:"instance_ids,omitempty"`
 	RegisterInstances map[string][]string `json:"register_instances,omitempty"`
 	ExpiresUnixMS     int64               `json:"expires_at_unix_ms"`
+	Revoked           bool                `json:"revoked,omitempty"`
 }
 
 func (c *cluster) tokenKey(id string) string { return c.prefix + "tokens/" + id }
@@ -86,6 +87,10 @@ func (c *cluster) tokenPut(id string, value []byte) {
 	if entry.TokenID == "" {
 		entry.TokenID = id
 	}
+	if entry.Revoked {
+		c.r.revokeTokenLocal(entry.TokenID)
+		return
+	}
 	u, ok := userFromTokenEntry(entry)
 	if !ok {
 		return
@@ -95,6 +100,17 @@ func (c *cluster) tokenPut(id string, value []byte) {
 
 // Called under r.mu.
 func (c *cluster) tokenDelete(id string) {
+	if c.r.config.Auth != nil {
+		c.r.config.Auth.mu.Lock()
+		u := c.r.config.Auth.tokens[id]
+		if u != nil && !time.Now().Before(u.expires) && u.connections > 0 {
+			// Cluster GC removed an expired token from the store; do not kick live peers.
+			u.expiredGC = true
+			c.r.config.Auth.mu.Unlock()
+			return
+		}
+		c.r.config.Auth.mu.Unlock()
+	}
 	c.r.revokeTokenLocal(id)
 }
 

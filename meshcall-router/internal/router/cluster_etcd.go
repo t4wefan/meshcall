@@ -114,6 +114,42 @@ func (s *etcdStore) Put(ctx context.Context, key string, value []byte) error {
 	return storeError(err)
 }
 
+func (s *etcdStore) PutIfExists(ctx context.Context, key string, value []byte) (bool, error) {
+	response, err := s.client.Txn(ctx).
+		If(clientv3.Compare(clientv3.CreateRevision(key), ">", 0)).
+		Then(clientv3.OpPut(key, string(value))).
+		Commit()
+	if err != nil {
+		return false, storeError(err)
+	}
+	return response.Succeeded, nil
+}
+
+func (s *etcdStore) CompareAndPut(ctx context.Context, key string, expected, value []byte) (bool, error) {
+	response, err := s.client.Txn(ctx).
+		If(
+			clientv3.Compare(clientv3.CreateRevision(key), ">", 0),
+			clientv3.Compare(clientv3.Value(key), "=", string(expected)),
+		).
+		Then(clientv3.OpPut(key, string(value))).
+		Commit()
+	if err != nil {
+		return false, storeError(err)
+	}
+	return response.Succeeded, nil
+}
+
+func (s *etcdStore) Get(ctx context.Context, key string) ([]byte, bool, error) {
+	response, err := s.client.Get(ctx, key)
+	if err != nil {
+		return nil, false, storeError(err)
+	}
+	if len(response.Kvs) == 0 {
+		return nil, false, nil
+	}
+	return response.Kvs[0].Value, true, nil
+}
+
 func (s *etcdStore) DeleteKey(ctx context.Context, key string) error {
 	_, err := s.client.Delete(ctx, key)
 	return storeError(err)

@@ -54,10 +54,13 @@ func (h *health) canAdmit(now time.Time) bool {
 }
 
 // markProbe marks an active half-open probe when an instance is actually chosen.
-func (h *health) markProbe(now time.Time) {
-	if h.state(now) == breakerHalfOpen {
+// Returns true iff this call claimed the half-open probe slot.
+func (h *health) markProbe(now time.Time) bool {
+	if h.state(now) == breakerHalfOpen && !h.probing {
 		h.probing = true
+		return true
 	}
+	return false
 }
 
 // admit reports whether the instance may receive a call now; for a half-open

@@ -90,6 +90,9 @@ type cluster struct {
 	tombstones map[string]time.Time
 	// own is what the store holds under this node, as last seen.
 	own map[string]directoryEntry
+	// tunnelPins tracks nodes currently holding live connections on near-expiry/expired tunnels.
+	tunnelPins    map[string]map[string]bool
+	ownTunnelPins map[string]bool
 	// Metrics.
 	forwardedOut, forwardedIn atomic.Uint64
 }
@@ -193,6 +196,7 @@ func startCluster(r *Router, config ClusterConfig) (*cluster, error) {
 		advertise: advertise, listener: listener, ctx: ctx, cancel: cancel,
 		rejoin: make(chan struct{}, 1), ops: make(chan clusterOp, 4096),
 		nodes: make(map[string]*clusterNode), tombstones: make(map[string]time.Time), own: make(map[string]directoryEntry),
+		tunnelPins: make(map[string]map[string]bool), ownTunnelPins: make(map[string]bool),
 	}
 	// Join now when the store answers, so a duplicate node id fails Start;
 	// a store that is down is joined in the background when it comes up.
@@ -220,6 +224,9 @@ func startCluster(r *Router, config ClusterConfig) (*cluster, error) {
 
 func (c *cluster) nodeKey(id string) string     { return c.prefix + "nodes/" + id }
 func (c *cluster) instanceKey(id string) string { return c.prefix + "instances/" + id }
+func (c *cluster) tunnelPinKey(tunnelID, nodeID string) string {
+	return c.prefix + "pins/tunnels/" + tunnelID + "/" + nodeID
+}
 
 func (c *cluster) observe(err error) {
 	up := err == nil || !errors.Is(err, ErrStoreUnavailable)
@@ -277,6 +284,7 @@ func (c *cluster) join() error {
 		return err
 	}
 	c.r.mu.Lock()
+	clear(c.ownTunnelPins)
 	entries := make(map[string]directoryEntry)
 	for id, p := range c.r.instances {
 		if p.home == nil {
@@ -345,6 +353,8 @@ func (c *cluster) leaseLoop() {
 				c.lease.CompareAndSwap(lease, 0)
 			} else if err == nil {
 				c.reconcile()
+				c.reconcileTunnelPins()
+				c.gcExpired()
 			}
 		}
 		if c.lease.Load() == 0 && c.ctx.Err() == nil {
@@ -385,6 +395,159 @@ func (c *cluster) reconcile() {
 	for i, id := range drainIDs {
 		c.update(id, drains[i])
 	}
+}
+
+// isLeaderLocked reports whether this node has the smallest NodeID among all
+// currently known live nodes (used to avoid duplicate cluster-wide GC deletes).
+// Called under r.mu.
+func (c *cluster) isLeaderLocked() bool {
+	for id := range c.nodes {
+		if id < c.id {
+			return false
+		}
+	}
+	return true
+}
+
+// pinTunnelLocked ensures a leased cluster pin exists for tunnelID on this node
+// when a live connection is active near/past the tunnel's expiry. Called under r.mu.
+func (c *cluster) pinTunnelLocked(tunnelID string) {
+	if c.ownTunnelPins[tunnelID] {
+		return
+	}
+	c.ownTunnelPins[tunnelID] = true
+	if c.tunnelPins[tunnelID] == nil {
+		c.tunnelPins[tunnelID] = make(map[string]bool)
+	}
+	c.tunnelPins[tunnelID][c.id] = true
+	key := c.tunnelPinKey(tunnelID, c.id)
+	c.async(func(ctx context.Context) error {
+		lease := c.lease.Load()
+		if lease == 0 {
+			return nil
+		}
+		_, err := c.config.Store.Create(ctx, key, []byte("1"), lease)
+		return err
+	})
+}
+
+// unpinTunnelLocked releases this node's leased pin for tunnelID once no local
+// connections remain. Called under r.mu.
+func (c *cluster) unpinTunnelLocked(tunnelID string) {
+	if !c.ownTunnelPins[tunnelID] {
+		return
+	}
+	delete(c.ownTunnelPins, tunnelID)
+	if holders := c.tunnelPins[tunnelID]; holders != nil {
+		delete(holders, c.id)
+		if len(holders) == 0 {
+			delete(c.tunnelPins, tunnelID)
+		}
+	}
+	key := c.tunnelPinKey(tunnelID, c.id)
+	c.async(func(ctx context.Context) error {
+		lease := c.lease.Load()
+		if lease == 0 {
+			return nil
+		}
+		_, err := c.config.Store.Delete(ctx, key, lease)
+		return err
+	})
+}
+
+// reconcileTunnelPins keeps leased pins aligned with local live tunnel connections
+// that are approaching or past expiry.
+func (c *cluster) reconcileTunnelPins() {
+	c.r.mu.Lock()
+	defer c.r.mu.Unlock()
+	pinWindow := c.config.LeaseTTL * 2
+	for id, t := range c.r.tunnels {
+		if !t.closed && t.connections > 0 && time.Until(t.expires) <= pinWindow {
+			c.pinTunnelLocked(id)
+		}
+	}
+	for id := range c.ownTunnelPins {
+		t := c.r.tunnels[id]
+		if t == nil || t.closed || t.connections == 0 {
+			c.unpinTunnelLocked(id)
+		}
+	}
+}
+
+// gcExpired deletes expired temporary tokens and expired tunnels from the
+// cluster store once they have been expired past gcGrace with no active
+// cluster pins. Runs on the deterministic leader node during lease renewals.
+func (c *cluster) gcExpired() {
+	if !c.storeReachable() {
+		return
+	}
+	const maxDeletesPerTick = 256
+	gcGrace := c.config.LeaseTTL
+	now := time.Now()
+	var tokenKeys []string
+	var tunnelKeys []string
+
+	c.r.mu.Lock()
+	leader := c.isLeaderLocked()
+	if leader {
+		if c.r.config.Auth != nil {
+			c.r.config.Auth.mu.Lock()
+			for id, u := range c.r.config.Auth.tokens {
+				if len(tokenKeys) >= maxDeletesPerTick {
+					break
+				}
+				if !now.Before(u.expires) && u.connections == 0 && now.Sub(u.expires) >= gcGrace {
+					tokenKeys = append(tokenKeys, c.tokenKey(id))
+				}
+			}
+			c.r.config.Auth.mu.Unlock()
+		}
+		for id, t := range c.r.tunnels {
+			if len(tunnelKeys) >= maxDeletesPerTick {
+				break
+			}
+			if !now.Before(t.expires) && t.connections == 0 && len(c.tunnelPins[id]) == 0 && now.Sub(t.expires) >= gcGrace {
+				tunnelKeys = append(tunnelKeys, c.tunnelKey(id))
+			}
+		}
+	}
+	c.r.mu.Unlock()
+
+	if !leader {
+		return
+	}
+	for _, key := range tokenKeys {
+		ctx, cancel := context.WithTimeout(c.ctx, clusterOpTimeout)
+		err := c.config.Store.DeleteKey(ctx, key)
+		cancel()
+		c.observe(err)
+		if err != nil {
+			return
+		}
+	}
+	for _, key := range tunnelKeys {
+		ctx, cancel := context.WithTimeout(c.ctx, clusterOpTimeout)
+		err := c.config.Store.DeleteKey(ctx, key)
+		cancel()
+		c.observe(err)
+		if err != nil {
+			return
+		}
+	}
+}
+
+// unclaimSync removes a local instance's directory entry synchronously before
+// reclaiming the same instance_id on the same node after evicting a dead peer.
+func (c *cluster) unclaimSync(id string) error {
+	lease := c.lease.Load()
+	if lease == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(c.ctx, clusterOpTimeout)
+	defer cancel()
+	_, err := c.config.Store.Delete(ctx, c.instanceKey(id), lease)
+	c.observe(err)
+	return err
 }
 
 func (c *cluster) writer() {
@@ -549,6 +712,7 @@ func (c *cluster) applySnapshot(kvs []StoreKV) {
 		}
 	}
 	c.own = make(map[string]directoryEntry)
+	c.tunnelPins = make(map[string]map[string]bool)
 	for _, kv := range kvs {
 		if id, ok := strings.CutPrefix(kv.Key, c.prefix+"instances/"); ok {
 			instances[id] = true
@@ -559,6 +723,13 @@ func (c *cluster) applySnapshot(kvs []StoreKV) {
 		} else if id, ok := strings.CutPrefix(kv.Key, c.prefix+"tunnels/"); ok {
 			tunnels[id] = true
 			c.tunnelPut(id, kv.Value)
+		} else if rest, ok := strings.CutPrefix(kv.Key, c.prefix+"pins/tunnels/"); ok {
+			if tid, nodeID, ok := strings.Cut(rest, "/"); ok && tid != "" && nodeID != "" {
+				if c.tunnelPins[tid] == nil {
+					c.tunnelPins[tid] = make(map[string]bool)
+				}
+				c.tunnelPins[tid][nodeID] = true
+			}
 		}
 	}
 	for id, p := range r.instances {
@@ -625,6 +796,22 @@ func (c *cluster) applyEvents(events []StoreEvent) {
 				c.tunnelDelete(id)
 			} else {
 				c.tunnelPut(id, e.Value)
+			}
+		} else if rest, ok := strings.CutPrefix(e.Key, c.prefix+"pins/tunnels/"); ok {
+			if tid, nodeID, ok := strings.Cut(rest, "/"); ok && tid != "" && nodeID != "" {
+				if e.Delete {
+					if holders := c.tunnelPins[tid]; holders != nil {
+						delete(holders, nodeID)
+						if len(holders) == 0 {
+							delete(c.tunnelPins, tid)
+						}
+					}
+				} else {
+					if c.tunnelPins[tid] == nil {
+						c.tunnelPins[tid] = make(map[string]bool)
+					}
+					c.tunnelPins[tid][nodeID] = true
+				}
 			}
 		}
 	}

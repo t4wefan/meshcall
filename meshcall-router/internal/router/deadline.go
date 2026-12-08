@@ -56,6 +56,10 @@ func (r *Router) endRoute(id string, rt *route) {
 	}
 	if rt.instance != nil {
 		rt.instance.inflight--
+		if rt.probe {
+			rt.instance.health.probing = false
+			rt.probe = false
+		}
 	}
 	r.untrack(rt)
 	r.callEnded(rt.client)

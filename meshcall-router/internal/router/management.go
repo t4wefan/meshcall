@@ -466,11 +466,16 @@ func (r *Router) management(p *peer, f frame) {
 			newExpires := time.UnixMilli(entry.ExpiresUnixMS)
 			go func() {
 				ctx, cancel := context.WithTimeout(r.cluster.ctx, clusterOpTimeout)
-				err := r.cluster.config.Store.Put(ctx, r.cluster.tokenKey(request.TokenID), data)
+				updated, err := r.cluster.config.Store.PutIfExists(ctx, r.cluster.tokenKey(request.TokenID), data)
 				cancel()
 				r.cluster.observe(err)
 				if err != nil {
 					p.send(routerError(f.CallID, "unavailable", "Cluster store is unavailable", true, "cluster_store_unavailable", ""))
+					return
+				}
+				if !updated {
+					// Token was concurrently revoked or expired-GC'd; never resurrect it.
+					p.send(tokenRefusal(f.CallID, errTokenExpired))
 					return
 				}
 				r.mu.Lock()
@@ -543,9 +548,19 @@ func (r *Router) management(p *peer, f frame) {
 				break
 			}
 			go func() {
+				key := r.cluster.tokenKey(request.TokenID)
+				revokedEntry, _ := json.Marshal(tokenEntry{TokenID: request.TokenID, Revoked: true})
 				ctx, cancel := context.WithTimeout(r.cluster.ctx, clusterOpTimeout)
-				err := r.cluster.config.Store.DeleteKey(ctx, r.cluster.tokenKey(request.TokenID))
+				_, err := r.cluster.config.Store.PutIfExists(ctx, key, revokedEntry)
 				cancel()
+				r.cluster.observe(err)
+				if err != nil {
+					p.send(routerError(f.CallID, "unavailable", "Cluster store is unavailable", true, "cluster_store_unavailable", ""))
+					return
+				}
+				ctx2, cancel2 := context.WithTimeout(r.cluster.ctx, clusterOpTimeout)
+				err = r.cluster.config.Store.DeleteKey(ctx2, key)
+				cancel2()
 				r.cluster.observe(err)
 				if err != nil {
 					p.send(routerError(f.CallID, "unavailable", "Cluster store is unavailable", true, "cluster_store_unavailable", ""))

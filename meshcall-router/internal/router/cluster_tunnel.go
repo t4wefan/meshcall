@@ -66,16 +66,27 @@ func (r *Router) installTunnelLocked(t *tunnel) {
 		existing.hostNode = t.hostNode
 		existing.hostPeerID = t.hostPeerID
 		existing.online = t.online
+		if len(t.rawEntry) > 0 {
+			existing.rawEntry = t.rawEntry
+		}
 		if r.cluster != nil && existing.hostNode == r.cluster.id {
 			if inst := r.instances[existing.instanceID]; inst != nil && inst.home == nil && inst.id == existing.hostPeerID {
 				existing.host = inst
 			} else {
 				existing.host = nil
 				if existing.online {
+					expected := slices.Clone(existing.rawEntry)
 					existing.online = false
 					data, _ := json.Marshal(tunnelEntryFromTunnel(existing))
+					existing.rawEntry = data
+					key := r.cluster.tunnelKey(existing.id)
 					r.cluster.async(func(ctx context.Context) error {
-						return r.cluster.config.Store.Put(ctx, r.cluster.tunnelKey(existing.id), data)
+						if len(expected) > 0 {
+							_, err := r.cluster.config.Store.CompareAndPut(ctx, key, expected, data)
+							return err
+						}
+						_, err := r.cluster.config.Store.PutIfExists(ctx, key, data)
+						return err
 					})
 				}
 			}
@@ -91,10 +102,18 @@ func (r *Router) installTunnelLocked(t *tunnel) {
 		if inst := r.instances[t.instanceID]; inst != nil && inst.home == nil && inst.id == t.hostPeerID {
 			t.host = inst
 		} else {
+			expected := slices.Clone(t.rawEntry)
 			t.online = false
 			data, _ := json.Marshal(tunnelEntryFromTunnel(t))
+			t.rawEntry = data
+			key := r.cluster.tunnelKey(t.id)
 			r.cluster.async(func(ctx context.Context) error {
-				return r.cluster.config.Store.Put(ctx, r.cluster.tunnelKey(t.id), data)
+				if len(expected) > 0 {
+					_, err := r.cluster.config.Store.CompareAndPut(ctx, key, expected, data)
+					return err
+				}
+				_, err := r.cluster.config.Store.PutIfExists(ctx, key, data)
+				return err
 			})
 		}
 	}
@@ -110,6 +129,10 @@ func (c *cluster) tunnelPut(id string, value []byte) {
 	}
 	if entry.ClosedReason != "" {
 		if t := r.tunnels[entry.ID]; t != nil {
+			if entry.ClosedReason == "expired" && t.connections > 0 {
+				t.expiredGC = true
+				return
+			}
 			r.closeTunnelLocal(t, entry.ClosedReason)
 		}
 		return
@@ -134,6 +157,7 @@ func (c *cluster) tunnelPut(id string, value []byte) {
 		hostNode:       entry.HostNode,
 		hostPeerID:     entry.HostPeerID,
 		online:         entry.Online,
+		rawEntry:       slices.Clone(value),
 	}
 	r.installTunnelLocked(t)
 }
@@ -141,6 +165,11 @@ func (c *cluster) tunnelPut(id string, value []byte) {
 // Called under r.mu.
 func (c *cluster) tunnelDelete(id string) {
 	if t := c.r.tunnels[id]; t != nil {
+		if !time.Now().Before(t.expires) && t.connections > 0 {
+			// Cluster GC removed an expired tunnel; let live connections finish cleanly.
+			t.expiredGC = true
+			return
+		}
 		c.r.closeTunnelLocal(t, "revoked")
 	}
 }

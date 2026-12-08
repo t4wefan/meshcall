@@ -41,6 +41,7 @@ type User struct {
 	// connections counts the live connections (and HTTP requests) on a
 	// token, so an expired token holding some is kept for revoke_token.
 	connections int
+	expiredGC   bool // deleted from cluster store after expiry while connections stayed live
 	kind        identityKind
 	// registerInstances restricts a token's registration per service.
 	registerInstances map[string][]string
@@ -440,6 +441,9 @@ func (a *Auth) countConnection(user *User, delta int) {
 	}
 	a.mu.Lock()
 	user.connections += delta
+	if user.connections <= 0 && user.expiredGC && a.tokens[user.tokenID] == user {
+		a.forgetLocked(user.tokenID, user)
+	}
 	a.mu.Unlock()
 }
 
