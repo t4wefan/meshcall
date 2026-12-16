@@ -309,6 +309,412 @@
         ]
       }
     },
+    "contrib.branch-commit-codegen": {
+      "en": {
+        "sha256": "7c6c632c0517a69d",
+        "parts": [
+          {
+            "file": "CONTRIBUTING.md",
+            "line": 77,
+            "sha256": "7c6c632c0517a69d"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "46afc16a2c1c3eb2",
+        "parts": [
+          {
+            "file": "CONTRIBUTING.zh-CN.md",
+            "line": 77,
+            "sha256": "46afc16a2c1c3eb2"
+          }
+        ]
+      }
+    },
+    "contrib.layout-toolchains": {
+      "en": {
+        "sha256": "433fd634f35a3dd7",
+        "parts": [
+          {
+            "file": "CONTRIBUTING.md",
+            "line": 1,
+            "sha256": "433fd634f35a3dd7"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "e8ed362b3d2cada0",
+        "parts": [
+          {
+            "file": "CONTRIBUTING.zh-CN.md",
+            "line": 1,
+            "sha256": "e8ed362b3d2cada0"
+          }
+        ]
+      }
+    },
+    "contrib.protocol-first": {
+      "en": {
+        "sha256": "b5f74103017b8818",
+        "parts": [
+          {
+            "file": "CONTRIBUTING.md",
+            "line": 21,
+            "sha256": "b5f74103017b8818"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "f30b3bd3cc100260",
+        "parts": [
+          {
+            "file": "CONTRIBUTING.zh-CN.md",
+            "line": 21,
+            "sha256": "f30b3bd3cc100260"
+          }
+        ]
+      }
+    },
+    "contrib.release-checklist": {
+      "en": {
+        "sha256": "6ace0f67cc0439f9",
+        "parts": [
+          {
+            "file": "CONTRIBUTING.md",
+            "line": 102,
+            "sha256": "6ace0f67cc0439f9"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "0178d85b315e9b55",
+        "parts": [
+          {
+            "file": "CONTRIBUTING.zh-CN.md",
+            "line": 102,
+            "sha256": "0178d85b315e9b55"
+          }
+        ]
+      }
+    },
+    "contrib.verification": {
+      "en": {
+        "sha256": "9445d8fd97b45f24",
+        "parts": [
+          {
+            "file": "CONTRIBUTING.md",
+            "line": 42,
+            "sha256": "9445d8fd97b45f24"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "9b3744a237f63568",
+        "parts": [
+          {
+            "file": "CONTRIBUTING.zh-CN.md",
+            "line": 42,
+            "sha256": "9b3744a237f63568"
+          }
+        ]
+      }
+    },
+    "guide.ai-init": {
+      "en": {
+        "sha256": "9279c8ba1cca1f79",
+        "parts": [
+          {
+            "file": "docs/guide.md",
+            "line": 1493,
+            "sha256": "9279c8ba1cca1f79"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "f2e694983302b30f",
+        "parts": [
+          {
+            "file": "docs/zh-CN/guide.md",
+            "line": 1493,
+            "sha256": "f2e694983302b30f"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "router.cli-flags-ref": "976c9c04f663415c"
+      }
+    },
+    "guide.auth-tokens-tunnels-e2e": {
+      "en": {
+        "sha256": "6cdb996db37d4b1e",
+        "parts": [
+          {
+            "file": "docs/guide.md",
+            "line": 1129,
+            "sha256": "6cdb996db37d4b1e"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "c22440a6b45d3503",
+        "parts": [
+          {
+            "file": "docs/zh-CN/guide.md",
+            "line": 1129,
+            "sha256": "c22440a6b45d3503"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "proto.credentials": "3f93fcf57aca50ef",
+        "proto.e2e": "01d6eb85a5df6c9d",
+        "proto.e2e-auth": "d55bd10b6f68be70",
+        "proto.tokens": "849d5c9c2e0a1430",
+        "proto.tunnels": "ebf85189a84bfe0d",
+        "router.auth-acl": "7ee6ddd3605e1e1a",
+        "router.builtin-services": "ee9ab612f32f9570"
+      }
+    },
+    "guide.call-shapes": {
+      "en": {
+        "sha256": "b094f2fbd8032bb2",
+        "parts": [
+          {
+            "file": "docs/guide.md",
+            "line": 475,
+            "sha256": "b094f2fbd8032bb2"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "e2a2140c63fa97f6",
+        "parts": [
+          {
+            "file": "docs/zh-CN/guide.md",
+            "line": 475,
+            "sha256": "e2a2140c63fa97f6"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "proto.calls": "44c2324feba7fe49",
+        "proto.duplex": "9259415ded311777",
+        "proto.streaming": "94102c2af94b2a36"
+      }
+    },
+    "guide.cli-workflow": {
+      "en": {
+        "sha256": "4c85d2d1ddce11a9",
+        "parts": [
+          {
+            "file": "docs/guide.md",
+            "line": 835,
+            "sha256": "4c85d2d1ddce11a9"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "cd65f55c6144e9d9",
+        "parts": [
+          {
+            "file": "docs/zh-CN/guide.md",
+            "line": 835,
+            "sha256": "cd65f55c6144e9d9"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "router.cli-flags-ref": "976c9c04f663415c"
+      }
+    },
+    "guide.codegen-clients-web": {
+      "en": {
+        "sha256": "9c16afe32912ce38",
+        "parts": [
+          {
+            "file": "docs/guide.md",
+            "line": 689,
+            "sha256": "9c16afe32912ce38"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "e2c21ba9d1c9db31",
+        "parts": [
+          {
+            "file": "docs/zh-CN/guide.md",
+            "line": 689,
+            "sha256": "e2c21ba9d1c9db31"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "arch.execution-loops": "a551b80a7fac6845",
+        "proto.http": "2ee5d2eeffb9910e",
+        "router.cli-flags-ref": "976c9c04f663415c"
+      }
+    },
+    "guide.contracts-strict-di": {
+      "en": {
+        "sha256": "aa4781a3bb25167c",
+        "parts": [
+          {
+            "file": "docs/guide.md",
+            "line": 240,
+            "sha256": "aa4781a3bb25167c"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "1d590928410b66e0",
+        "parts": [
+          {
+            "file": "docs/zh-CN/guide.md",
+            "line": 240,
+            "sha256": "1d590928410b66e0"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "arch.contract-warnings": "6aab6907dfcaca8f",
+        "arch.di-and-binding": "61fa1bfdbb122d64",
+        "proto.validation": "61f64d78dabe8bc8"
+      }
+    },
+    "guide.four-layer-toc": {
+      "en": {
+        "sha256": "3a6debef5207219d",
+        "parts": [
+          {
+            "file": "docs/guide.md",
+            "line": 1,
+            "sha256": "3a6debef5207219d"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "5793774d4255fc81",
+        "parts": [
+          {
+            "file": "docs/zh-CN/guide.md",
+            "line": 1,
+            "sha256": "5793774d4255fc81"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "arch.four-layer-api": "217b3a5afa834cbe"
+      }
+    },
+    "guide.interceptors-otel-errors": {
+      "en": {
+        "sha256": "2b320c3505c50ad9",
+        "parts": [
+          {
+            "file": "docs/guide.md",
+            "line": 1374,
+            "sha256": "2b320c3505c50ad9"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "0eaf34b99caa1134",
+        "parts": [
+          {
+            "file": "docs/zh-CN/guide.md",
+            "line": 1374,
+            "sha256": "0eaf34b99caa1134"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "arch.interceptors-otel": "25bc9055b61250ed",
+        "proto.errors": "83360f35c889cdcf"
+      }
+    },
+    "guide.mesh-lifecycle": {
+      "en": {
+        "sha256": "386821007f2ae69e",
+        "parts": [
+          {
+            "file": "docs/guide.md",
+            "line": 62,
+            "sha256": "386821007f2ae69e"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "ef697e79c9d80b98",
+        "parts": [
+          {
+            "file": "docs/zh-CN/guide.md",
+            "line": 62,
+            "sha256": "ef697e79c9d80b98"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "arch.execution-loops": "a551b80a7fac6845",
+        "arch.four-layer-api": "217b3a5afa834cbe"
+      }
+    },
+    "guide.reliability-ha": {
+      "en": {
+        "sha256": "fe256bc3697a1beb",
+        "parts": [
+          {
+            "file": "docs/guide.md",
+            "line": 977,
+            "sha256": "fe256bc3697a1beb"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "8488eff328bb12fb",
+        "parts": [
+          {
+            "file": "docs/zh-CN/guide.md",
+            "line": 977,
+            "sha256": "8488eff328bb12fb"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "proto.discovery": "77621aeb881d3003",
+        "proto.draining": "9f2ee5e49b4a8344",
+        "proto.idempotency": "391d60f048f11914",
+        "proto.timeouts": "76f6dda688e5f511",
+        "router.cluster-ha": "d19b32b7f83b833b",
+        "router.resilience-limits": "e559988fef190a72"
+      }
+    },
+    "guide.routing-targeted": {
+      "en": {
+        "sha256": "3bac7488bec4c647",
+        "parts": [
+          {
+            "file": "docs/guide.md",
+            "line": 881,
+            "sha256": "3bac7488bec4c647"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "8e890e0f256f5d89",
+        "parts": [
+          {
+            "file": "docs/zh-CN/guide.md",
+            "line": 881,
+            "sha256": "8e890e0f256f5d89"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "proto.capacity": "d77d81ba4657becb",
+        "proto.targeted": "35959ad7d51509d6",
+        "router.balancing-targeting": "c0106847ac25d0b8"
+      }
+    },
     "proto.calls": {
       "en": {
         "sha256": "44c2324feba7fe49",
@@ -837,6 +1243,208 @@
         ]
       }
     },
+    "readme.cli-http-web": {
+      "en": {
+        "sha256": "bdcc224b1a87dd3d",
+        "parts": [
+          {
+            "file": "README.md",
+            "line": 243,
+            "sha256": "bdcc224b1a87dd3d"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "75fd8140fb38ad37",
+        "parts": [
+          {
+            "file": "README.zh-CN.md",
+            "line": 243,
+            "sha256": "75fd8140fb38ad37"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "proto.http": "2ee5d2eeffb9910e",
+        "router.cli-flags-ref": "976c9c04f663415c",
+        "router.http-gateway": "4c97f170ce806345"
+      }
+    },
+    "readme.examples-docs": {
+      "en": {
+        "sha256": "4051fdca386ac663",
+        "parts": [
+          {
+            "file": "README.md",
+            "line": 315,
+            "sha256": "4051fdca386ac663"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "f52d18f40d6155ba",
+        "parts": [
+          {
+            "file": "README.zh-CN.md",
+            "line": 315,
+            "sha256": "f52d18f40d6155ba"
+          }
+        ]
+      }
+    },
+    "readme.hero": {
+      "en": {
+        "sha256": "b32a159b365fab0c",
+        "parts": [
+          {
+            "file": "README.md",
+            "line": 1,
+            "sha256": "b32a159b365fab0c"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "fd55dd36ebbf4787",
+        "parts": [
+          {
+            "file": "README.zh-CN.md",
+            "line": 1,
+            "sha256": "fd55dd36ebbf4787"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "arch.layers-diagram": "984d3e8f6ca68532"
+      }
+    },
+    "readme.install-ai": {
+      "en": {
+        "sha256": "368a5281bdad44cf",
+        "parts": [
+          {
+            "file": "README.md",
+            "line": 39,
+            "sha256": "368a5281bdad44cf"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "eba4a6c627c74557",
+        "parts": [
+          {
+            "file": "README.zh-CN.md",
+            "line": 39,
+            "sha256": "eba4a6c627c74557"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "router.cli-flags-ref": "976c9c04f663415c"
+      }
+    },
+    "readme.production-index": {
+      "en": {
+        "sha256": "a300ed026e9ab974",
+        "parts": [
+          {
+            "file": "README.md",
+            "line": 302,
+            "sha256": "a300ed026e9ab974"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "a434d0d994dd89e8",
+        "parts": [
+          {
+            "file": "README.zh-CN.md",
+            "line": 302,
+            "sha256": "a434d0d994dd89e8"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "guide.auth-tokens-tunnels-e2e": "6cdb996db37d4b1e",
+        "guide.reliability-ha": "fe256bc3697a1beb"
+      }
+    },
+    "readme.quickstart": {
+      "en": {
+        "sha256": "43de44042e81b78f",
+        "parts": [
+          {
+            "file": "README.md",
+            "line": 83,
+            "sha256": "43de44042e81b78f"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "44483d4289c19d47",
+        "parts": [
+          {
+            "file": "README.zh-CN.md",
+            "line": 83,
+            "sha256": "44483d4289c19d47"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "guide.codegen-clients-web": "9c16afe32912ce38",
+        "guide.mesh-lifecycle": "386821007f2ae69e"
+      }
+    },
+    "readme.runtime-matrix": {
+      "en": {
+        "sha256": "90ec5dd9e6a1138b",
+        "parts": [
+          {
+            "file": "README.md",
+            "line": 24,
+            "sha256": "90ec5dd9e6a1138b"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "aa00362149a6fedf",
+        "parts": [
+          {
+            "file": "README.zh-CN.md",
+            "line": 24,
+            "sha256": "aa00362149a6fedf"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "arch.four-layer-api": "217b3a5afa834cbe"
+      }
+    },
+    "readme.streaming-crosslang": {
+      "en": {
+        "sha256": "4f7ff200f2213cb6",
+        "parts": [
+          {
+            "file": "README.md",
+            "line": 161,
+            "sha256": "4f7ff200f2213cb6"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "853211f10c1d37e2",
+        "parts": [
+          {
+            "file": "README.zh-CN.md",
+            "line": 161,
+            "sha256": "853211f10c1d37e2"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "guide.call-shapes": "b094f2fbd8032bb2",
+        "guide.codegen-clients-web": "9c16afe32912ce38"
+      }
+    },
     "router.auth-acl": {
       "en": {
         "sha256": "7ee6ddd3605e1e1a",
@@ -1077,6 +1685,132 @@
             "sha256": "19f90a4689e9fab5"
           }
         ]
+      }
+    },
+    "skill.architecture-map": {
+      "en": {
+        "sha256": "fb7501a199a9ba3e",
+        "parts": [
+          {
+            "file": "skills/meshcall/SKILL.md",
+            "line": 6,
+            "sha256": "fb7501a199a9ba3e"
+          }
+        ]
+      },
+      "langOnly": "en",
+      "derivedFrom": {
+        "arch.four-layer-api": "217b3a5afa834cbe",
+        "proto.discovery": "77621aeb881d3003"
+      }
+    },
+    "skill.authoring-recipes": {
+      "en": {
+        "sha256": "8928fcfe7bfa3297",
+        "parts": [
+          {
+            "file": "skills/meshcall/SKILL.md",
+            "line": 156,
+            "sha256": "8928fcfe7bfa3297"
+          }
+        ]
+      },
+      "langOnly": "en",
+      "derivedFrom": {
+        "guide.call-shapes": "b094f2fbd8032bb2",
+        "guide.contracts-strict-di": "aa4781a3bb25167c",
+        "proto.validation": "61f64d78dabe8bc8"
+      }
+    },
+    "skill.best-practices": {
+      "en": {
+        "sha256": "275f428cc837699b",
+        "parts": [
+          {
+            "file": "skills/meshcall/SKILL.md",
+            "line": 398,
+            "sha256": "275f428cc837699b"
+          }
+        ]
+      },
+      "langOnly": "en",
+      "derivedFrom": {
+        "arch.execution-loops": "a551b80a7fac6845",
+        "arch.interceptors-otel": "25bc9055b61250ed",
+        "guide.mesh-lifecycle": "386821007f2ae69e"
+      }
+    },
+    "skill.cli-http-web": {
+      "en": {
+        "sha256": "7e6b3b7a4c8e14c7",
+        "parts": [
+          {
+            "file": "skills/meshcall/SKILL.md",
+            "line": 51,
+            "sha256": "7e6b3b7a4c8e14c7"
+          }
+        ]
+      },
+      "langOnly": "en",
+      "derivedFrom": {
+        "proto.http": "2ee5d2eeffb9910e",
+        "router.cli-flags-ref": "976c9c04f663415c",
+        "router.http-gateway": "4c97f170ce806345"
+      }
+    },
+    "skill.codegen-clients": {
+      "en": {
+        "sha256": "4a05d399d92aebaa",
+        "parts": [
+          {
+            "file": "skills/meshcall/SKILL.md",
+            "line": 321,
+            "sha256": "4a05d399d92aebaa"
+          }
+        ]
+      },
+      "langOnly": "en",
+      "derivedFrom": {
+        "guide.codegen-clients-web": "9c16afe32912ce38",
+        "guide.routing-targeted": "3bac7488bec4c647"
+      }
+    },
+    "skill.errors": {
+      "en": {
+        "sha256": "bff22f470eff964c",
+        "parts": [
+          {
+            "file": "skills/meshcall/SKILL.md",
+            "line": 101,
+            "sha256": "bff22f470eff964c"
+          }
+        ]
+      },
+      "langOnly": "en",
+      "derivedFrom": {
+        "proto.errors": "83360f35c889cdcf"
+      }
+    },
+    "skill.security-ops": {
+      "en": {
+        "sha256": "ef88fd928aa23893",
+        "parts": [
+          {
+            "file": "skills/meshcall/SKILL.md",
+            "line": 355,
+            "sha256": "ef88fd928aa23893"
+          }
+        ]
+      },
+      "langOnly": "en",
+      "derivedFrom": {
+        "proto.credentials": "3f93fcf57aca50ef",
+        "proto.e2e": "01d6eb85a5df6c9d",
+        "proto.e2e-auth": "d55bd10b6f68be70",
+        "proto.tokens": "849d5c9c2e0a1430",
+        "proto.tunnels": "ebf85189a84bfe0d",
+        "router.cli-flags-ref": "976c9c04f663415c",
+        "router.cluster-ha": "d19b32b7f83b833b"
       }
     }
   }

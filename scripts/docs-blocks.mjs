@@ -239,7 +239,18 @@ export function parseMarkdownBlocks(repoRoot, relPath, locale) {
   let fenceLen = 0;
   const outsideLines = [];
 
-  for (let i = 0; i < lines.length; i += 1) {
+  // Allow optional leading YAML frontmatter (e.g. SKILL.md) before the first block.
+  let startIdx = 0;
+  if (lines[0]?.trim() === "---") {
+    for (let j = 1; j < lines.length; j += 1) {
+      if (lines[j].trim() === "---") {
+        startIdx = j + 1;
+        break;
+      }
+    }
+  }
+
+  for (let i = startIdx; i < lines.length; i += 1) {
     const lineNo = i + 1;
     const line = lines[i];
     const trimmed = line.trim();

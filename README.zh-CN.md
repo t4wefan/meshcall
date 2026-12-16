@@ -1,64 +1,93 @@
+<!-- mc:block id="readme.hero" -->
 <p align="center">
-  <img src="docs/assets/wordmark.svg" alt="MeshCall — Typed Streaming RPC for Python, TypeScript & Go" width="300">
+  <img src="docs/assets/wordmark.svg" alt="MeshCall — Typed Streaming RPC" width="300">
 </p>
 
 <p align="center">
-  <a href="./README.md">English</a> | <strong>简体中文</strong>
+  <a href="README.md">English</a> | <strong>简体中文</strong>
 </p>
 
 # MeshCall
 
-**用写普通 Python / TypeScript / Go 函数的方式，编写跨语言流式 RPC。**
+**代码即契约的跨语言流式 RPC 框架，配套独立 Go `Router` 与端到端加密隧道。**
 
-在构建跨进程或跨语言应用（例如 Python 算法/AI 后端与 TypeScript 或 Go 业务应用协同）时，你不必在繁重的 `.proto` 编译工具链与脆弱的手写 WebSocket / JSON 胶水代码之间妥协。
+MeshCall 通过单一逻辑协议（`meshcall/1`）连接 **Python**、**TypeScript**（Node.js 与浏览器/边缘运行时）、**Go**、**Swift**（iOS / macOS）与 **JVM**（Kotlin、Java、Android）的服务与客户端，无需 `.proto` 编译链或手写 WebSocket 胶水代码：
 
-MeshCall 是一个面向 **Python**、**TypeScript** 与 **Go** 的异步流式 RPC 框架——**写远程服务就像写普通异步函数，调远程接口就像调本地方法：**
+- **代码即类型化契约**：直接用方法参数声明输入、用类型化模型声明输出；一条命令生成 Python、TypeScript、Go、Swift 或 Kotlin 客户端，兼顾静态类型检查与运行期双向 Schema 校验。
+- **四种调用形态与背压流控**：支持 `unary`、`server_stream`、`client_stream` 与 `duplex`（仅 WebSocket），由按调用的条目信用额度（Credit）驱动流控（服务端 `yield`，客户端 `async for`）。
+- **`Router` 优先路由与集群高可用**：各节点统一接入 `meshcall-router`，获得负载均衡、定向实例路由、实例熔断，以及基于 etcd 的多节点集群与 `meshcall.router.v1.Endpoints/list` 自动故障转移。
+- **细粒度鉴权、隧道与端到端加密**：支持短期临时范围令牌、需实例显式同意的单实例 `mtun_` 隧道，以及基于 Noise（`NK`、`IK` 与 `IKpsk2` 配对）的端到端加密封装调用，`Router` 无法读取业务载荷。
+- **HTTP v1 网关与完整浏览器运行时**：同一 `Router` 端口直接提供普通 HTTP 调用（`/v1/call/...`、`/v1/openapi.json`），浏览器与边缘运行时可通过 `meshcall/web` 同时使用 `https://` HTTP 调用以及 `wss://` WebSocket 客户端与浏览器端托管服务（`WebMeshCallServer`）。
+- **对人类与 AI 同样自描述**：在线服务会将契约上报至 `meshcall.router.v1.Registry`；在项目根目录执行一次 `meshcall init`，AI 编程助手即可在终端查看接口定义并发起实时调试调用。
+<!-- /mc:block -->
 
-- **代码即契约，告别手写协议与裸传字典** —— 直接用函数参数声明输入、用返回模型声明输出，无需维护 `.proto` 文件；生成的客户端提供完整的类型签名与 IDE 自动补全，调用方无需手拼字典或翻阅服务端源码查字段
-- **接口变更在静态检查阶段暴露，运行时双向校验** —— 一条命令即可从服务生成 TypeScript、Python 或 Go 客户端。服务端修改参数或字段后，调用方在静态检查与编译阶段即可发现不匹配；运行时还会自动校验入参和返回值，非法数据在进入业务函数前即被拦截
-- **像写循环一样写流式通信** —— 服务端流只需 `yield`，客户端消费只需 `async for`，天然契合进度推送、实时数据流与 AI 流式输出
-- **专注业务逻辑** —— 框架负责连接管理、请求路由、超时取消和流量控制，业务函数无需关心底层网络细节
-- **需要时即可观测** —— 可选的 OpenTelemetry 拦截器（Python `meshcall[otel]`、TypeScript `meshcall/otel`）跨语言与服务传递 W3C trace context，并内置 Prometheus 指标支持
-- **对人类与 AI 同样透明** —— 在线服务自带接口描述，无需翻阅源码或编写临时脚本，在终端即可直接查看签名并发起调试调用
+<!-- mc:block id="readme.runtime-matrix" -->
+## 6 运行时能力矩阵
 
----
+| 运行时 | 最低版本 | 角色 | 传输协议 | 隧道与 E2E | 集群 `meshcall.router.v1.Endpoints/list` 故障转移 | 代码生成目标 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Python（`meshcall-py`） | Python `>=3.11` | Client + Server + `LocalRouter` | `ws(s)`、`http(s)`、`unix`、`pipe`、Direct | 支持（`meshcall[e2e]`） | Client + Server | `--language python` |
+| TypeScript Node（`meshcall`） | Node `>=20` | Client + Server + `LocalRouter` | `ws(s)`、`http(s)`、`unix`、`pipe`、Direct | 支持（内置） | Client + Server | `--language typescript` |
+| TypeScript Web（`meshcall/web`） | 现代浏览器 / Edge（`WebSocket` + `fetch`） | Client + Server（`WebMeshCallServer`） | `ws(s)`（Client + Server）、`http(s)`（Client） | 支持（仅 `ws(s)`） | 仅服务端支持（`WebMeshCallServer`；`WebSocketTransport` 客户端不自动故障转移） | `--language typescript` |
+| Go（`meshcall-go`） | Go `1.26+`（`1.26.0`） | Client + Server + `LocalRouter` | `ws(s)`、`http(s)`、`unix`、`pipe`、Direct | 支持（内置） | Client + Server | `--language go` |
+| Swift（`meshcall-swift`） | Swift `6.0`（iOS `16+` / macOS `13+`） | 纯客户端 | `ws(s)` | 支持（CryptoKit） | Client | `--language swift` |
+| JVM（`meshcall-jvm`） | JVM `11` / Kotlin `2.1+` / Android `minSdk 24` | 纯客户端（Kotlin + Java `*Async`） | `ws(s)`（出站帧上限 `16 MiB`） | 支持（BouncyCastle X25519） | Client | `--language kotlin` |
 
+完整能力对比与跨运行时差异（含 `CredentialSource`、拦截器作用范围、OpenTelemetry 集成包、`meta()` 键名大小写、可选字段 `null` 语义及默认排空超时）见 [运行时架构设计 — 6 运行时能力矩阵](docs/zh-CN/architecture.md#6-运行时能力矩阵)。
+<!-- /mc:block -->
+
+<!-- mc:block id="readme.install-ai" -->
 ## 安装
 
 ```bash
-# Python (3.11+)
+# Python（>=3.11）；如需 Noise E2E 隧道可加 [e2e]，如需 OpenTelemetry 可加 [otel]
 uv add meshcall
-# 或: pip install meshcall
+# 或：pip install meshcall
 
-# TypeScript / Node.js (20+)
+# TypeScript / Node.js（>=20）与浏览器/边缘运行时（meshcall/web）
 yarn add meshcall
-# 或: npm install meshcall
+# 或：npm install meshcall
 
-# Go (1.22+)
+# Go（1.26+）
 go get github.com/t4wefan/meshcall/meshcall-go
 ```
 
-Python 与 TypeScript 安装包已内置本地路由二进制（`meshcall-router`）与 `meshcall` 命令行工具，开箱即用，无需额外安装其他组件。
-
-### 使用 AI 编程助手协作？
-
-安装完成后，在项目根目录执行一次 `meshcall init`：
-
-```bash
-uv run meshcall init      # 或: npx meshcall init / meshcall init
+```swift
+// Swift 6.0（iOS 16+ / macOS 13+）— Package.swift
+dependencies: [.package(name: "MeshCall", path: "../meshcall/meshcall-swift")]
+targets: [.target(name: "App", dependencies: [.product(name: "MeshCall", package: "MeshCall")])]
 ```
 
-这会在项目中写入 `.agents/skills/meshcall/SKILL.md` 并更新 `AGENTS.md`，让 AI 助手一键掌握如何定义服务、生成客户端、通过 `Router` 与 `Mesh` 组装连接，以及使用 `meshcall router inspect` 和 `meshcall call` 探索与验证在线接口。（可通过 `--agent claude|cursor|copilot|windsurf|all` 生成特定工具的规则文件。）
+```kotlin
+// JVM 11 / Kotlin 2.1+ / Android minSdk 24 — Gradle（发布至 Maven Central 前以 included build 方式引入）
+// settings.gradle.kts
+includeBuild("path/to/meshcall/meshcall-jvm")
+// build.gradle.kts
+plugins { kotlin("plugin.serialization") }
+dependencies { implementation("io.github.t4wefan:meshcall:0.5.1") }
+```
 
----
+Python 与 TypeScript 安装包均内置对应平台的 `meshcall-router` 与 `meshcall` CLI 二进制，`LocalRouter` 与命令行工具开箱即用，无需额外下载。
 
+### 配置 AI 编程助手（`meshcall init`）
+
+在项目根目录执行一次 `meshcall init`：
+
+```bash
+uv run meshcall init      # 或：npx meshcall init / meshcall init
+```
+
+该命令会写入 `.agents/skills/meshcall/SKILL.md` 并更新 `AGENTS.md`，使 AI 编程助手掌握严格模式服务编写、客户端生成、`Router` 与 `Mesh` 组装，以及如何通过 `meshcall router inspect` 和 `meshcall call` 探索与调试在线服务。传入 `--agent claude|cursor|copilot|windsurf|all` 可生成对应工具的规则文件。
+<!-- /mc:block -->
+
+<!-- mc:block id="readme.quickstart" -->
 ## 快速开始
 
-下面通过 4 个步骤，走完从**定义服务**到**发起调用**的完整流程，并依次认识 MeshCall 中的核心概念。
+下面用 Python 走完 4 个步骤：从定义契约到通过生成的类型化客户端完成调用。
 
-### 1. 定义“服务”与“方法”
+### 1. 定义服务与方法
 
-新建 `service.py`。你会发现代码中没有任何网络传输或连接管理样板：
+保存为 `service.py`。返回 Pydantic 模型并补充文档字符串，即可直接通过严格模式（`MESHCALL_STRICT=1`）检查：
 
 ```python
 from pydantic import BaseModel
@@ -79,90 +108,64 @@ class Greeter:
         return Reply(message=f"hello, {name}")
 ```
 
-这里出现了 MeshCall 最基础的三个概念：
+- `@service("demo.v1.Greeter")` 注册带版本号的服务名，作为路由与代码生成的基本单元。
+- `@query` 声明只读且幂等的一元方法（`@mutates` 声明状态变更调用，`@stream` 声明服务端流）。
+- 参数（`name: str`）与返回模型（`Reply`）共同构成服务契约，两端在运行期自动校验。
 
-- **服务（`@service("demo.v1.Greeter")`）**：将一组相关的远程能力组织在同一个服务名下（`v1` 为版本标识），作为注册和生成客户端的基本单元。
-- **方法（`@query` / `@mutates` / `@stream`）**：服务中对外暴露的可调用函数。`@query` 声明纯读取（只读且幂等），`@mutates` 声明会修改状态，`@stream` 声明流式方法。
-- **服务契约（Contract）**：方法的参数（`name: str`）与返回模型（`Reply`）共同描述了请求与响应的数据结构。框架会据此自动提取契约，并在每次调用时自动校验入参和返回值——不合法的数据在进入业务函数前就会被直接拦截。
+### 2. 生成类型化客户端
 
-### 2. 从契约生成客户端代码
-
-在 `service.py` 所在目录执行一条命令，即可从 `Greeter` 类生成带完整类型签名的客户端文件 `greeter_client.py`，把服务契约还原为可直接调用的 Python 方法与模型类：
+从 `Greeter` 生成单文件 Python 客户端：
 
 ```bash
 uv run meshcall generate service:Greeter --single-file --output greeter_client.py
 ```
 
-这样调用方无需手写方法名字符串或拼装字典，在编辑器中即可获得完整的方法与字段自动补全，并由类型检查器对参数和返回值做静态检查。
+### 3. 启动 `LocalRouter` 并用 `Mesh` 提供服务
 
-### 3. 通过 `LocalRouter` / `Router` 与 `Mesh` 启动服务
+`LocalRouter(port=0)` 在随机空闲端口拉起托管的本地 `meshcall-router` 子进程。`Mesh(local_router)` 负责接入，`mesh.mount(Greeter())` 挂载服务，`async with server_mesh.serve():` 启动监听并在退出时排空在途调用。
 
-服务端与客户端如何找到彼此？MeshCall 将网络拓扑与进程内运行时清晰地分为两层：
+### 4. 通过生成的客户端发起调用
 
-1. **Router（`Router` / `LocalRouter`）—— 节点之间的路由中转进程**：
-   所有节点统一连向 **Router**（默认地址 `ws://127.0.0.1:8765`），而不是让客户端直接连接各个服务端的端口。
-   - `LocalRouter(port=8765)` 会在本机自动拉起并托管一个 `meshcall-router` 子进程，非常适合本地开发、教程与单测。
-   - `Router()` 则指向一个已经在运行的外部 Router 进程（读取 `MESHCALL_ROUTER_URL`，默认为 `ws://127.0.0.1:8765`）。
-2. **Mesh（`Mesh(router)`）—— 当前进程的对等运行时**：
-   `Mesh` 负责连向 Router、挂载本地服务（`mesh.mount(Greeter())`）以便接收转发来的请求，同时作为生成的客户端共享的连接句柄。同一个服务可以启动多个实例，由 Router 自动负责请求转发与负载均衡；而且因为每个节点都通过 `Mesh` 接入，**任何一个进程都可以同时对外提供服务，并作为客户端调用其他服务**。
-
-新建 `server.py` 并在终端 1 中运行：
-
-```python
-from meshcall import LocalRouter, Mesh
-from service import Greeter
-
-
-if __name__ == "__main__":
-    mesh = Mesh(LocalRouter(port=8765))
-    mesh.mount(Greeter())
-    mesh.run()
-```
-
-```bash
-uv run python server.py
-```
-
-`Mesh(LocalRouter(port=8765))` 会在 `8765` 端口自动拉起本地 Router 子进程，`mesh.mount(Greeter())` 挂载本地服务，`mesh.run()` 连接 Router、注册 `demo.v1.Greeter`，并在收到 `SIGINT` / `SIGTERM` 时先排空在途请求再退出。（若连接已独立运行的 `meshcall-router`，把 `LocalRouter(port=8765)` 换成 `Router()` 即可。）
-
-### 4. 像调本地函数一样调用服务
-
-保持 `server.py` 运行，新建 `client.py` 并在终端 2 中执行：
+将步骤 3 与步骤 4 保存为 `app.py` 并运行 `uv run python app.py`：
 
 ```python
 import asyncio
-from meshcall import Mesh, Router
+from meshcall import LocalRouter, Mesh, Router
 from greeter_client import GreeterClient
+from service import Greeter
 
 
 async def main() -> None:
-    async with Mesh(Router()) as mesh:
-        client = GreeterClient(mesh)
-        reply = await client.greet("Alice")
-        print(reply.message)  # hello, Alice
+    async with LocalRouter(port=0) as local_router:
+        server_mesh = Mesh(local_router).mount(Greeter())
+        async with (
+            server_mesh.serve(),
+            Mesh(Router(local_router.url)) as mesh,
+        ):
+            client = GreeterClient(mesh)
+            reply = await client.greet("Alice")
+            print(reply.message)  # hello, Alice
 
-        # 单次调用选项不进入业务方法签名，统一通过 with_options 设置：
-        again = await client.with_options(timeout=5.0).greet("Bob")
-        print(again.message)
+            # 单次调用选项不进入业务方法签名：
+            again = await client.with_options(timeout=5.0).greet("Bob")
+            print(again.message)  # hello, Bob
 
 
 if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-```bash
-uv run python client.py
-```
+如需在默认端口（`ws://127.0.0.1:8765`，可通过 `MESHCALL_ROUTER_URL` 覆盖）常驻运行服务端，调用 `Mesh(LocalRouter(port=8765)).mount(Greeter()).run()`（或改用 `Router()` 连接独立部署的 `meshcall-router`）。多个生成客户端可共享同一个 `Mesh`，同时还可直接使用 `mesh.registry`、`mesh.auth` 与 `mesh.tunnels`。
+<!-- /mc:block -->
 
-`Router()` 默认连接监听在 `ws://127.0.0.1:8765` 的 Router。多个生成的客户端可以共享同一个 `Mesh` 连接（`GreeterClient(mesh)`、`BillingClient(mesh)`），并且 `mesh` 还通过 `mesh.registry`（查询在线服务列表与契约）和 `mesh.auth`（查看当前身份、签发与吊销令牌）直接暴露 Router 的内置能力。`client.greet` 的入参与返回值均具备完整类型签名，参数缺失或类型不匹配会在编辑阶段直接暴露。
+<!-- mc:block id="readme.streaming-crosslang" -->
+## 流式通信与跨语言调用
 
----
+### 服务端流（`@stream`）
 
-## 流式方法：把 `return` 换成 `yield`
+将 `return` 替换为 `yield` 即可按条目流式返回，并自动启用基于条目信用额度的背压流控。客户端流将 `AsyncIterator` 作为 `@mutates` 方法的最后一个参数，在生成客户端中同样保持 1:1 业务签名。
 
-除了一问一答的普通方法，MeshCall 还原生支持**流式方法**。服务端流就是被 `@stream` 装饰的异步生成器；客户端流把入站 `AsyncIterator` 作为最后一个参数，用 `@mutates` 声明（上传流同样是有副作用的调用）。两者都遵循 1:1 签名规则：生成的客户端接收相同的业务参数、顺序一致。
-
-修改 `service.py`，新增流式方法 `countdown`：
+在 `service.py` 中添加 `countdown`：
 
 ```python
 from collections.abc import AsyncIterator
@@ -189,48 +192,29 @@ class Greeter:
 
     @stream
     async def countdown(self, start: int) -> AsyncIterator[Tick]:
-        """从 start 倒数到 1 并逐项返回。"""
+        """从 start 倒数至 1。"""
         for n in range(start, 0, -1):
             yield Tick(step=n)
 ```
 
-重新生成客户端并重启 `server.py` 后，调用方即可直接用 `async for` 逐项接收 `Tick` 结果：
-
-```bash
-uv run meshcall generate service:Greeter --single-file --output greeter_client.py
-```
+重新生成 `greeter_client.py` 后，即可用 `async for` 消费流：
 
 ```python
-async with Mesh(Router()) as mesh:
-    client = GreeterClient(mesh)
-    async for tick in client.countdown(3):
-        print(tick.step)  # 3, 2, 1
+async for tick in client.countdown(3):
+    print(tick.step)  # 3, 2, 1
 ```
 
-`countdown` 逐项返回结果，调用方可以边接收边处理；框架会根据消费速度自动控制发送速度，避免慢消费者导致内存堆积。
+### 从 TypeScript 调用 Python 服务
 
----
-
-## 跨语言协同：从 TypeScript 直接调用 Python 服务
-
-在“Python 写算法/AI 逻辑 + TypeScript 写业务/全栈应用”的项目中，最容易出问题的地方往往是：**两边各自手写一套数据结构，Python 改了字段名，TypeScript 代码却没同步，直到线上运行才报错。**
-
-通过 `meshcall generate`，同一个 `service.py` 可以直接生成原生的 TypeScript 客户端包。一旦 Python 服务修改了接口，重新生成后 TypeScript 编译器就会直接标红所有不匹配的调用点。
-
-1. 从 `service.py` 中的 `Greeter` 类生成 TypeScript 客户端目录 `./greeter-ts`（默认包名为 `meshcall-demo-v1-greeter-client`）：
+直接从 `service:Greeter`（或任意跨语言可移植契约 `.meshcall.json`）生成类型化 TypeScript 客户端包：
 
 ```bash
 uv run meshcall generate service:Greeter --language typescript --output ./greeter-ts
-```
-
-2. 构建生成的本地包，并安装到你的 TypeScript 项目中：
-
-```bash
 yarn --cwd ./greeter-ts install && yarn --cwd ./greeter-ts build
 yarn add file:./greeter-ts
 ```
 
-3. 保持前面的 Python `server.py` 运行，在 TypeScript 中发起调用：
+保持 Python 服务监听在 `ws://127.0.0.1:8765`，在 TypeScript 中调用：
 
 ```typescript
 import { Mesh, Router } from "meshcall";
@@ -247,146 +231,123 @@ for await (const tick of client.countdown(3)) {
 }
 ```
 
-`await using mesh = await Mesh.connect(...)` 是 TypeScript 中与 Python `async with Mesh(...) as mesh:` 对应的异步资源管理写法。`new Router()` 会读取 `MESHCALL_ROUTER_URL`（默认为 `ws://127.0.0.1:8765`）；`withOptions({ timeoutMs, metadata, idempotencyKey, instance })` 用于设置单次调用选项，不改变业务方法签名。
+单次调用选项通过 `client.withOptions({ timeoutMs: 5000, metadata: { tenant: "t1" } })` 传入。在不支持 `await using` 的 Node `<24` 环境中，请在 `finally` 块中调用 `await mesh.close()`。
 
----
+### Go、Swift 与 JVM（Kotlin / Java / Android）
 
-## 依赖注入与元数据
+- **Go**（[`meshcall-go`](meshcall-go/README.md)）：包含客户端、服务端与 `LocalRouter` 的完整运行时。使用 `--language go --output internal/greeterclient` 生成 Go 客户端，使用 `meshcall.WriteContract` 导出 Go 服务契约。
+- **Swift**（[`meshcall-swift`](meshcall-swift/README.zh-CN.md)）：面向 iOS `16+` / macOS `13+` 的纯客户端运行时，提供 `Codable` 模型、`async` 流、`TunnelGrant` 与 Noise E2E。使用 `--language swift --output Sources/App/Generated` 生成客户端。
+- **Kotlin、Java 与 Android**（[`meshcall-jvm`](meshcall-jvm/README.zh-CN.md)）：面向 JVM `11` / Android `minSdk 24` 的纯客户端运行时，提供 Kotlin 协程/`Flow` 与 Java `CompletableFuture`（`*Async`）接口。使用 `--language kotlin --package-name com.example.greeter --output app/src/main/kotlin/greeter` 生成客户端。
+<!-- /mc:block -->
 
-处理器可以声明只在服务端解析的依赖，而不把它们加进契约。依赖按调用解析（同一次调用内缓存），带 `yield` 的提供者在调用结束时执行清理——成功时提交，出错或被取消时回滚。`meta("x-caller-id")` 是给“以调用元数据而非业务字段到达的值”留的声明方式：
+<!-- mc:block id="readme.cli-http-web" -->
+## 终端 CLI、普通 HTTP 与 `meshcall/web`
 
-```python
-from typing import Annotated
-from meshcall import dependency, meta, query
+### 在终端中探查与调用在线服务
 
-@dependency
-async def current_user(authorization: Annotated[str, meta("authorization")]) -> str:
-    return authorization.removeprefix("Bearer ")
-
-@query
-async def whoami(self, user: str = current_user) -> Reply:
-    return Reply(message=f"hello, {user}")
-```
-
-`user` 和 `authorization` 都不会出现在契约或生成的客户端里。[`best-practice/`](best-practice/) 用会话存储展示了事务式依赖，并附带 TypeScript CLI 和 Go 客户端。
-
----
-
-## 告别黑盒：在终端中查看与调用服务
-
-由于每个服务在注册到 Router 时都会上报自己的服务契约，排查问题或联调接口时，你不需要翻找源码或专门编写测试脚本。
-
-保持 `server.py` 运行，在另一个终端执行以下命令（默认连接 `ws://127.0.0.1:8765`）：
+每个服务注册时都会向 `Router` 上报契约，你可以直接在终端查看在线接口并发起调用（默认连接 `ws://127.0.0.1:8765`）：
 
 ```bash
-# 查看 Router 上已注册的服务、在线实例与方法签名
+# 查看已注册服务、在线实例、在途并发数与方法签名
 uv run meshcall router inspect
 
-# 直接用 JSON 调用普通方法或流式方法
+# 直接用 JSON 调用一元方法或流式方法
 uv run meshcall call demo.v1.Greeter.greet '{"name": "Alice"}'
 uv run meshcall call demo.v1.Greeter.countdown '{"start": 3}'
 ```
 
-如果传错了字段名或类型，`meshcall call` 会自动对照服务契约给出精确到字段路径的修复提示。
+若传入的字段名或类型有误，`meshcall call` 会对照在线契约输出精确到字段路径的修复提示。
 
-### 普通 HTTP 调用
+### 普通 HTTP v1 与 OpenAPI 3.1
 
-Router 在同一端口上也接受 HTTP 调用，任何能发 HTTP 请求的程序都无需 MeshCall 客户端即可调用你的服务：
+`Router` 在与 WebSocket 相同的端口上提供 HTTP 调用入口：
 
 ```bash
-# 一元调用：JSON 进，JSON 出
+# 一元调用：JSON 请求，JSON 响应
 curl http://127.0.0.1:8765/v1/call/demo.v1.Greeter/greet -d '{"name": "Alice"}'
 
-# 服务端流：每个条目一行 {"item": …}，最后一行 {"end": …}
+# 服务端流：逐行 NDJSON {"item": ...}，以 {"end": ...} 结束
 curl -N http://127.0.0.1:8765/v1/call/demo.v1.Greeter/countdown -d '{"start": 3}'
 
-# 发现服务：Registry，或供 Swagger UI 与客户端生成器使用的 OpenAPI 3.1 文档
+# 在线注册表 JSON 与 OpenAPI 3.1 文档
 curl http://127.0.0.1:8765/v1/services
 curl http://127.0.0.1:8765/v1/openapi.json
 ```
 
-当给 `Router` 传入 `http://` 或 `https://` 地址时，`Mesh` 会在底层自动选用 HTTP 客户端传输，因此同一个生成的客户端无需改动任何方法即可切换传输方式：
+给 `Router` 传入 `http://` 或 `https://` 地址即可让 Python、TypeScript 与 Go 客户端自动切换至 HTTP v1 传输，生成客户端代码无需改动。HTTP 完整支持一元调用、服务端流与 NDJSON 客户端流；`duplex` 双向流仅支持 WebSocket（`duplex_over_http`）。浏览器跨域访问需在 `Router` 启动时配置 `--http-cors-origin`。详见 [协议规范 — HTTP 调用](docs/zh-CN/protocol.md#http-调用)。
 
-```python
-from meshcall import Mesh, Router
+### 浏览器与边缘运行时（`meshcall/web`）
 
-mesh = Mesh(Router("https://router.example"), token="mk_…")
-client = GreeterClient(mesh)
-reply = await client.greet("Alice")
-```
+`meshcall/web` 不依赖任何 Node.js 内置模块，并根据 `Router` URL 协议头自动选择传输层：
+
+- **`wss://` / `ws://`（WebSocket 客户端 + 浏览器服务端）**：支持全部 4 种调用形态（含 `duplex`）、`mtun_` 隧道、Noise E2E（`e2eKey` / `e2eIdentity`），以及通过 `mesh.mount(...)` 与 `await mesh.startServing()` 在浏览器或 Worker 中直接托管 `@service` 实例（`WebMeshCallServer`）。凭据通过 `hello` 帧发送，不会出现在 URL 中。
+- **`https://` / `http://`（HTTP `fetch` 客户端）**：基于无状态 `fetch` 发起一元调用、服务端流与客户端流，并支持 `mesh.registry`、`mesh.auth` 与 `mesh.tunnels`（不支持 `duplex`、E2E 与托管服务）。
 
 ```typescript
 import { Mesh, Router } from "meshcall/web";
+import { GreeterClient } from "meshcall-demo-v1-greeter-client";
 
-const mesh = new Mesh(new Router("https://router.example"), { token });
-const client = new GreeterClient(mesh);
+// 浏览器/边缘运行时 WebSocket：全 4 种调用形态、隧道、E2E 以及浏览器端托管服务
+const wsMesh = await Mesh.connect(new Router("wss://router.example"), { token: "mk_…" });
+const greeter = new GreeterClient(wsMesh);
+// 在浏览器端托管服务：wsMesh.mount(new MyService()); await wsMesh.startServing();
+
+// 或基于 fetch 的 HTTP 客户端（支持一元、服务端流、客户端流；跨域需配置 --http-cors-origin）
+const httpMesh = new Mesh(new Router("https://router.example"), { token: "mk_…" });
 ```
 
-```go
-mesh := meshcall.NewMesh(meshcall.NewRouter("https://router.example"), meshcall.WithToken("mk_…"))
-greeter := greeterclient.NewGreeterClient(mesh)
-```
+账号密码凭据（`credentials`）仅限服务端使用：`meshcall/web` 只接受 `{ token }` 或 `{ tunnel }`（以及动态 `CredentialSource` 函数）。详见 [TypeScript SDK 指南](meshcall-ts/README.zh-CN.md) 与 [运行时架构设计 — 6 运行时能力矩阵](docs/zh-CN/architecture.md#6-运行时能力矩阵)。
+<!-- /mc:block -->
 
-在浏览器（以及 Deno、Bun、边缘运行时）里，`meshcall/web` 导出了仅依赖 `fetch`、不含 Node 内置模块的 `Mesh` 与 `Router`（跨域时给 Router 加 `--http-cors-origin https://app.example`）。Router 的内置能力（`mesh.registry.list()` / `mesh.Registry().List(ctx)`、`mesh.auth.whoami()` 等）同样可以通过它调用。
+<!-- mc:block id="readme.production-index" -->
+## 生产级能力导航
 
-一元调用与服务端流完整可用，客户端流使用 NDJSON 请求体，双向流调用（duplex，即客户端与服务端同时并发收发条目的流，见[双向流调用](docs/zh-CN/protocol.md#双向流调用duplex-calls)）仅支持 WebSocket。账号、令牌、超时（`MeshCall-Timeout-Ms`）、幂等键（`Idempotency-Key`）与元数据（`MeshCall-Meta-*`）都通过请求头传递，详见 [HTTP 调用](docs/zh-CN/protocol.md#http-调用http-calls)。
+每项能力在 `docs/` 中均维护唯一事实源规范：
 
----
+- **依赖注入与 `meta()`**：按调用解析服务端依赖（`yield` 提供者在调用结束时自动提交或回滚），并注入调用元数据而不污染公开契约——见 [运行时架构 — 依赖注入与请求绑定](docs/zh-CN/architecture.md#依赖注入与请求绑定) 与 [实战指南 — 依赖注入与 `meta()`](docs/zh-CN/guide.md#依赖注入di与-meta)。
+- **负载均衡与定向服务**：支持 `round_robin`、`least_inflight`、`random`、`sticky`（最高随机权重哈希 Rendezvous / HRW）与 `disabled`，或将有状态服务声明为 `targeted` 使生成客户端在构造期绑定 `instance`——见 [Router — 负载均衡与定向调用](docs/zh-CN/router.md#负载均衡与定向调用) 与 [协议规范 — 定向调用与实例绑定注册](docs/zh-CN/protocol.md#定向调用与实例绑定注册)。
+- **超时、重试、幂等去重与优雅排空**：三层相对截止时间、流空闲超时 `idle_timeout_ms`、一元调用 `RetryPolicy` 与 `Router` 5 元组去重、按实例熔断器及零丢包 `server.drain`——见 [协议规范 — 超时控制](docs/zh-CN/protocol.md#超时控制)、[幂等键与重试策略](docs/zh-CN/protocol.md#幂等键与重试策略) 与 [Router — 容错机制、上限与故障边界](docs/zh-CN/router.md#容错机制上限与故障边界)。
+- **鉴权、临时范围令牌、隧道与 Noise E2E**：JSON ACL（`users`、`api_keys`）、带 `principal` 的可续期临时范围令牌、动态 `CredentialSource`、需实例同意的单实例 `mtun_` 隧道，以及 Noise `NK` / `IK` / `IKpsk2` 加密封装帧——见 [Router — 账号、API Key 与 ACL 权限配置](docs/zh-CN/router.md#账号api-key-与-acl-权限配置)、[协议规范 — 隧道](docs/zh-CN/protocol.md#隧道) 与 [协议规范 — 端到端加密](docs/zh-CN/protocol.md#端到端加密)。
+- **多 `Router` etcd 集群与故障转移**：基于 etcd 运行双活/多活 `Router` 集群，提供 `/cluster/v1/link` 跨节点转发、隔离驱逐（`4503` / `instance_id_held`）、带租约的隧道固定标记、确定性 Leader GC，以及基于 `meshcall.router.v1.Endpoints/list` 的客户端与服务端自动故障转移——见 [Router — Router 集群高可用](docs/zh-CN/router.md#router-集群高可用) 与 [协议规范 — 集群端点发现](docs/zh-CN/protocol.md#集群端点发现)。
+- **拦截器与 OpenTelemetry**：使用洋葱模型拦截器包裹客户端与服务端调用，跨语言传播 W3C trace context（Python `meshcall[otel]`、TypeScript `meshcall/otel`），并采集 `Router` 的 Prometheus 指标——见 [运行时架构 — 拦截器与可观测性](docs/zh-CN/architecture.md#拦截器与可观测性) 与 [Router — Prometheus 指标](docs/zh-CN/router.md#prometheus-指标)。
+<!-- /mc:block -->
 
-## Go
-
-Go 服务与客户端使用 Go 运行时 [`meshcall-go`](meshcall-go/README.md)：同样的调用、错误、超时、流与 Router 特性，并通过同一套一致性测试（conformance suite）验证。`meshcall generate service.meshcall.json --language go --output internal/chatclient` 可为任一语言编写的服务生成类型化的 Go 客户端，`meshcall.WriteContract` 则导出 Go 服务的契约，供 Python 与 TypeScript 客户端使用。
-
-## Swift（iOS 与 macOS 客户端）
-
-iOS 和 macOS 应用使用 [`meshcall-swift`](meshcall-swift/README.zh-CN.md) 调用服务。它是客户端运行时（暂不支持用 Swift 写服务），调用、错误、超时、流、重连、隧道和端到端加密都与其他运行时一致。`meshcall generate service.meshcall.json --language swift --output Sources/App/Generated` 可为任一语言编写的服务生成 `Codable` 类型和 `async` 客户端，`Mesh(tunnel: grant)` 直接接受签发方返回的隧道信息。
-
-## Kotlin、Java 与 Android（JVM 客户端）
-
-Android 应用和 JVM 程序使用 [`meshcall-jvm`](meshcall-jvm/README.zh-CN.md) 调用服务。它是 Kotlin 编写的客户端运行时（暂不支持在 JVM 上写服务），调用、错误、超时、流、重连、隧道和端到端加密都与其他运行时一致；Java 调用方使用 `CompletableFuture` 和观察者。`meshcall generate service.meshcall.json --language kotlin --package-name com.example.chat --output app/src/main/kotlin/chat` 可为任一语言编写的服务生成 kotlinx.serialization 数据类和 suspend / `Flow` 客户端。
-
----
-
+<!-- mc:block id="readme.examples-docs" -->
 ## 运行仓库示例
 
-克隆本仓库后，可以直接运行 `demo/` 下的独立示例项目，体验不同场景下的完整用法：
+克隆本仓库后，可直接运行 `demo/` 与 `best-practice/` 下的独立示例项目：
 
 ```bash
 git clone https://github.com/t4wefan/meshcall.git
 cd meshcall
 
-uv run --project demo/quickstart demo   # 最小服务、Router 与客户端
+uv run --project demo/quickstart demo   # 最小服务、LocalRouter 与类型化客户端
 uv run --project demo/showcase demo     # @query / @mutates / @stream、元数据、注册表
 uv run --project demo/router demo       # 独立 Router 进程与注册表
 uv run --project demo/py2ts demo        # Python 服务 -> TypeScript 客户端
 uv run --project demo/ts2py demo        # TypeScript 服务 -> Python 客户端
-(cd demo/ts2swift && swift run)        # TypeScript 服务 -> Swift 客户端（macOS）
+(cd demo/ts2swift && swift run)         # TypeScript 服务 -> Swift 客户端（macOS）
 uv run --project best-practice demo     # 依赖注入、TypeScript CLI 与 Go 客户端
 ```
 
----
-
 ## 文档导航
 
-当你的项目进入更复杂的生产场景时，可以按需查阅以下指南：
-
-| 文档 | 适用场景 | English |
+| 文档 | 内容范围 | English |
 | --- | --- | --- |
-| **[快速上手与实战指南](docs/zh-CN/guide.md)** | 处理流式调用、超时与重试、上下文与日志注入、负载均衡及鉴权配置 | **[User Guide & Cookbook](docs/guide.md)** |
-| **[Python SDK 指南](meshcall-py/README.zh-CN.md)** | 查阅 Python 包安装与 API 用法 | [Python SDK](meshcall-py/README.md) |
-| **[TypeScript SDK 指南](meshcall-ts/README.zh-CN.md)** | 查阅 TypeScript 包安装与 API 用法 | [TypeScript SDK](meshcall-ts/README.md) |
-| **Go SDK**（暂无中文版） | 使用 Go 运行时与生成的 Go 客户端 | [Go SDK](meshcall-go/README.md) |
-| **[Swift SDK 指南](meshcall-swift/README.zh-CN.md)** | 在 iOS 与 macOS 应用中用生成的 Swift 客户端调用服务 | [Swift SDK](meshcall-swift/README.md) |
-| **[JVM SDK 指南](meshcall-jvm/README.zh-CN.md)** | 在 Kotlin、Java 与 Android 中用生成的 Kotlin 客户端调用服务 | [JVM SDK](meshcall-jvm/README.md) |
-| **[Router 与 CLI 部署指南](meshcall-router/README.zh-CN.md)** | 独立部署 Router 进程、配置命令行参数与 Docker 运行 | [Router & CLI](meshcall-router/README.md) |
-| **[Router 架构与鉴权](docs/zh-CN/router.md)** | 配置多实例路由、账号权限与访问令牌 | [Router & Auth Guide](docs/router.md) |
-| **[运行时架构设计](docs/zh-CN/architecture.md)** | 了解客户端与服务端运行时的内部设计 | [Runtime Architecture](docs/architecture.md) |
-| **[协议规范 (`meshcall/1`)](docs/zh-CN/protocol.md)** | 了解底层通信协议、超时计算与错误码定义 | [Protocol Specification](docs/protocol.md) |
-| **[新增客户端运行时](docs/zh-CN/client-runtimes.md)** | 为另一种语言添加客户端 SDK：运行时、代码生成目标、一致性测试 | [Adding a Client Runtime](docs/client-runtimes.md) |
-| **[贡献指南](CONTRIBUTING.zh-CN.md)** | 参与项目开发、运行测试与发布流程 | [Contributing](CONTRIBUTING.md) |
-
----
+| **[快速上手与实战指南](docs/zh-CN/guide.md)** | 流式调用、依赖注入、负载均衡、重试、鉴权、隧道与 E2E 的任务式配方 | [User Guide & Cookbook](docs/guide.md) |
+| **[协议规范（`meshcall/1`）](docs/zh-CN/protocol.md)** | 帧结构、错误码、关闭码、超时、E2E、HTTP v1 与集群链路的权威 SSOT | [Protocol Specification (`meshcall/1`)](docs/protocol.md) |
+| **[Router 架构与运维参考](docs/zh-CN/router.md)** | 全部 40 项 Router 标志、7 个 CLI 子命令、etcd 集群 HA、ACL 与指标的权威 SSOT | [Router Architecture & Operations](docs/router.md) |
+| **[运行时架构设计](docs/zh-CN/architecture.md)** | 四层 API、6 运行时能力矩阵、依赖注入、执行模型、契约告警与一致性套件 | [Runtime Architecture](docs/architecture.md) |
+| **[新增纯客户端运行时](docs/zh-CN/client-runtimes.md)** | 纯客户端运行时契约、代码生成目标与全部 42 项客户端一致性场景 | [Adding a Client Runtime](docs/client-runtimes.md) |
+| **[Router 与 CLI 指南](meshcall-router/README.zh-CN.md)** | 安装与运维独立的 `meshcall-router` 二进制与 `meshcall` CLI | [Router & CLI Package](meshcall-router/README.md) |
+| **[Python SDK 指南](meshcall-py/README.zh-CN.md)** | Python 运行时安装、导出 API、选项默认值与错误类型 | [Python SDK](meshcall-py/README.md) |
+| **[TypeScript SDK 指南](meshcall-ts/README.zh-CN.md)** | Node.js（`meshcall`）与浏览器/边缘运行时（`meshcall/web`）API | [TypeScript SDK](meshcall-ts/README.md) |
+| **[Go SDK](meshcall-go/README.md)** | Go 服务端、客户端、依赖注入与契约导出（中文版待补） | [Go SDK](meshcall-go/README.md) |
+| **[Swift SDK 指南](meshcall-swift/README.zh-CN.md)** | iOS 与 macOS 客户端运行时与 Swift 代码生成 | [Swift SDK](meshcall-swift/README.md) |
+| **[JVM SDK 指南](meshcall-jvm/README.zh-CN.md)** | Kotlin、Java 与 Android 客户端运行时与 Kotlin 代码生成 | [JVM SDK](meshcall-jvm/README.md) |
+| **[贡献指南](CONTRIBUTING.zh-CN.md)** | 本地验证、协议优先流程、一致性测试、文档块校对与发布清单 | [Contributing](CONTRIBUTING.md) |
 
 ## 设计哲学
 
 **Focus on your procedure.**
+<!-- /mc:block -->

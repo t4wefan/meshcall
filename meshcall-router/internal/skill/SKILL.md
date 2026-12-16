@@ -1,122 +1,170 @@
 ---
 name: meshcall
-description: Explore, call and build MeshCall services (typed streaming RPC between Python, TypeScript and Go through the MeshCall Router). Use when a project depends on the meshcall package or meshcall-go module, when asked to call or inspect a mesh service, or when writing or changing an @service / ServiceMeta / meshcall.NewService.
+description: Explore, call and build MeshCall services (typed streaming RPC across Python, TypeScript, Go, Swift and Kotlin/JVM through the MeshCall Router). Use when a project depends on the meshcall package, meshcall-go module, meshcall-swift or meshcall-jvm, when asked to call or inspect a mesh service, or when writing or changing an @service / ServiceMeta / meshcall.NewService.
 ---
 
+<!-- mc:block id="skill.architecture-map" lang-only="en" -->
 # MeshCall
 
-Typed streaming RPC over WebSocket and HTTP across Python, TypeScript and Go.
+Typed streaming RPC (`meshcall/1`) over WebSocket, HTTP v1, Unix sockets, and Windows named pipes across Python, TypeScript (Node and `meshcall/web`), Go, Swift, and Kotlin/JVM.
 
-## Core Architecture (4 Layers)
+## 4-Layer Architecture & Runtime Map
 
-1. **Layer 1 — Service & Contract (`@service`, `@query`, `@mutates`, `@stream`)**:
-   A **service** groups versioned methods under a canonical name (`chat.v1.Chat`). Each method's parameters, return model, docstring/description and annotations (`read_only`, `idempotent`, `destructive`, `deprecated`) form its **contract**, which the runtime validates on every call and reports to the Router.
-   - **Four method shapes**:
-     - `unary`: single request → single response (`@query` for pure read-only/idempotent calls, `@mutates` for state-changing calls).
-     - `server_stream`: single request → stream of output items (`@stream` returning `AsyncIterator[Out]`).
-      - `client_stream`: initial parameters + stream of input items → single response (`@mutates` with `AsyncIterator[In]` as its last parameter).
-      - `duplex`: initial parameters + concurrent bidirectional item stream (`@mutates(reason="…")` with `DuplexChannel[In, Out]` as its last parameter, returning `None`).
-   - **Targeted services** (`@service("…", targeted=True)`): services whose instances hold distinct in-memory state (a session, a loaded model, an actor). Instead of load-balancing across instances, callers address a specific instance: a generated client is bound to one when it is constructed, a raw call passes `instance="<instance_id>"`.
-2. **Layer 2 — Router (`Router` / `LocalRouter`)**:
-   Peers never connect directly to each other's ports; all services and clients connect to a stateless **Router** (`ws://127.0.0.1:8765` by default) that maintains the live service registry, validates deadlines, deduplicates idempotent calls and load-balances across healthy instances.
-   - `Router(url=None)` is a pure endpoint descriptor pointing to an external Router (`ws://`, `wss://`, `http://`, `https://`, `unix://`, `pipe://`, or a list of failover URLs; defaults to `MESHCALL_ROUTER_URL` or `"ws://127.0.0.1:8765"`). When cluster edge Routers advertise `--cluster-public-url`, Go, Python, TypeScript, Swift, and JVM WebSocket runtimes automatically discover healthy sibling edges via `meshcall.router.v1.Endpoints/list` and fail over across them on reconnect (never downgrading `wss://` to `ws://`).
-   - `LocalRouter(port=0, ...)` manages a local `meshcall-router` OS subprocess. Start it explicitly with `async with LocalRouter(port=0) as router:` (Python) / `await using router = await LocalRouter.start(...)` (TypeScript) / `meshcall.StartLocalRouter(ctx, ...)` (Go), or pass an unstarted `LocalRouter(port=8765)` directly to `Mesh(...)` to let `Mesh` start and stop the subprocess automatically.
-3. **Layer 3 — Mesh (`Mesh(router)`)**:
-   The peer runtime in your process. A `Mesh` connects to a `Router` or `LocalRouter`, mounts local services (`mesh.mount(svc)` then `mesh.run()` or `async with mesh.serve():` in Python, `await mesh.serve()` or `await using _ = await mesh.startServing()` in TypeScript, `mesh.Serve(ctx)` in Go), multiplexes outgoing client calls over one shared connection, and exposes the Router's built-in services on `mesh.registry` (`list() -> list[RegistryService]` where each item has `.name`, `.version`, `.description`, `.targeted`, `.instances`, `.methods`; `describe(service)`) and `mesh.auth` (`whoami`, `issue_token`, `renew_token`, `revoke_token`, `list_tokens`). A temporary token's expiry refuses new connections only (live ones stay up until `revoke_token`); `renew_token(token_id, ttl_seconds=…)` extends it without a new secret (`invalid_argument` / `token_expired` once expired or revoked: issue a new one); a holder whose credential is replaced elsewhere passes a function instead of the value (`token=` / `tunnel=` in Python and TypeScript, `WithTokenSource` / `WithTunnelSource` in Go), which the runtime asks before every connection and again when the Router refuses the old credential; `ttl_seconds` may reach the Router's `--token-max-ttl` (30 days by default). `issue_token` also accepts an optional `principal` (up to 512 UTF-8 bytes) that the Router injects as `meshcall-token-principal` on every routed call (exposed on Router connections as `ctx.token_principal` / `ctx.tokenPrincipal` / `ctx.TokenPrincipal`, stripped if forged by a caller, and scoped into unary idempotency deduplication).
-4. **Layer 4 — Generated Client (`<Service>Client(mesh)`)**:
-   Generated by `meshcall generate`. Takes a `Mesh`, exposes typed methods with the **exact same business parameter list and order** as the server handler, and configures per-call transport options (`timeout`, `idle_timeout`, `metadata`, `idempotency_key`, `instance`) via `.with_options(...)` / `.withOptions(...)` / `.WithOptions(...)`.
+1. **Layer 1 — Service & Contract (`@service`, `@query`, `@mutates`, `@stream`, `ServiceMeta`, `NewService`)**
+   - Canonical versioned names: `chat.v1.Chat`, `chat.v1.2.0` (omitting a version appends `.v0`).
+   - **4 call shapes**: `unary` (req → resp), `server_stream` (req → stream of items), `client_stream` (req + input stream → resp), `duplex` (req + concurrent bidirectional stream, returns `None`/`void`/`error`, requires explicit `reason`).
+   - **Annotations**: `read_only` (implies `idempotent`), `idempotent`, `destructive`, `deprecated`.
+   - **Targeted services** (`targeted=True` / `targeted: true` / `targeted:"true"` / `Targeted()`): stateful instances (sessions, actors, loaded models); every call must specify `instance_id` (generated clients bind it in the constructor).
+   - **Balancing**: `round_robin` (default), `least_inflight`, `random`, `sticky` (HRW hash on `request.<field>`), `disabled` (single instance only).
+2. **Layer 2 — Router (`Router` / `LocalRouter`)**
+   - Peers connect to `meshcall-router` (never directly to each other in Router mode). `Router(url?)` is a pure endpoint descriptor (`ws://`, `wss://`, `http://`, `https://`, `unix://`, `pipe://`, or a failover list; defaults to `MESHCALL_ROUTER_URL` or `ws://127.0.0.1:8765`).
+   - `LocalRouter` supervises a bundled `meshcall-router` subprocess (`async with LocalRouter(port=0)` / `await using r = await LocalRouter.start({ port: 0 })` / `StartLocalRouter(ctx, WithPort(0))`), or auto-starts when passed unstarted to `Mesh`.
+   - **Cluster discovery & failover (`meshcall.router.v1.Endpoints/list`)**: WebSocket peers query `Endpoints/list` after `hello.ack` and refresh every `refresh_after_seconds` (Router default `60s`; runtimes clamp to **`>= 1s`** with no upper cap). Reconnect order: **discovered alternate edges first → other static URLs → failed URL last** (never downgrades `wss://` to `ws://`).
+3. **Layer 3 — Mesh (`Mesh(router)`)**
+   - Multiplexes outgoing RPCs on one connection, hosts mounted services, and exposes built-in Router clients:
+     - `mesh.registry` (`list`, `describe`) — *absent on Swift*
+     - `mesh.auth` (`whoami`, `issue_token`, `renew_token`, `revoke_token`, `list_tokens`) — *Swift has `whoami` only; JVM built-in clients are Kotlin `suspend` only*
+     - `mesh.tunnels` (`open`, `revoke`, `list`)
+   - **Option ownership (`Mesh` vs. `mount` vs. `serve`)**:
+     - `Mesh(router, ...)`: client/transport options (`token`, `credentials`, `tunnel`, `e2e_key`, `e2e_identity`, `retry`, `reconnect`, `interceptors` [client], `max_frame_size`, `ping_interval`/`ping_timeout`).
+     - `mesh.mount(...)` / `mesh.Mount(...)`: server host & tunnel/E2E options (`instance_id`, `max_inflight`, `strict`, `interceptors` [server], `accept_tunnels`, `on_tunnel_closed`, `e2e_private_key`, `require_e2e`, `require_e2e_peer`, `authorize_e2e_peer`, `e2e_pairing_psk`). **In Python, passing `instance_id`, `max_inflight`, `strict`, or `interceptors` to `Mesh(...)` or `mesh.serve(...)` raises `TypeError`.**
+     - `mesh.serve(...)` / `mesh.run(...)` (Python): lifecycle options (`drain_timeout`, `access_log`, `log_level`, `logger`, `isolate_handlers`).
+4. **Layer 4 — Generated Client (`<Service>Client(mesh)`)**
+   - Generated by `meshcall generate`. Mirrors server business parameters 1:1 in order; transport options (`timeout`, `idle_timeout`, `metadata`, `idempotency_key`, `instance`) go through `.with_options(...)` / `.withOptions(...)` / `.WithOptions(...)`.
 
-## Explore before you code
+### 6-Runtime Capability & Caveat Matrix
+
+| Dimension | Python (`meshcall`) | TS Node (`meshcall`) | TS Web (`meshcall/web`) | Go (`meshcall-go`) | Swift (`meshcall-swift`) | JVM (`meshcall-jvm`) |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Min runtime** | Python `>=3.11` | Node `>=20` (`await using`: 24+) | Browser / Edge (`WS` + `fetch`) | Go `1.26.0` | Swift `6.0` (iOS `16+` / macOS `13+`) | JVM `11` / Android `minSdk 24` / Kotlin `2.1+` |
+| **Roles** | Client + Server + `LocalRouter` | Client + Server + `LocalRouter` | Client + Server (`WebMeshCallServer`) | Client + Server + `LocalRouter` | Client only | Client only (Kotlin + Java `*Async`) |
+| **Transports** | `ws(s)`, `http(s)`, `unix`, `pipe`, Direct | `ws(s)`, `http(s)`, `unix`, `pipe`, Direct | `ws(s)` (C+S), `http(s)` (C) | `ws(s)`, `http(s)`, `unix`, `pipe`, Direct | `ws(s)` only | `ws(s)` only (**outbound cap `16 MiB`**) |
+| **`Endpoints/list`** | Client + Server | Client + Server | **Server only** (WS client does not) | Client + Server | Client | Client |
+| **CredentialSource** | Yes (WS + HTTP + Server) | Yes (WS + HTTP + Server) | Yes (WS + HTTP + Server) | Yes (WS + HTTP + Server) | No (static only) | No (static only) |
+| **Client interceptors** | WS only (**HTTP ignores**) | WS only (**HTTP ignores**) | **None** (server interceptors only) | WS only (**HTTP ignores**) | Yes | Yes (Kotlin only) |
+| **`meta()` key case** | Case-insensitive | **Case-sensitive** | **Case-sensitive** | Case-insensitive | N/A | N/A |
+| **Optional `null`** | Rejects (`invalid_argument`) | Strips (`normalizeNullOptionals`) | Strips (`normalizeNullOptionals`) | Rejects (`invalid_argument`) | N/A | N/A |
+| **Default drain** | `30s` | `30s` | `30s` | **`10s`** | N/A | N/A |
+| **OpenTelemetry** | `meshcall[otel]` | `meshcall/otel` | None | None built-in | None | None |
+<!-- /mc:block -->
+
+<!-- mc:block id="skill.cli-http-web" lang-only="en" -->
+## CLI, HTTP v1 & `meshcall/web`
+
+Do not write throwaway scripts to probe a running mesh; use `meshcall` directly (exit codes: `1` = RPC failure, `2` = CLI/usage error).
+
+### CLI Reference
+
+Global flags (before or after subcommand): `--router URL` (or `MESHCALL_ROUTER_URL`, default `ws://127.0.0.1:8765`, `unix:///path`, `pipe://NAME`), `--auth user:pass` | `--token T` | `--tunnel mtun_…`, `--json`, `--timeout D` (default `30s`).
 
 ```bash
-meshcall router inspect                      # services, instances, health, methods
-meshcall router inspect chat.v1.Chat --json  # one service with its full contract
-```
-
-Each method line shows shape (`unary` / `server_stream` / `client_stream` /
-`duplex`), parameters, annotations (`read_only`, `idempotent`,
-`destructive`, `deprecated`), the description
-and, for duplex, its reason. `--router ws://host:port` or
-`MESHCALL_ROUTER_URL` selects the Router (default `ws://127.0.0.1:8765`;
-`unix:///path` for a Unix socket, `pipe://NAME` for a Windows named pipe);
-`--auth user:pass` / `--token T` when accounts are configured;
-`--tunnel mtun_…` connects through a tunnel (one instance's scoped methods
-only, no `--instance` needed; the CLI does not seal calls, so an end-to-end
-tunnel answers `tunnel_e2e_required`). `inspect` also lists the tunnels and
-temporary tokens you issued (expiry, live connections), never their secrets;
-`meshcall token renew TOKEN_ID --ttl 720h` renews a token.
-
-## Call
-
-```bash
+meshcall router inspect                         # services, instances, health, methods, your tunnels & tokens
+meshcall router inspect chat.v1.Chat --json     # one service with its full contract
 meshcall call chat.v1.Chat.send '{"session_id":"s1","text":"hi"}'
-meshcall call demo.v1.Counter.count '{"n":5}'                 # server stream: one JSON line per item
+meshcall call demo.v1.Counter.count '{"n":5}'   # server stream: one JSON line per item
 printf '{"value":1}\n{"value":2}\n' | meshcall call demo.v1.Sum.sum '{"offset":10}' --stdin
-meshcall call chat.v1.Chat.talk '{"session_id":"s1"}' --stdin   # duplex: each stdin line is sent as read
+meshcall call chat.v1.Chat.talk '{"session_id":"s1"}' --stdin  # duplex: sends each stdin line as read
+meshcall token renew TOKEN_ID --ttl 720h        # extend temporary token expiry (same secret, live sockets stay up)
+meshcall init [--agent universal|claude|cursor|copilot|windsurf|all] [--force]
 ```
 
-Flags: `--json` (machine-readable output and errors), `--timeout 10s`,
-`--metadata k=v`, `--idempotency-key K`, `--idle-timeout D`, `--instance ID`
-(address one instance; required for services `inspect` marks `[targeted]`,
-and the error hint lists the live instance ids). The request is one JSON
-object whose keys are the method's parameters. Do not write throwaway
-scripts to probe a service; use these two commands.
+- **`call` flags**: `--instance ID` (required for `[targeted]`), `--metadata k=v` (repeatable), `--idempotency-key K`, `--idle-timeout D`, `--stdin`, `--http` (calls HTTP v1; rejects duplex).
+- **E2E tunnels in CLI**: `router inspect --tunnel mtun_e2e.…` works; `call` refuses `mtun_e2e.…` locally because the CLI does not seal payloads.
+- **Codegen & Export (`generate` / `export`)**:
+  ```bash
+  meshcall export my_app.service:Chat --output chat.meshcall.json
+  meshcall generate <contract.json|module:Class> --output PATH \
+    [--language python|typescript|go|swift|kotlin] [--single-file] \
+    [--service NAME] [--class-name N] [--package-name N]
+  ```
+  **Strict input rule**: `meshcall generate` accepts **only** a `*.json` contract document or a Python `module:Class` import path — **never** `src/service.ts:Chat` or a `.go` file. Export TypeScript/Go contracts to `.meshcall.json` first (`writeContract` in TS, `meshcall.WriteContract` in Go).
 
-Over plain HTTP (same port, no client needed): `curl
-http://HOST:8765/v1/call/svc.v1.Name/method -d '{json}'`. Server streams
-come back as NDJSON envelopes: `{"item": …}` per item, then `{"end":
-{"trailers": …}}` or `{"error": …}` (read `.item` with `jq`); client streams
-take an NDJSON body (first line the request); duplex is WebSocket-only.
-Headers: `Authorization`, `MeshCall-Timeout-Ms` (unary calls default to 30
-s), `Idempotency-Key`, `MeshCall-Instance`, `MeshCall-Meta-<key>`. Errors are
-the same JSON envelope with an HTTP status (400, 401, 403, 404, 429, 503,
-504…). `GET /v1/openapi.json` describes every method you may call (feed it to
-Swagger UI or a client generator); `GET /v1/services` is the Registry.
-`meshcall call … --http` does the same from the CLI. In a browser or edge
-runtime, pass `new Mesh(new Router("wss://…"), { token })` (or `{ tunnel }`)
-from `meshcall/web` to the generated TypeScript client: `wss://` is a
-WebSocket with every shape including duplex plus `mesh.mount(...)` /
-`mesh.startServing()` (credentials go in `hello`),
-`https://` the HTTP API without duplex or serving; add `--http-cors-origin` for pages on
-other origins.
+### HTTP v1 API (Same TCP Listener)
 
-## Read errors
+- **Endpoints**: `POST /v1/call/{service}/{method}`, `GET /v1/services`, `GET /v1/services/{service}`, `GET /v1/openapi.json` (OpenAPI 3.1), `GET /healthz`, `GET /readyz` (`503` while draining).
+- **Request headers**: `Authorization` (`Basic …` / `Bearer mk_|mt_|mtun_…`), `MeshCall-Timeout-Ms` (omitted → `30s` default for unary/client_stream, unlimited for server_stream), `MeshCall-Idle-Timeout-Ms`, `Idempotency-Key` (`<= 128 B`), `MeshCall-Instance`, `MeshCall-Meta-<key>` (lowercased).
+- **Shapes & trailers**:
+  - `unary`: JSON body → `200` JSON body; trailers in `MeshCall-Trailer-<key>` (emitted on error responses too).
+  - `server_stream`: JSON body → `200` `application/x-ndjson` (`X-Accel-Buffering: no`): `{"item": ...}` lines ending in `{"end": {"trailers": ...}}` or `{"error": ..., "trailers": ...}`.
+  - `client_stream`: requires `Content-Type: application/x-ndjson` (`415` otherwise); line 1 is request payload, subsequent lines are items (credit-backpressured).
+  - `duplex`: refused with `405` (`method_not_found`, `duplex_over_http`).
+- **Error HTTP status**: `400` `invalid_argument` (`415` `http_content_type`), `401` `unauthenticated`, `403` `permission_denied`, `404` `method_not_found` (`405` `duplex_over_http`), `429` `resource_exhausted`, `499` `cancelled`, `500` `internal`/`protocol_error`/app codes, `503` `unavailable`, `504` `deadline_exceeded`.
 
-Every error has `code`, `message`, `details.source` (`client` | `router` |
-`server`) and often `details.reason`.
+### Browser & Edge (`meshcall/web`)
 
-| code | meaning | what to do |
-| --- | --- | --- |
-| `invalid_argument` | your request failed validation; `details.violations` lists `{path, code, message}` per field. `reason: instance_required` means the service is targeted; `idempotency_key_on_duplex` that duplex calls take no key; `reserved_metadata` that a metadata key starts with `meshcall-` (any case) | fix the named fields; pass `--instance` / `instance=` for targeted services; drop the key; rename the metadata key |
-| `method_not_found` | wrong service or method | the hint lists available methods |
-| `unavailable` | no instance (`no_instances`), instance lost, every breaker open (`circuit_open`), the named instance is unknown / draining, a tunnel or lost cluster node's instance is reconnecting (`instance_offline`), an in-flight cluster forward lost its node (`node_lost`), another cluster node still holds the `instance_id` (`4503` `instance_id_held`), the cluster store is unreachable (`4503` `cluster_store_unavailable`), or the Router is stopping (`router_draining`, `router_shutdown`) | `router inspect`; retry if `retryable` (or retry registration on `4503`) |
-| `resource_exhausted` | Router, connection or every instance at capacity (`overloaded`); a tunnel at its `max_connections` (HTTP 429 / close 4429); a request, response or stream item over the frame limit (`frame_too_large`, not retryable) | back off and retry; split oversized data into stream items |
-| `protocol_error` | a stream item beyond the consumer's credit (`flow_control_violation`) or another frame that broke the protocol | fix the producer; regenerate a hand-patched client |
-| `deadline_exceeded` | `timeout_ms` elapsed (source says who noticed) | raise the timeout or make the handler faster |
-| `permission_denied` | the caller (possibly the anonymous user: no credentials sent) may not make this call; the same error whether or not the method exists. `reason: tunnel_scope`: on a tunnel connection, outside the tunnel (`details.instance_id` is its instance); `tunnel_rejected`: the instance refused `tunnels.open` (or does not hold the pinned `e2e_key`); `tunnel_e2e_required`: a plain or HTTP call on an end-to-end tunnel; `e2e_peer_required`: the instance serves this service only to clients that authenticated with a key of their own (configure an `E2EIdentity`); `policy_violation`: the Router closed the connection (1008) and the message says why, e.g. an `instance_id` outside the credential's `instance_ids` | send credentials, or add `service/method` to the account, key or token; on a tunnel pass its instance or ask the issuer for wider scopes |
-| `unauthenticated` | the credentials are wrong, expired or revoked (HTTP 401 at connect, or close 4401); `reason: tunnel_revoked` / `tunnel_closed` / `key_changed`: the tunnel ended (later calls on the same Mesh keep that answer); `token_revoked`: the temporary token was revoked; an instance stops re-registering once refused, and `run` / `serve` ends with this error when every Router refused it; `e2e_handshake_failed`: the instance does not hold the key the client pinned, or refused the client's own key or pairing (never retried, never falls back to plaintext or to a weaker handshake); `e2e_session_unknown`: the instance lost its end-to-end session (the runtime handshakes again on the next call and retries a unary call once); `e2e_frame_rejected`: a sealed frame was altered on the way (only that call ends) | get a new credential (on a tunnel: ask the issuer again); retrying with the same one fails the same way; for `e2e_handshake_failed` check the pinned key with the issuer, or pair the client again |
-| `internal` | the service failed; `reason: invalid_response` means its own handler broke its contract | read the service's log, fix the service |
+Zero Node imports; accepts `{ token }` or `{ tunnel }` (never `{ credentials }`; accounts stay server-side). Add `--http-cors-origin` on the Router for cross-origin pages.
 
-Never guess at parameters when `invalid_argument` tells you the path.
+- **`new Router("wss://...")`**: full WebSocket client (unary, server_stream, client_stream, **duplex**, tunnels, E2E; credentials travel in `hello`) **and browser service hosting** (`mesh.mount(svc)` + `await mesh.startServing()` via `WebMeshCallServer`).
+- **`new Router("https://...")`**: `fetch`-based HTTP v1 client (unary, server_stream, client_stream; no duplex, no serving, no E2E).
+<!-- /mc:block -->
 
-## Write a service
+<!-- mc:block id="skill.errors" lang-only="en" -->
+## Errors & WebSocket Close Codes
 
-**1:1 Server ↔ Client parameter lists.** Whatever business parameters a server
-method declares (after stripping DI dependencies and `meta` parameters), the
-generated client method in Python, TypeScript and Go takes that **exact same
-parameter list and order** (0 parameters → `()`, N parameters → `(p1, p2, …)`,
-client stream → `(p1, …, items)`). Service names carry a version and are
-normalised (`chat` → `chat.v0`; `chat.v1`, `demo.v1.Greeting` are fine).
-Docstrings/descriptions and annotations are part of the contract: tooling,
-retries and LLM tool exposure depend on them.
+Every RPC error carries `{code, message, retryable?, details: {source: "client"|"router"|"server", reason?, instance_id?, attempts?, stage?, violations?: [{path, code, message}], max_ttl_seconds?}}`. Never guess parameters when `invalid_argument` reports `details.violations`.
 
-Python (`@query`, `@stream`, `@mutates`, `DuplexChannel`, `@dependency`, `meta`, `Router`, `LocalRouter`, `Mesh`):
+### Error Code & `details.reason` Lookup
+
+| Code | `details.reason` | Source | Retryable | Trigger & recovery |
+| --- | --- | --- | --- | --- |
+| `invalid_argument` | `request` / `input_item` | `server` | No | Payload or input item failed contract schema (`violations` lists paths) |
+| `invalid_argument` | `instance_required` | `router`/`server` | No | Targeted service called without `instance_id` |
+| `invalid_argument` | `idempotency_key_on_duplex` | `router`/`server` | No | `duplex` call carried `idempotency_key`; drop the key |
+| `invalid_argument` | `reserved_metadata` | `client`/`server` | No | Metadata/trailer key starts with `meshcall-` (any case) |
+| `invalid_argument` | `missing_metadata` / `invalid_metadata` | `server`/`client` | No | Required DI metadata absent, empty key, or value failed parsing |
+| `invalid_argument` | `token_expired` / `ttl_invalid` / `ttl_too_long` | `router` | No | `renew_token` on expired/revoked/unknown token, `ttl < 1`, or `> --token-max-ttl` |
+| `invalid_argument` | `http_method` / `http_path` / `http_content_type` / `http_body` / `http_header` | `router` | No | Malformed HTTP v1 call (`http_content_type` returns `415`) |
+| `method_not_found` | *(none)* / `http_path` | `router`/`server` | No | Unknown service/method, hidden by ACL, or unknown `/v1/*` path |
+| `method_not_found` | `duplex_over_http` | `router` | No | `duplex` method called over HTTP (`405`); use WebSocket |
+| `unauthenticated` | `tunnel_revoked` / `tunnel_closed` / `key_changed` / `token_revoked` | `router` | No | Credential ended/revoked or instance rotated E2E key (`4401`); request new credential |
+| `unauthenticated` | `e2e_handshake_failed` | `server`/`client` | No | Wrong pinned key, invalid Noise message, rejected peer, or failed confirm; never retries/downgrades |
+| `unauthenticated` | `pairing_unknown` | `server` | No | Unknown, expired, or spent `pairing_id` in `IKpsk2` (distinct from `e2e_handshake_failed`) |
+| `unauthenticated` | `e2e_session_unknown` | `server` | No | Unknown or unconfirmed pending E2E session; client drops socket, re-handshakes, retries unary once |
+| `unauthenticated` | `e2e_frame_rejected` | `server`/`client` | No | Tampered, replayed, out-of-window, or clear business frame in sealed call (that call only) |
+| `permission_denied` | *(none)* | `router` | No | Caller (or `anonymous`) lacks `call` ACL (same error if method absent) |
+| `permission_denied` | `tunnel_scope` | `router` | No | Call on tunnel outside its scopes (`details.instance_id` = tunnel target) |
+| `permission_denied` | `tunnel_rejected` | `router` | No | Instance refused `tunnels.open` (`e2e_key_mismatch`, `e2e_required`, or policy) or lacks `tunnels` |
+| `permission_denied` | `tunnel_e2e_required` | `router` | No | Unsealed `call.open` or HTTP `/v1/call` on an E2E tunnel |
+| `permission_denied` | `e2e_peer_required` | `server` | No | Service sets `require_e2e_peer`; caller must authenticate via `IK`/`IKpsk2` (`E2EIdentity`) |
+| `permission_denied` | `policy_violation` | `router` | No | Closed with `1008` (unauthorized role, `instance_ids` mismatch, conflict, or illegal frame) |
+| `unavailable` | `no_instances` / `circuit_open` / `balance_disabled` | `router` | Yes | No serving instance, all breakers open, or `>1` instances on `balance: disabled` |
+| `unavailable` | `instance_lost` / `instance_draining` / `instance_offline` / `node_lost` | `router` | Yes | Instance dropped mid-call, draining, offline-grace/reconnecting, or cluster link lost |
+| `unavailable` | `instance_unknown` | `router`/`server` | **No** | Named `instance_id` is not registered for `service` |
+| `unavailable` | `instance_id_held` | `router` | Yes | `instance_id` held by local draining peer or remote cluster node (`4503`; in `message`) |
+| `unavailable` | `cluster_store_unavailable` | `router` | Yes | `etcd` unreachable for writes or past `--cluster-store-grace` (RPC / `4503` / `503`) |
+| `unavailable` | `router_draining` / `router_shutdown` | `router` | Yes | Router stopping; safe to retry on another Router |
+| `unavailable` | `credential_source` | `client` | Yes | Credential source callback threw or returned empty |
+| `resource_exhausted` | `overloaded` | `router`/`server` | Yes | `max_inflight`, `--max-calls-per-connection`, `65536` route/tunnel cap, `--max-tokens`, or `--http-max-inflight` |
+| `resource_exhausted` | `frame_too_large` | `client`/`server` | **No** | Frame exceeded `max_frame_size` (`64 MiB`, or `16 MiB` JVM outbound); stream instead |
+| `deadline_exceeded` | *(none)* / `idle` | `server`/`router`/`client` | No | `timeout_ms` or stream consumer `idle_timeout_ms` elapsed |
+| `cancelled` | *(none)* / `cancelled` | any | No (**Yes** for joined waiter) | Caller cancelled; joined idempotent waiter gets retryable `cancelled` if primary leaves |
+| `protocol_error` | `flow_control_violation` / `invalid_response` / `invalid_output_item` | `router`/peer | No | Stream item sent without credit, or server response broke client contract (version skew) |
+| `internal` | *(none)* / `invalid_response` / `invalid_output_item` | `server` | No | Unhandled handler error (sanitized) or server output failed its own contract |
+
+### WebSocket Close Codes & Reconnect Rules
+
+| Close / HTTP | Mapped error | `details.reason` set? | Reconnect behavior |
+| --- | --- | --- | --- |
+| `4401` / `401` | `unauthenticated` (non-retryable) | Only for `tunnel_revoked`, `tunnel_closed`, `key_changed`, `token_revoked` | Client & instance **stop** (unless using a credential source) |
+| `4403` / `403` | `permission_denied` (non-retryable) | No (in `message`) | Client stops |
+| `4429` / `429` | `resource_exhausted` (retryable) | No (in `message`) | Reconnects with backoff (e.g. tunnel `max_connections`) |
+| `4503` / `503` | `unavailable` (retryable) | **No** (`instance_id_held` / `cluster_store_unavailable` stay in `message`) | Reconnects with backoff |
+| `1008` | `permission_denied` (non-retryable) | `policy_violation` | Client stops; **service instance retries** registration |
+| `1001` / `1009` / drop | `unavailable` (retryable) | No | Reconnects with backoff |
+<!-- /mc:block -->
+
+<!-- mc:block id="skill.authoring-recipes" lang-only="en" -->
+## Authoring Services (Python, TypeScript, Go)
+
+**1:1 Parameter Rule**: Business parameters declared on a handler (after stripping `ctx`, `logger`, DI dependencies, and `meta`) become the exact parameter list and order of generated clients. Always return a model/struct, never a bare scalar or dict.
+
+### Python (`meshcall`)
 
 ```python
 from collections.abc import AsyncIterator
 from typing import Annotated
 from pydantic import BaseModel
-from meshcall import DuplexChannel, Mesh, Router, dependency, meta, mutates, query, service, stream
+from meshcall import Balance, DuplexChannel, Mesh, Router, dependency, meta, mutates, query, service, stream
 
 class Message(BaseModel):
     text: str
@@ -131,351 +179,259 @@ class Chat:
 
     @query
     async def greet(self, name: str) -> Message:
-        """Pure read-only query (`read_only=True, idempotent=True`)."""
+        """Pure read-only query (read_only=True, idempotent=True)."""
         return Message(text=f"hello {name}")
 
-    @mutates(idempotent=True)
+    @mutates(idempotent=True, balance=Balance.sticky("request.session_id"))  # MUST start with "request."
     async def send(self, session_id: str, text: str, user: str = current_user) -> Message:
-        """Append a message and return the reply (`user` is injected on the server only)."""
+        """Append a message and return the reply."""
         return Message(text=f"{user}: {text}")
 
     @stream
     async def history(self, session_id: str) -> AsyncIterator[Message]:
-        """Server stream (`AsyncIterator[Out]` return type)."""
-        yield Message(text="…")
+        """Stream messages in a session."""
+        yield Message(text="...")
 
     @mutates
     async def ingest(self, session_id: str, items: AsyncIterator[Message]) -> Message:
-        """Client stream (ordinary parameters first, `AsyncIterator[In]` parameter last)."""
-        async for item in items: ...
-        return Message(text="ok")
+        """Client stream: business params first, AsyncIterator[In] last."""
+        count = sum([1 async for _ in items])
+        return Message(text=f"ingested {count}")
 
-    @mutates(reason="Interactive voice/chat turn")
+    @mutates(reason="Interactive chat turn")
     async def talk(self, session_id: str, channel: DuplexChannel[Message, Message]) -> None:
-        """Duplex stream (`DuplexChannel[In, Out]` parameter, returns `None`)."""
+        """Duplex stream: DuplexChannel[In, Out] last, returns None."""
         async for msg in channel:
             await channel.send(Message(text=f"ack {msg.text}"))
 
 if __name__ == "__main__":
     mesh = Mesh(Router("ws://127.0.0.1:8765"))
-    mesh.mount(Chat())
+    mesh.mount(Chat(), instance_id="chat-1", max_inflight=64)  # server options go on mount(), NOT Mesh()/serve()
     mesh.run()
 ```
 
-TypeScript (`@query`, `@stream`, `@mutates`, `dependency`, `meta`, `Router`, `LocalRouter`, `Mesh`):
+- **Python interceptors**: client interceptors mutate options with `info.options = info.options.replace(metadata=...)` (no `with_overrides`); server interceptors call zero-arg `await call_next()` (no `(ctx, request)` args).
+
+### TypeScript (`meshcall`)
 
 ```typescript
 import { dependency, meta, Mesh, mutates, query, Router, service, stream, z, type DuplexChannel } from "meshcall";
 
 const Message = z.object({ text: z.string() }).meta({ id: "Message" });
-
 const currentUser = dependency(
-  (authorization: string) => authorization.replace(/^Bearer\s+/, ""),
-  { inject: [meta("authorization", { default: "" })] },
+  (authorization: string) => authorization.replace(/^Bearer\s+/, "") || "anonymous",
+  { inject: [meta("authorization", { default: "" })] }, // TS meta() lookup is CASE-SENSITIVE
 );
 
 @service("chat.v1.Chat", { description: "Chat sessions." })
 export class Chat {
-  @query({
-    description: "Pure read-only greeting.",
-    input: { name: z.string() },
-    output: Message,
+  @query({ description: "Pure read-only greeting.", input: { name: z.string() }, output: Message })
+  async greet(name: string) { return { text: `hello ${name}` }; }
+
+  @mutates({
+    description: "Append a message.", idempotent: true,
+    input: { session_id: z.string(), text: z.string() }, output: Message, inject: [currentUser],
   })
-  async greet(name: string) {
-    return { text: `hello ${name}` };
+  async send(session_id: string, text: string, user: string) { return { text: `${user}: ${text}` }; }
+
+  @stream({ description: "Stream messages.", input: { session_id: z.string() }, output: Message })
+  async *history(session_id: string) { yield { text: "..." }; }
+
+  @mutates({ description: "Ingest messages.", input: { session_id: z.string() }, streamInput: Message, output: Message })
+  async ingest(session_id: string, items: AsyncIterable<z.infer<typeof Message>>) {
+    let n = 0; for await (const _ of items) n++; return { text: `ingested ${n}` };
   }
 
   @mutates({
-    description: "Append a message from the caller.",
-    idempotent: true,
-    input: { session_id: z.string(), text: z.string() },
-    output: Message,
-    inject: [currentUser],
+    description: "Interactive chat.", reason: "Bidirectional turn",
+    input: { session_id: z.string() }, streamInput: Message, streamOutput: Message, // NO `channel:` key
   })
-  async send(session_id: string, text: string, user: string) {
-    return { text: `${user}: ${text}` };
-  }
-
-  @stream({
-    description: "Stream messages in a session.",
-    input: { session_id: z.string() },
-    output: Message,
-  })
-  async *history(session_id: string) {
-    yield { text: "…" };
+  async talk(session_id: string, channel: DuplexChannel<z.infer<typeof Message>, z.infer<typeof Message>>) {
+    for await (const msg of channel) await channel.send({ text: `ack ${msg.text}` });
   }
 }
 
 const mesh = new Mesh(new Router("ws://127.0.0.1:8765"));
-mesh.mount(new Chat());
+mesh.mount(new Chat(), { instanceId: "chat-1", maxInflight: 64 });
 await mesh.serve();
 ```
 
-In TypeScript, `input: { ... }` declares positional business parameters (`(p1, p2, ...)`), client streams use `@mutates({ description, input, streamInput: ItemSchema, output: ReplySchema })` (handler receives `(..., items: AsyncIterable<Item>)`), and duplex methods use `@mutates({ description, reason, input, streamInput: InSchema, streamOutput: OutSchema })` (handler receives `(..., channel: DuplexChannel<In, Out>)`).
-
-Go (`github.com/t4wefan/meshcall/meshcall-go`; struct-based `ServiceMeta` or `NewService` + `HandleUnary` / `HandleServerStream` / `HandleClientStream` / `HandleDuplex`, `Dependency`, `Meta[T]`, `NewRouter`, `StartLocalRouter`, `NewMesh`):
+### Go (`github.com/t4wefan/meshcall/meshcall-go`)
 
 ```go
+type Message struct {
+	Text string `json:"text"`
+}
+type AuthHeader string
+
 type ChatService struct {
-	meshcall.ServiceMeta `service:"chat.v1.Chat" description:"Chat sessions."`
-	Send meshcall.MethodMeta `method:"send" shape:"unary" idempotent:"true" description:"Append a message and return the reply."`
+	meshcall.ServiceMeta `name:"chat.v1.Chat" description:"Chat sessions."` // tag is `name:`, NOT `service:`
 }
 
-func (s *ChatService) SendHandler(ctx *meshcall.Context, sessionID string, text string) (Message, error) {
+// Greet returns a greeting.
+// @readonly
+func (s *ChatService) Greet(ctx *meshcall.Context, name string) (Message, error) {
+	return Message{Text: "hello " + name}, nil
+}
+
+// Send appends a message and returns the reply.
+// @idempotent
+func (s *ChatService) Send(ctx *meshcall.Context, sessionID string, text string, auth AuthHeader) (Message, error) {
 	return Message{Text: sessionID + ": " + text}, nil
 }
 
-mesh := meshcall.NewMesh(meshcall.NewRouter("ws://127.0.0.1:8765"))
-if err := mesh.Mount(&ChatService{}); err != nil {
-	log.Fatal(err)
+// Talk runs a bidirectional chat turn.
+func (s *ChatService) Talk(ctx *meshcall.Context, sessionID string, ch *meshcall.DuplexChannel[Message, Message]) error {
+	for msg, err := range ch.Recv(ctx) {
+		if err != nil { return err }
+		if err := ch.Send(ctx, Message{Text: "ack " + msg.Text}); err != nil { return err }
+	}
+	return nil
 }
-_ = mesh.Serve(ctx)
+
+func main() {
+	mesh := meshcall.NewMesh(meshcall.NewRouter("ws://127.0.0.1:8765"))
+	// Mount returns *Mesh (never error; panics on bad declarations).
+	mesh.Mount(
+		&ChatService{},
+		meshcall.WithInstanceID("chat-1"),
+		meshcall.WithMaxInflight(64),
+		meshcall.WithDependencies(meshcall.Meta[AuthHeader]("authorization", meshcall.WithMetaDefault(AuthHeader("")))),
+	)
+	_ = mesh.Serve(context.Background())
+}
 ```
 
-Rules the runtime enforces or warns about (set `MESHCALL_STRICT=1` while
-you edit so warnings fail fast with a `hint` that says exactly what to add):
+- **Go notes**: Exported methods taking `*meshcall.Context` or `context.Context` are reflected into `snake_case` RPCs (server stream returns `iter.Seq2[Out, error]`; client stream takes trailing `iter.Seq2[In, error]`; duplex takes trailing `*meshcall.DuplexChannel[In, Out]` and returns `error`). Use doc-comment `@readonly` / `@idempotent` / `@destructive` or `meshcall.WithMethodOptions("send", meshcall.Idempotent())`. Builder API (`meshcall.NewService` + `HandleDuplex`) uses `*meshcall.Channel[In, Out]`. `meshcall.Sticky("session_id")` auto-prefixes `"request."`.
 
-- Every service and method has a description (docstring in Python; `description`
-  field in TypeScript decorators and Go struct tags / `meshcall.Doc(...)`).
-- A service whose instances hold distinct state (a session, a loaded model,
-  an actor) is `targeted=True` / `targeted: true`: callers must name the
-  instance: a generated client is bound to one when constructed
-  (`WorkerClient(mesh, instance="worker-3")`, `new WorkerClient(mesh, "worker-3")`,
-  `NewWorkerClient(mesh, "worker-3")`); handlers read `ctx.instance_id` /
-  `ctx.instanceId`.
-- `@query` marks pure reads (`read_only=True, idempotent=True`); `@mutates(idempotent=...)`
-  or `@mutates(destructive=True)` marks state-changing methods. Retry policies
-  only retry idempotent calls.
-- Raise `MeshCallError(code, message, retryable=…, details=…)` for
-  application errors; anything else becomes a sanitised `internal`.
-- Dependencies (`@dependency` / `dependency()` / `Dependency()`) and `meta("key")`
-  are resolved before the handler runs and are never exposed in the public
-  contract or generated clients. Handlers may also declare `ctx: RpcContext`
-  and `logger: RpcLogger` parameters when needed.
+### Strict Mode (`MESHCALL_STRICT=1`) & Optional/Nullable Rules
 
-## Generate and use a typed client
+| Warning | Trigger | Fix / silence |
+| --- | --- | --- |
+| `W001` | Service or method missing description | Add docstring / `description`; `description=""` silences intentionally |
+| `W002` | Mutating verb (`create_`, `send_`, `delete_`, …) with no annotation | Declare `idempotent`, `destructive`, or `read_only` |
+| `W003` | Contradictory annotation (`read_only` on mutating verb or `destructive` on read verb) | Fix method name or annotation |
+| `W005` | `deprecated=""` without replacement | Name replacement (`deprecated="new_method"` or `"no replacement"`) |
+| `W006` | `sticky` balance policy on a `targeted` service | Remove `sticky` or `targeted` |
 
-Generate a typed client instead of hand-writing frames:
+- Suppress selectively with `MESHCALL_IGNORE_WARNINGS=W001,W002`. Raise `MeshCallError("app.v1.code", "msg", retryable=False, details={...})` for domain failures; let unexpected errors propagate as sanitized `internal`.
+- **Optional vs. nullable wire rule**: Always **omit** unset optional non-nullable keys rather than sending `null` (TypeScript servers strip `null` via `normalizeNullOptionals`, whereas **Python Pydantic and Go reject `null`** with `invalid_argument`). Required nullable fields always serialize as `null`.
+<!-- /mc:block -->
+
+<!-- mc:block id="skill.codegen-clients" lang-only="en" -->
+## Code Generation & Typed Clients
+
+Export non-Python contracts to JSON first, then generate clients for any of the 5 targets:
 
 ```bash
-uv run meshcall generate my_app.service:Chat --output generated/chat-client
+# 1. Export contract (TS / Go / Python)
+# TS: await writeContract([Chat], "chat.meshcall.json")
+# Go: meshcall.WriteContract("chat.meshcall.json", meshcall.MustReflectService(&ChatService{}))
+uv run meshcall export my_app.service:Chat --output chat.meshcall.json
+
+# 2. Generate typed client (source: *.json or Python module:Class ONLY)
+uv run meshcall generate my_app.service:Chat --output generated/chat-client             # Python package (--single-file for 1 file)
 uv run meshcall generate my_app.service:Chat --language typescript --output generated/chat-ts
-meshcall generate service.meshcall.json --language go --output generated/chatgo
-meshcall generate service.meshcall.json --language swift --output Sources/App/Generated
-meshcall generate service.meshcall.json --language kotlin --package-name com.example.chat --output app/src/main/kotlin/chat
+meshcall generate chat.meshcall.json --language go --output generated/chatgo
+meshcall generate chat.meshcall.json --language swift --output Sources/App/Generated
+meshcall generate chat.meshcall.json --language kotlin --package-name com.example.chat --output app/src/main/kotlin/chat
 ```
 
-Swift clients (`meshcall-swift`, iOS and macOS, client side only) are one file
-of `Codable` types plus an `async` client: `ChatClient(mesh).send(...)`, server
-streams are `for try await` sequences, and `Mesh(tunnel: grant)` takes the
-issuer's tunnel answer (`router_url`, `credential`, `instance_id`, `e2e_key`) as is.
+### Client Usage & Targeted Constructors
 
-Kotlin clients (`meshcall-jvm`, Android and the JVM, client side only) are one
-file of kotlinx.serialization classes plus a client: suspend functions,
-server streams as cold `Flow`s, and `…Async` methods (CompletableFuture,
-StreamObserver) for Java; `Mesh(Router(url), MeshOptions(tunnel = credential, e2eKey = key))`.
+| Language | Connect & call with per-call options | Targeted service constructor |
+| --- | --- | --- |
+| **Python** | `async with Mesh(Router(url), token=t) as mesh:` → `await ChatClient(mesh).with_options(timeout=5.0, idempotency_key="k1").send("s1", "hi")` | `WorkerClient(mesh, instance="w1")` |
+| **TS (Node)** | `await using mesh = await Mesh.connect(new Router(url), { token });` → `await new ChatClient(mesh).withOptions({ timeoutMs: 5000 }).send("s1", "hi")` | `new WorkerClient(mesh, "w1")` |
+| **TS (`meshcall/web`)** | `const mesh = new Mesh(new Router("wss://..."), { token });` (call any shape + `mesh.mount(svc)` / `await mesh.startServing()`); `https://` = HTTP v1 only | `new WorkerClient(mesh, "w1")` |
+| **Go** | `mesh, _ := meshcall.ConnectMesh(ctx, meshcall.NewRouter(url), meshcall.WithToken(t))` → `chatclient.NewChatClient(mesh).WithOptions(meshcall.CallOptions{Timeout: 5 * time.Second}).Send(ctx, "s1", "hi")` | `NewWorkerClient(mesh, "w1")` |
+| **Swift** | `let mesh = try Mesh(Router("wss://..."), options: MeshOptions(credentials: .bearer(t)))` → `try await ChatClient(mesh).withOptions(CallOptions(timeout: .seconds(5))).send(sessionId: "s1", text: "hi")` | `WorkerClient(mesh, instance: "w1")` |
+| **Kotlin / Java** | `val mesh = Mesh(Router("wss://..."), MeshOptions(token = t))` → `ChatClient(mesh).withOptions(CallOptions.DEFAULT.withTimeoutMs(5_000)).send("s1", "hi")` (Java: `sendAsync(...)`, `StreamObserver`) | `WorkerClient(mesh, "w1")` |
 
-Pass `--single-file --output chat_client.py` (Python) when you want a single module instead of an installable package directory. In TypeScript or Go projects without Python, pass a `.ts` service file (`npx meshcall generate src/service.ts:Chat ...`) or a contract JSON file (`meshcall.WriteContract` in Go).
+- **Swift caveat**: `Codable` checks types, required fields, and nulls only (enums decode open; JSON Schema `minimum`/`pattern` constraints are not checked).
+- **Android / iOS foreground resume**: Call `mesh.checkConnection()` (default `3s` ping timeout) on app foreground to drop stale suspended sockets immediately.
+<!-- /mc:block -->
 
-Per-call options (`timeout`, `idle_timeout`, `metadata`, `idempotency_key`, `instance`)
-are configured via `.with_options(...)` / `.withOptions(...)` / `.WithOptions(...)` so
-business method signatures stay 100% identical to the server handler:
+<!-- mc:block id="skill.security-ops" lang-only="en" -->
+## Security, Tunnels, E2E & Operations
 
-Python:
+### 1. Auth, Temporary Tokens & Credential Sources
+
+- **Auth config**: `--auth-file` / `MESHCALL_ROUTER_AUTH_FILE` or inline JSON `MESHCALL_ROUTER_AUTH`. Both `users` and `api_keys` are supported (pure `api_keys` config is valid; generate keys via `meshcall-router new-api-key ID`). Unauthenticated callers map to `anonymous`. Bind server registration accounts/keys/tokens with `instance_ids` so other credentials cannot impersonate an instance.
+- **Temporary tokens (`mesh.auth`)**: `issue_token(scopes, ttl_seconds, principal?)`, `renew_token(token_id, ttl_seconds)`, `revoke_token(token_id)`, `list_tokens()`, `whoami()` (ACL-free).
+  - `ttl_seconds`: `1`..`--token-max-ttl` (default `720h` / 30d; SDK default `900s`); capacity `--max-tokens` (default `4096`).
+  - Expiry refuses **new** connections only; live sockets stay up until closed or `revoke_token` (`4401` `token_revoked`). `renew_token` extends expiry with the same secret (`invalid_argument` / `token_expired` once expired or revoked).
+  - `principal` (`<= 512` UTF-8 bytes): Router strips caller `meshcall-token-*`, injects `meshcall-token-principal`, scopes unary dedup to `p:<principal>`, and exposes it on Router connections as `ctx.token_principal` (Py) / `ctx.tokenPrincipal` (TS) / `ctx.TokenPrincipal` (Go).
+- **Dynamic credential sources**: Pass a callable instead of a string (`token=`/`tunnel=` in Py & TS; `WithTokenSource`/`WithTunnelSource` in Go). Invoked before every connect/HTTP request; throwing/empty → retryable `unavailable` (`credential_source`); mismatched kind (e.g. plain `mtun_` with `e2e_key`) → immediate `CredentialSourceError`. On `401`/`4401`, clients re-query once and retry (except HTTP `client_stream`), and service instances keep reconnecting with backoff. *(Swift & JVM: static credentials only.)*
+
+### 2. Tunnels & End-to-End Encryption (Noise)
+
+| Mode | Credential / Handshake | Guarantees & Enforcement |
+| --- | --- | --- |
+| **Plain tunnel** | `mtun_…` (clear) | Scopes one caller to one instance (`1..128` services). Router injects `ctx.tunnel` (`id`, `principal`), implies `instance_id`, scopes dedup to `t:<tunnel_id>`. |
+| **E2E Server-Auth** | `mtun_e2e.…` + `Noise_NK_25519_AESGCM_SHA256` (`48 B`/`48 B`) | Issuer pins instance X25519 public key (`e2e_key`) out of band; Router cannot read payloads, metadata, trailers, or error details (never dedups sealed calls). `require_e2e` refuses plain tunnels. **Never take `e2e_key` from the Router.** |
+| **E2E Mutual Auth & Pairing** | `mtun_e2e.…` + `Noise_IK` / `Noise_IKpsk2` (`96 B`/`48 B`) | Client proves static key (`E2EIdentity(private_key, instance_id, pairing?)`). First-time `IKpsk2` uses out-of-band `pairing_id` (`1..128 B`) + 32-byte PSK, confirmed via `confirm` (`120s` timeout, counter `0`, plaintext `"{}"`); spend pairing in `authorize_e2e_peer` only when `peer.pairing_id` is set. `require_e2e_peer` rejects every non-`IK`/`IKpsk2` call (`e2e_peer_required`). Never downgrades to `NK` or plaintext. |
+
+| Role / Option | Python (`meshcall[e2e]`) | TypeScript (`meshcall` / `meshcall/web`) | Go (`meshcall-go`) | Swift / Kotlin (Client only) |
+| --- | --- | --- | --- | --- |
+| **Key / PSK gen** | `generate_e2e_key()`, `generate_e2e_psk()` | `generateE2EKey()`, `generateE2EPsk()` | `GenerateE2EKey()`, `GenerateE2EPSK()` | `E2EKeyPair.generate()` (Swift & Kotlin) |
+| **Instance mount** | `accept_tunnels=`, `on_tunnel_closed=`, `e2e_private_key=`, `require_e2e=`, `require_e2e_peer=`, `authorize_e2e_peer=`, `e2e_pairing_psk=` | `acceptTunnels`, `onTunnelClosed`, `e2ePrivateKey`, `requireE2E`, `requireE2EPeer`, `authorizeE2EPeer`, `e2ePairingPsk` | `WithAcceptTunnels`, `WithTunnelClosed`, `WithE2EPrivateKey`, `WithRequireE2E()`, `WithRequireE2EPeer()`, `WithAuthorizeE2EPeer`, `WithE2EPairingPSK` | N/A |
+| **Issuer open** | `mesh.tunnels.open(instance=..., scopes=..., principal=..., e2e_key=...)` | `mesh.tunnels.open({ instance, scopes, principal, e2eKey })` | `mesh.Tunnels().Open(ctx, OpenTunnelRequest{...})` | `mesh.tunnels.open(...)` (Swift & Kotlin) |
+| **Client Mesh** | `Mesh(r, tunnel=c, e2e_key=pub, e2e_identity=E2EIdentity(priv, id, E2EPairing(pid, psk)))` | `new Mesh(r, { tunnel, e2eKey, e2eIdentity })` | `NewMesh(r, WithTunnel(c), WithE2EKey(pub), WithE2EIdentity(E2EIdentity{...}))` | Swift: `Mesh(tunnel: grant, identity: ...)` · Kotlin: `MeshOptions(tunnel=c, e2eKey=pub, e2eIdentity=...)` |
+| **Handler ctx** | `ctx.tunnel` (`.sealed`), `ctx.e2e` (`.peer_key`, `.pairing_id`) | `ctx.tunnel` (`.sealed`), `ctx.e2e` (`.peerKey`, `.pairingId`) | `ctx.Tunnel` (`.Sealed`), `ctx.E2E` (`.PeerKey`, `.PairingID`) | N/A |
+
+- **E2E limits & recovery**: Replay window `1024`; max `16` active sessions and `16` pending pairings per tunnel; Router services (`Registry`/`AuthService`/`TunnelService`/`Endpoints`) are never sealed. `pairing_unknown` indicates an invalid/expired/spent `pairing_id` (distinct from `e2e_handshake_failed`). On `e2e_session_unknown`, the client drops only that socket, re-handshakes, and retries a unary call once.
+
+### 3. Reliability, Drain & Router Cluster Ops
+
+- **Server mount & drain**: Configure stable `instance_id` and `max_inflight` on `mount(...)` / `Mount(...)`. Draining leaves the Router pool first so zero calls fail: `mesh.run()` / `await mesh.serve()` drain on `SIGINT`/`SIGTERM`; manual drain uses `await mesh.drain()` (Py/TS) or `mesh.Drain(ctx)` / `srv.Server.Drain(ctx)` (Go — `RunningServer` has no `.Drain()` method).
+- **Built-in runtime defaults**:
+  - `RetryPolicy` (unary only, `retryable=true`, method `idempotent` or `idempotency_key` set): `3` attempts, `100ms → 2s`, `2x`, `±20%` jitter, `retry_codes = {unavailable, resource_exhausted}`.
+  - `ReconnectPolicy`: `100ms → 30s`, `2x`, `±20%` jitter, infinite attempts.
+  - Liveness & flow control: `ping_interval = 15s`, `ping_timeout = 10s`, Router `--idle-timeout = 45s`, `deadline_grace = max(1s, 10%)` (client) / `500ms` (Router), initial stream credit `16` (`128`/replenish `64` over HTTP).
+  - **HTTP client-interceptor caveat**: Client interceptors run on WebSocket only; HTTP transports in Python, TypeScript, and Go silently ignore them.
+- **Key `meshcall-router` flags** (every flag also maps to `MESHCALL_ROUTER_<FLAG>`):
+  - Core & limits: `--host` (`127.0.0.1`), `--port` (`0`), `--unix-socket`, `--pipe`, `--metrics-listen 127.0.0.1:9464`, `--max-frame-size` (`64 MiB` max), `--outbox-size` (`256 MiB`, `>= max-frame-size`), `--max-connections` (`10000`), `--max-anonymous-connections` (`1000`), `--max-calls-per-connection` (`1000`, `0` = unlimited), `--http-default-timeout` (`30s`), `--http-max-inflight` (`10000`), `--http-cors-origin`, `--shutdown-timeout` (`10s`), `--breaker-threshold` (`5`), `--breaker-cooldown` (`10s`), `--token-max-ttl` (`720h`), `--max-tokens` (`4096`).
+  - Multi-node cluster HA (`etcd`-backed; **tokens and tunnels persist in `etcd` across single-node restarts**): `--cluster-etcd`, `--cluster-listen`, `--cluster-advertise`, `--cluster-key-file` (or `MESHCALL_ROUTER_CLUSTER_KEY`, `>=16 B`), `--cluster-public-url`, `--cluster-name`, `--node-id`, `--cluster-lease-ttl` (`10s`), `--cluster-offline-grace` (`60s`), `--cluster-store-grace` (`5m`), `--cluster-tls-{cert,key,ca}`, `--cluster-etcd-{ca,cert,key}`.
+<!-- /mc:block -->
+
+<!-- mc:block id="skill.best-practices" lang-only="en" -->
+## Best Practices, Testing & Pitfalls
+
+### Contract Evolution & Project Layout
+
+- **Evolution**: One service per bounded capability (`chat.v1.Chat`). Bump the version (`chat.v2.Chat`) for breaking changes and run both concurrently; never edit a shipped method's parameters in place. Mark replaced methods `deprecated="new_method"`. Adding new methods is a zero-downtime rolling deploy (Router routes per method over the live union and retains the widest contract).
+- **Layout**:
+  ```text
+  my_app/
+  ├── src/my_app/service.py    # @service classes + models only (zero transport code)
+  ├── src/my_app/server.py     # Mesh(Router() | LocalRouter(...)).mount(...).run()
+  ├── generated/<svc>-client/  # checked-in generated client; regenerate & diff-check in CI
+  └── tests/test_service.py    # E2E tests against real LocalRouter(port=0)
+  ```
+
+### E2E Testing Recipe (`LocalRouter(port=0)`)
+
 ```python
-async with Mesh(Router("ws://127.0.0.1:8765"), token="...") as mesh:
-    services = await mesh.registry.list()  # each item has .name, .instances, .methods
-    chat = ChatClient(mesh)
-    reply = await chat.with_options(timeout=5.0, idempotency_key="k1").send("s1", "hello")
+async def test_chat_round_trip():
+    async with LocalRouter(port=0) as router:
+        server = Mesh(router).mount(Chat(), instance_id="chat-test")
+        async with server.serve():
+            async with Mesh(router) as client_mesh:
+                reply = await ChatClient(client_mesh).with_options(timeout=5.0).send("s1", "hi")
+                assert reply.text.endswith("hi")
 ```
 
-TypeScript:
-```typescript
-await using mesh = await Mesh.connect(new Router("ws://127.0.0.1:8765"), { token: "..." });
-const services = await mesh.registry.list(); // each item has .name, .instances, .methods
-const chat = new ChatClient(mesh);
-const reply = await chat.withOptions({ timeoutMs: 5000, idempotencyKey: "k1" }).send("s1", "hello");
-```
+- Assert on typed error subclasses (`InvalidArgumentError`, `UnavailableError`, `DeadlineExceededError`) and `error.details`, never on human message text.
+- **Python `isolate_handlers=True`**: By default `mesh.serve()` runs handlers on the calling event loop so they can share app async DB/HTTP pools. Pass `isolate_handlers=True` when handlers perform blocking synchronous work so frame I/O never stalls — do not access main-loop-bound async clients from isolated handlers.
 
-Go:
-```go
-mesh, err := meshcall.ConnectMesh(ctx, meshcall.NewRouter("ws://127.0.0.1:8765"), meshcall.WithToken("..."))
-defer mesh.Close()
-services, err := mesh.Registry().List(ctx) // each item has .Name, .Instances, .Methods
-chat := chatclient.NewChatClient(mesh)
-reply, err := chat.WithOptions(meshcall.CallOptions{Timeout: 5 * time.Second}).Send(ctx, "s1", "hello")
-```
+### Common Pitfalls Checklist
 
-## Best practices
-
-The shape of a good MeshCall project (`best-practice/` in the MeshCall repo
-is a complete example):
-
-```text
-my_app/
-├── src/my_app/service.py      # @service classes and their Pydantic models; no transport code
-├── src/my_app/server.py       # Mesh(Router() | LocalRouter(...)).mount(...).run(), config from env
-├── generated/<svc>-client/    # generated client package, checked in, regenerated on contract change
-└── tests/test_service.py      # LocalRouter(port=0) + Mesh(router), generated client against it
-```
-
-**Designing a service**
-
-- One service per bounded capability (`chat.v1.Chat`, `billing.v1.Invoices`);
-  methods are verbs on it. Bump the version segment (`chat.v2.Chat`) for an
-  incompatible change and run both until clients move; never edit a shipped
-  method's parameters in place. Mark replaced methods
-  `deprecated="new_method"` so clients see it at compile time. *Adding* a
-  method is a rolling deploy: the Router routes each method over the
-  instances that have it, so new and old instances coexist.
-- Keep the request flat: parameters are the request. Reach for a model-typed
-  parameter only for a reusable structure (`profile: Profile`); never wrap
-  everything in one `request` object.
-- Return a model, never a bare scalar or dict: `-> Message`, not `-> str`.
-  Response models are the contract other languages generate from.
-- Service instances hold process-local state and dependencies: construct
-  them yourself (`mesh.mount(Chat(store, llm))`) and guard shared
-  state with a lock; the server reuses one instance across concurrent calls.
-- Annotate honestly. `read_only` implies `idempotent`; generated clients
-  mark idempotent calls so `RetryPolicy` retries them on retryable
-  `unavailable` / `resource_exhausted`. `destructive` methods are never
-  retried without an idempotency key, and tooling asks before invoking them.
-  A method that creates a record is *not* idempotent unless it dedupes on
-  `ctx.idempotency_key`.
-- Errors: raise `MeshCallError("my_app.v1.quota_exceeded", "…", retryable=False,
-  details={"limit": 100})` for domain failures with a namespaced code;
-  use the standard codes (`invalid_argument` for semantic validation the
-  schema cannot express, `permission_denied`, `resource_exhausted`) when they
-  fit. Let unexpected exceptions propagate: they become a sanitised
-  `internal` and are logged with the traceback. Do not catch-and-wrap.
-- Streams: a server stream per *long or incremental* result (LLM tokens,
-  export rows, live event feeds); a client stream when the caller produces data
-  over time (uploads, telemetry). Yield as you go, do not buffer the whole
-  result. Credit-based flow control is automatic, so a slow consumer slows the
-  producer rather than exhausting memory. Streams are never retried: make
-  the caller able to restart from a known point.
-- Duplex (`@mutates(reason="…")`, handler takes `channel:
-  DuplexChannel[In, Out]`, returns `None`) only when output must interleave
-  with input that keeps arriving *in one call* (a voice or chat turn that
-  is answered while the user is still sending). It gives up retry,
-  deduplication, idempotency keys, `idempotent` / `read_only`, HTTP access
-  and rebalancing (one instance for the whole call). First try a server
-  stream plus unary calls (`subscribe` + `send`), or a client stream. If you
-  use it, read output concurrently with sending (a task per direction): a
-  side that only sends stalls once the other side's credit runs out.
-- Respect cancellation and deadlines: check `ctx.remaining()` before an
-  expensive step; in Python an `asyncio.CancelledError` means the caller
-  left, clean up and re-raise. TypeScript handlers get `ctx.signal`.
-- Log with the injected `logger` (it already carries service, method,
-  `call_id`); never `print`. For tracing, add the OpenTelemetry interceptors
-  on both sides (`meshcall.otel.client_interceptor()` /
-  `server_interceptor()` with `pip install "meshcall[otel]"`, `meshcall/otel`
-  in TypeScript): trace context
-  rides in call metadata across languages and the Router. Router metrics:
-  `--metrics-listen 127.0.0.1:9464`. Put request-scoped facts in trailers
-  (`ctx.set_trailer("cache", "hit")`) when callers should see them.
-
-**Calling a service**
-
-- Use the generated client, check it in, regenerate when the contract
-  changes (`uv run meshcall generate … --output generated/<svc>-client`); a
-  CI step that regenerates and diffs catches a drifted client at compile
-  time of the consumer.
-- Always pass a `timeout=`; streams also get `idle_timeout=`. The service,
-  the Router and the client enforce it independently, so a stuck instance
-  cannot hold a call forever.
-- Send an `idempotency_key=` (a UUID per logical operation) on every
-  mutating unary call you might retry; the Router dedupes concurrent and
-  recent duplicates, and `RetryPolicy` is then allowed to retry it.
-- Propagate tracing/auth through `metadata=` using a client interceptor
-  (set once, applies to every call) rather than adding parameters.
-- Catch typed errors: `except UnavailableError` / `instanceof
-  DeadlineExceededError`; check `error.retryable` before retrying anything
-  the built-in `RetryPolicy` did not cover.
-
-**Running it**
-
-- `mesh.run()` handles `SIGINT` / `SIGTERM` and drains in-flight calls automatically. When managing lifecycle manually (`async with mesh.serve():` in Python, `await using _ = await mesh.startServing()` or `await mesh.drain()` in TypeScript, `mesh.Drain(ctx)` in Go), draining removes the instance from the Router pool first so a rolling deploy fails nothing.
-- Give every instance a stable, meaningful `instance_id` (`Mesh(router, instance_id="chat-host-1")`);
-  `router inspect`, error `details.instance_id` and `ctx.instance_id`
-  show it. Targeted calls skip balancing and the breaker, so a stuck node
-  stays reachable for diagnosis but also stays blamed by its callers.
-- Set `max_inflight` on `Mesh(router, max_inflight=...)` for instances with a real capacity limit (GPU, DB pool)
-  so the Router routes around full instances instead of queueing on them.
-- Point services and clients at **all** Routers (`Router([uri1, uri2])`); no
-  Router-side coordination is needed.
-- Keep `MESHCALL_STRICT=1` in CI so missing descriptions and unannotated
-  mutating methods fail the build, not a review.
-
-**Testing**
-
-- Start a real `LocalRouter(port=0)` (`async with LocalRouter(port=0) as router:`), mount the service on `Mesh(router)` (`mesh.mount(svc)` and `async with mesh.serve():`), and call it through the generated client (`ChatClient(mesh)`): this exercises routing, validation, streaming and error mapping end to end.
-- Assert on error *classes* and `details`, not message text.
-
-## Operate
-
-- Router binary: it ships inside the SDK packages (platform wheel / npm
-  platform package), so nothing to install; `meshcall-router --port 8765`
-  runs it. `uv run meshcall router install` only matters on a platform
-  without a bundled binary.
-- Agent skill installation: `meshcall init [--agent universal|claude|cursor|copilot|windsurf|all] [--force]`
-  writes `.agents/skills/meshcall/SKILL.md` and `AGENTS.md` by default, or
-  the agent-specific skill/rule files (`CLAUDE.md`, `.cursor/rules/meshcall.mdc`,
-  `.github/copilot-instructions.md`, `.windsurf/rules/meshcall.md`) when
-  `--agent` is specified.
-- Rolling restart: draining a `Mesh` (`mesh.run()` on `SIGTERM`, or `await mesh.drain()`)
-  leaves the pool first, so no request fails. Restarting a Router: send it
-  SIGTERM; it refuses new calls with retryable `unavailable` /
-  `router_draining`, closes idle connections with 1001 so peers move to
-  another Router, and gives calls in flight `--shutdown-timeout` (default
-  10 s) before ending them with `unavailable` / `router_shutdown`.
-- `--max-calls-per-connection` (default 1000, `0` unlimited) bounds one
-  connection's calls in flight; beyond it a call gets retryable
-  `resource_exhausted` / `overloaded`.
-- Several Routers: give services and clients `Router([uri1, uri2])`; no
-  coordination is needed because the Router keeps no state peers cannot rebuild.
-- Tunnels (one instance for one caller, e.g. a person's browser to their dev
-  container): the instance opts in at mount (`accept_tunnels=True` or a
-  `(TunnelOffer) -> bool` hook, `on_tunnel_closed=`; TS `acceptTunnels` /
-  `onTunnelClosed`; Go `WithAcceptTunnels` / `WithTunnelClosed`) and reads
-  the caller from `ctx.tunnel` (id, principal), never from metadata; an
-  issuer account or API key calls `mesh.tunnels.open(instance=…, scopes=…,
-  principal=…)` and hands the `mtun_…` credential to the client, which
-  connects with `Mesh(router, tunnel=cred)`. Targeted clients are
-  constructed with the tunnel's instance id. Bind registration credentials with
-  `instance_ids` so nothing can impersonate the instance. When the Router
-  must not read the traffic, seal it end to end: give the instance a key
-  pair once (`generate_e2e_key()` / `generateE2EKey()` /
-  `meshcall.GenerateE2EKey()`; serve with `e2e_private_key=` /
-  `{ e2ePrivateKey }` / `WithE2EPrivateKey`), have the issuer pin its public
-  key in `tunnels.open(..., e2e_key=…)` and hand it to the client with the
-  credential (`Mesh(router, tunnel=cred, e2e_key=pub)`, `{ tunnel, e2eKey }`,
-  `WithE2EKey`). Never take the key from the Router. E2E credentials start
-  with `mtun_e2e.` and need the key (a Mesh refuses one without it); add
-  `require_e2e=True` (`requireE2E` / `WithRequireE2E()`) at mount so plain
-  tunnels to those services are refused. Python needs `meshcall[e2e]`;
-  `ctx.tunnel.sealed` tells the service. When the instance itself must decide
-  who connects (a device serving only clients its owner paired), give each
-  client its own key: `Mesh(..., e2e_identity=E2EIdentity(private_key,
-  instance_id, pairing=E2EPairing(id, psk)))` (`{ e2eIdentity }` /
-  `WithE2EIdentity`); the device shows the pairing id and a one-time PSK
-  (`generate_e2e_psk()`) out of band, never through the Router. Mount with
-  `authorize_e2e_peer=` (accept known keys; spend the pairing only when
-  `peer.pairing_id` is set), `e2e_pairing_psk=` and `require_e2e_peer=True`
-  (`requireE2EPeer` / `WithRequireE2EPeer()`), which refuses every call
-  outside an authenticated session, tunnelled or not
-  (`permission_denied` / `e2e_peer_required`); handlers read `ctx.e2e.peer_key`.
-- Configure the Router with flags or `MESHCALL_ROUTER_<FLAG>` variables
-  (`MESHCALL_ROUTER_PORT`, `MESHCALL_ROUTER_IDLE_TIMEOUT`, …); put accounts in
-  `MESHCALL_ROUTER_AUTH` (the auth JSON itself) or `MESHCALL_ROUTER_AUTH_FILE`.
-  Callers without credentials are the `anonymous` user (grant it `call`
-  rules in the auth file for public methods); give machine callers API keys
-  (`meshcall-router new-api-key ID`, sent as `Authorization: Bearer mk_…`).
-  `--max-connections` (default 10000) caps WebSocket connections (HTTP calls
-  are not counted); over it new connections get a retryable `503`.
-  One payload or stream item must fit in a frame: `--max-frame-size`
-  (default and maximum 64 MiB); send larger data as a stream.
-  `--outbox-size` (default 256 MiB, at least the frame size) is how much a
-  peer that stops reading may be owed before the Router disconnects it.
-  For multi-node edge clusters backed by etcd, configure `--cluster-etcd`,
-  `--cluster-listen`, and `--cluster-key-file` (or `MESHCALL_ROUTER_CLUSTER_KEY`).
+- **Never put server options on Python `Mesh(...)` or `mesh.serve(...)`**: `instance_id`, `max_inflight`, `strict`, `interceptors` (server), and tunnel/E2E hooks belong on `mesh.mount(...)`.
+- **Never pass `.ts` or `.go` paths to `meshcall generate`**: export `.meshcall.json` first (`writeContract` / `WriteContract`); only `.json` and Python `module:Class` are valid sources.
+- **Go `ServiceMeta` & `Mount`**: use struct tag `name:"svc.v1.Name"` (not `service:`), reflected methods with `@readonly`/`@idempotent`/`@destructive` (not `MethodMeta`), and chain `mesh.Mount(...)` without assigning an `error`.
+- **Sticky key prefix asymmetry**: Python requires `Balance.sticky("request.<field>")`; Go `Sticky("<field>")` auto-prefixes `"request."`.
+- **Duplex deadlock & cost**: Duplex disables retries, dedup, `idempotency_key`, `idempotent`/`read_only`, HTTP access, and rebalancing. Prefer `server_stream` + unary calls; if using duplex, read output concurrently with sending or credit stalls both ends.
+- **Deadlines, idempotency & observability**: Always pass `timeout` (plus `idle_timeout` on streams) and `idempotency_key` on retriable mutating unary calls; check `ctx.remaining()` / `ctx.signal` / `ctx.Done()`; log via injected `logger` (never `print`); attach OTel via `meshcall[otel]` / `meshcall/otel` and trailers via `ctx.set_trailer(...)`.
+- **Run `MESHCALL_STRICT=1` in CI**: catch missing descriptions and unannotated mutating methods before code review.
+<!-- /mc:block -->

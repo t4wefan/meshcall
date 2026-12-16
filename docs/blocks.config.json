@@ -3,16 +3,23 @@
   "tagPrefix": "mc:block",
   "locales": {
     "en": [
+      "README.md",
+      "CONTRIBUTING.md",
       "docs/protocol.md",
       "docs/router.md",
       "docs/architecture.md",
-      "docs/client-runtimes.md"
+      "docs/client-runtimes.md",
+      "docs/guide.md",
+      "skills/meshcall/SKILL.md"
     ],
     "zh-CN": [
+      "README.zh-CN.md",
+      "CONTRIBUTING.zh-CN.md",
       "docs/zh-CN/protocol.md",
       "docs/zh-CN/router.md",
       "docs/zh-CN/architecture.md",
-      "docs/zh-CN/client-runtimes.md"
+      "docs/zh-CN/client-runtimes.md",
+      "docs/zh-CN/guide.md"
     ]
   },
   "exactMirrors": [
@@ -519,6 +526,197 @@
         ".github/workflows/ci.yml",
         "AGENTS.md"
       ]
+    },
+    "readme.hero": {
+      "kind": "derived",
+      "audience": ["developer", "ai"],
+      "derivedFrom": ["arch.layers-diagram"]
+    },
+    "readme.runtime-matrix": {
+      "kind": "derived",
+      "audience": ["developer", "ai"],
+      "derivedFrom": ["arch.four-layer-api"]
+    },
+    "readme.install-ai": {
+      "kind": "derived",
+      "audience": ["developer", "ai"],
+      "derivedFrom": ["router.cli-flags-ref"],
+      "sources": [
+        "meshcall-py/pyproject.toml",
+        "meshcall-ts/package.json",
+        "meshcall-go/go.mod",
+        "meshcall-swift/Package.swift",
+        "meshcall-jvm/meshcall/build.gradle.kts"
+      ]
+    },
+    "readme.quickstart": {
+      "kind": "derived",
+      "audience": ["developer"],
+      "derivedFrom": ["guide.mesh-lifecycle", "guide.codegen-clients-web"]
+    },
+    "readme.streaming-crosslang": {
+      "kind": "derived",
+      "audience": ["developer"],
+      "derivedFrom": ["guide.call-shapes", "guide.codegen-clients-web"]
+    },
+    "readme.cli-http-web": {
+      "kind": "derived",
+      "audience": ["developer", "ai"],
+      "derivedFrom": ["proto.http", "router.http-gateway", "router.cli-flags-ref"]
+    },
+    "readme.production-index": {
+      "kind": "derived",
+      "audience": ["developer"],
+      "derivedFrom": ["guide.reliability-ha", "guide.auth-tokens-tunnels-e2e"]
+    },
+    "readme.examples-docs": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "sources": [
+        "demo/",
+        "best-practice/"
+      ]
+    },
+    "contrib.layout-toolchains": {
+      "kind": "ssot",
+      "audience": ["contributor"],
+      "sources": [
+        "meshcall-router/go.mod",
+        "meshcall-go/go.mod",
+        "meshcall-py/pyproject.toml",
+        "meshcall-ts/package.json",
+        "meshcall-swift/Package.swift",
+        "meshcall-jvm/meshcall/build.gradle.kts"
+      ]
+    },
+    "contrib.protocol-first": {
+      "kind": "ssot",
+      "audience": ["contributor"],
+      "sources": [
+        "AGENTS.md",
+        "docs/client-runtimes.md"
+      ]
+    },
+    "contrib.verification": {
+      "kind": "ssot",
+      "audience": ["contributor"],
+      "sources": [
+        "scripts/check.sh",
+        "Makefile",
+        "scripts/docs-blocks.mjs"
+      ]
+    },
+    "contrib.branch-commit-codegen": {
+      "kind": "ssot",
+      "audience": ["contributor"],
+      "sources": [
+        "AGENTS.md",
+        "scripts/regenerate.sh"
+      ]
+    },
+    "contrib.release-checklist": {
+      "kind": "ssot",
+      "audience": ["contributor"],
+      "sources": [
+        "scripts/release/",
+        ".github/workflows/release.yml",
+        "meshcall-router/internal/codegen/packages.go"
+      ]
+    },
+    "guide.four-layer-toc": {
+      "kind": "derived",
+      "audience": ["developer", "ai"],
+      "derivedFrom": ["arch.four-layer-api"]
+    },
+    "guide.mesh-lifecycle": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["arch.four-layer-api", "arch.execution-loops"],
+      "sources": [
+        "meshcall-py/src/meshcall/router.py",
+        "meshcall-ts/src/router.ts",
+        "meshcall-go/router.go"
+      ]
+    },
+    "guide.contracts-strict-di": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["arch.di-and-binding", "arch.contract-warnings", "proto.validation"]
+    },
+    "guide.call-shapes": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["proto.calls", "proto.streaming", "proto.duplex"]
+    },
+    "guide.codegen-clients-web": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["proto.http", "router.cli-flags-ref", "arch.execution-loops"]
+    },
+    "guide.cli-workflow": {
+      "kind": "derived",
+      "audience": ["developer", "ai"],
+      "derivedFrom": ["router.cli-flags-ref"]
+    },
+    "guide.routing-targeted": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["proto.capacity", "proto.targeted", "router.balancing-targeting"]
+    },
+    "guide.reliability-ha": {
+      "kind": "ssot",
+      "audience": ["developer", "operator"],
+      "derivedFrom": ["proto.timeouts", "proto.idempotency", "proto.draining", "proto.discovery", "router.resilience-limits", "router.cluster-ha"]
+    },
+    "guide.auth-tokens-tunnels-e2e": {
+      "kind": "ssot",
+      "audience": ["developer", "operator"],
+      "derivedFrom": ["proto.tunnels", "proto.e2e", "proto.e2e-auth", "proto.tokens", "proto.credentials", "router.auth-acl", "router.builtin-services"]
+    },
+    "guide.interceptors-otel-errors": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["arch.interceptors-otel", "proto.errors"]
+    },
+    "guide.ai-init": {
+      "kind": "derived",
+      "audience": ["developer", "ai"],
+      "derivedFrom": ["router.cli-flags-ref"]
+    },
+    "skill.architecture-map": {
+      "kind": "derived",
+      "audience": ["ai"],
+      "derivedFrom": ["arch.four-layer-api", "proto.discovery"]
+    },
+    "skill.cli-http-web": {
+      "kind": "derived",
+      "audience": ["ai"],
+      "derivedFrom": ["router.cli-flags-ref", "proto.http", "router.http-gateway"]
+    },
+    "skill.errors": {
+      "kind": "derived",
+      "audience": ["ai"],
+      "derivedFrom": ["proto.errors"]
+    },
+    "skill.authoring-recipes": {
+      "kind": "derived",
+      "audience": ["ai"],
+      "derivedFrom": ["guide.contracts-strict-di", "guide.call-shapes", "proto.validation"]
+    },
+    "skill.codegen-clients": {
+      "kind": "derived",
+      "audience": ["ai"],
+      "derivedFrom": ["guide.codegen-clients-web", "guide.routing-targeted"]
+    },
+    "skill.security-ops": {
+      "kind": "derived",
+      "audience": ["ai"],
+      "derivedFrom": ["proto.tokens", "proto.credentials", "proto.tunnels", "proto.e2e", "proto.e2e-auth", "router.cluster-ha", "router.cli-flags-ref"]
+    },
+    "skill.best-practices": {
+      "kind": "derived",
+      "audience": ["ai"],
+      "derivedFrom": ["guide.mesh-lifecycle", "arch.execution-loops", "arch.interceptors-otel"]
     }
   }
 }

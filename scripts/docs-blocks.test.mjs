@@ -178,3 +178,34 @@ test("extractTechnicalSymbols ignores fenced code blocks and captures flags/erro
   assert.ok(syms.has("4401"));
   assert.equal(syms.has("--ignored-in-fence"), false);
 });
+
+test("allows leading YAML frontmatter before first block and ignores inline-code links", () => {
+  const repo = makeTempRepo({
+    "docs/blocks.config.json": JSON.stringify({
+      version: 1,
+      locales: {
+        en: ["skills/SKILL.md"],
+        "zh-CN": [],
+      },
+    }),
+    "skills/SKILL.md": [
+      "---",
+      "name: demo",
+      "description: test",
+      "---",
+      "",
+      '<!-- mc:block id="skill.intro" lang-only="en" -->',
+      "# Skill",
+      "Use `Meta[T](\"x-user\")` cleanly.",
+      "<!-- /mc:block -->",
+      "",
+    ].join("\n"),
+  });
+
+  runLock(repo);
+  const res = runCheck(repo, { strictSymbols: true });
+  assert.equal(res.ok, true, res.errors.join("\n"));
+  assert.equal(res.totalBlocks, 1);
+
+  fs.rmSync(repo, { recursive: true, force: true });
+});
