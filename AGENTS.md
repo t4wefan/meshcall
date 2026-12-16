@@ -90,8 +90,8 @@ change a generator, update the expected files in the same commit, then
 ## Verify
 
 ```bash
-scripts/check.sh          # everything CI runs: router build, Go, Python, TS, demos, drift
-scripts/check.sh py demos # some parts: go | py | ts | demos | drift | conformance
+scripts/check.sh          # everything CI runs: router build, Go, Python, TS, demos, drift, docs
+scripts/check.sh py demos # some parts: go | py | ts | swift | jvm | demos | drift | docs | conformance
 scripts/regenerate.sh     # rewrite all checked-in generated clients (or name targets)
 ```
 
@@ -170,6 +170,23 @@ Tests: `meshcall-py/tests/test_*.py` (one topic per file; `test_timing.py`,
   codes go into the table in `docs/protocol.md`.
 - Loguru-style `{}` placeholders in Python logging need `# noqa: PLE1205`.
 - Keep comments to the *why*; the code says the what.
+
+## Documentation & block proofreading
+
+All developer- and AI-facing docs are bilingual (`en` + `zh-CN`, except
+`skills/meshcall/SKILL.md` which is embedded into the Go CLI) and partitioned
+into globally indexed `<!-- mc:block id="..." -->` blocks tracked by
+`docs/blocks.config.json` and `docs/blocks.lock.json`. Follow
+`.agents/skills/dev-tech-writing/SKILL.md` (and its glossary) when writing or
+proofreading docs:
+
+- Find impacted blocks after code changes:
+  `node scripts/docs-blocks.mjs affected origin/main`
+- Review stale blocks side-by-side (with upstream SSOT context):
+  `node scripts/docs-blocks.mjs review --stale --with-upstream`
+- Lock proofread blocks and verify:
+  `node scripts/docs-blocks.mjs lock [block-id ...]` and
+  `scripts/check.sh docs` (also run by CI in the `drift` job).
 
 ## Roadmap
 

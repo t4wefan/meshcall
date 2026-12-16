@@ -229,6 +229,8 @@ jobs:
           node-version: 22
       - name: Generated clients match their generators
         run: scripts/regenerate.sh --check
+      - name: Documentation blocks, bilingual parity, anchors and mirrors
+        run: scripts/check.sh docs
 
   conformance:
     needs: router

@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "tagPrefix": "mc:block",
+  "locales": {
+    "en": [],
+    "zh-CN": []
+  },
+  "exactMirrors": [
+    {
+      "source": "skills/meshcall/SKILL.md",
+      "mirror": "meshcall-router/internal/skill/SKILL.md"
+    }
+  ],
+  "blocks": {}
+}

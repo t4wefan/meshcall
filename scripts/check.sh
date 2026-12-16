@@ -2,7 +2,7 @@
 # The one command that verifies the whole repository. CI runs the same steps.
 #
 #   scripts/check.sh                  everything
-#   scripts/check.sh py demos drift   some parts: go | py | ts | swift | jvm | demos | drift | conformance
+#   scripts/check.sh py demos drift   some parts: go | py | ts | swift | jvm | demos | drift | docs | conformance
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export MESHCALL_ROUTER_BINARY="$PWD/meshcall-router/bin/meshcall-router"
@@ -97,6 +97,11 @@ drift() {
   step "generated clients match their generators"
   scripts/regenerate.sh --check
 }
+docs_checks() {
+  step "documentation blocks, bilingual parity, anchors, mirrors, and tool tests"
+  node --test scripts/docs-blocks.test.mjs
+  node scripts/docs-blocks.mjs check --strict-symbols
+}
 conformance() {
   step "protocol conformance (Python, TypeScript and Go fixtures)"
   (cd meshcall-router && go build -o bin/meshcall-conformance ./cmd/meshcall-conformance)
@@ -119,10 +124,14 @@ conformance() {
 }
 
 parts=${*:-all}
-router
+need_router=0
+for part in $parts; do
+  if [ "$part" != "docs" ]; then need_router=1; break; fi
+done
+if [ "$need_router" = 1 ]; then router; fi
 for part in $parts; do
   case $part in
-    all)   go_checks; py_checks; ts_checks; swift_checks; jvm_checks; demos; drift; conformance ;;
+    all)   go_checks; py_checks; ts_checks; swift_checks; jvm_checks; demos; drift; docs_checks; conformance ;;
     go)    go_checks ;;
     py)    py_checks ;;
     ts)    ts_checks ;;
@@ -130,8 +139,9 @@ for part in $parts; do
     jvm)   jvm_checks ;;
     demos) demos ;;
     drift) drift ;;
+    docs)  docs_checks ;;
     conformance) conformance ;;
-    *) echo "usage: scripts/check.sh [go|py|ts|swift|jvm|demos|drift|conformance]..." >&2; exit 2 ;;
+    *) echo "usage: scripts/check.sh [go|py|ts|swift|jvm|demos|drift|docs|conformance]..." >&2; exit 2 ;;
   esac
 done
 printf '\nall checks passed\n'
