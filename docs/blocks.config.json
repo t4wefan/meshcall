@@ -2,8 +2,14 @@
   "version": 1,
   "tagPrefix": "mc:block",
   "locales": {
-    "en": [],
-    "zh-CN": []
+    "en": [
+      "docs/protocol.md",
+      "docs/router.md"
+    ],
+    "zh-CN": [
+      "docs/zh-CN/protocol.md",
+      "docs/zh-CN/router.md"
+    ]
   },
   "exactMirrors": [
     {
@@ -11,5 +17,334 @@
       "mirror": "meshcall-router/internal/skill/SKILL.md"
     }
   ],
-  "blocks": {}
+  "blocks": {
+    "proto.transport": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/router.go",
+        "meshcall-router/internal/router/httpapi.go",
+        "meshcall-router/internal/localsock/"
+      ]
+    },
+    "proto.handshake": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/router.go",
+        "meshcall-router/internal/router/auth.go",
+        "meshcall-router/internal/router/cluster.go"
+      ]
+    },
+    "proto.frames": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/protocol.go",
+        "meshcall-router/internal/router/queue.go",
+        "meshcall-router/internal/router/router.go",
+        "meshcall-py/src/meshcall/protocol.py",
+        "meshcall-ts/src/protocol.ts",
+        "meshcall-go/frame.go",
+        "meshcall-jvm/meshcall/src/main/kotlin/io/github/t4wefan/meshcall/Transport.kt"
+      ]
+    },
+    "proto.metadata": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/tunnel.go",
+        "meshcall-py/src/meshcall/di.py",
+        "meshcall-ts/src/di.ts",
+        "meshcall-ts/src/policy.ts",
+        "meshcall-go/di.go"
+      ]
+    },
+    "proto.naming": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/router.go",
+        "meshcall-router/internal/router/management.go"
+      ]
+    },
+    "proto.capacity": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/balance.go",
+        "meshcall-router/internal/router/breaker.go",
+        "meshcall-router/internal/router/router.go"
+      ]
+    },
+    "proto.draining": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/router.go",
+        "meshcall-router/internal/router/httpapi.go"
+      ]
+    },
+    "proto.calls": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/router.go",
+        "meshcall-router/conformance/scenarios.go"
+      ]
+    },
+    "proto.targeted": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/balance.go",
+        "meshcall-router/internal/router/auth.go"
+      ]
+    },
+    "proto.tunnels": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/tunnel.go",
+        "meshcall-router/internal/router/cluster_tunnel.go"
+      ]
+    },
+    "proto.e2e": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-py/src/meshcall/e2e.py",
+        "meshcall-ts/src/e2e.ts",
+        "meshcall-go/e2e.go",
+        "meshcall-swift/Sources/MeshCall/E2E.swift",
+        "meshcall-jvm/meshcall/src/main/kotlin/io/github/t4wefan/meshcall/E2E.kt",
+        "meshcall-router/internal/router/tunnel.go"
+      ]
+    },
+    "proto.e2e-auth": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-py/src/meshcall/tunnel.py",
+        "meshcall-ts/src/tunnel.ts",
+        "meshcall-ts/src/e2e.ts",
+        "meshcall-go/tunnel.go",
+        "meshcall-router/conformance/e2e_peers.go"
+      ]
+    },
+    "proto.tokens": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/management.go",
+        "meshcall-router/internal/router/auth.go",
+        "meshcall-router/internal/router/cluster_auth.go"
+      ]
+    },
+    "proto.credentials": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-py/src/meshcall/credentials.py",
+        "meshcall-ts/src/credentials.ts",
+        "meshcall-go/credentials.go"
+      ]
+    },
+    "proto.discovery": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/cluster_endpoints.go",
+        "meshcall-go/endpoints.go",
+        "meshcall-ts/src/endpoints.ts",
+        "meshcall-py/src/meshcall/transport.py",
+        "meshcall-swift/Sources/MeshCall/Endpoints.swift",
+        "meshcall-jvm/meshcall/src/main/kotlin/io/github/t4wefan/meshcall/Endpoints.kt"
+      ]
+    },
+    "proto.timeouts": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/deadline.go",
+        "meshcall-ts/src/policy.ts",
+        "meshcall-py/src/meshcall/server.py"
+      ]
+    },
+    "proto.idempotency": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/dedup.go",
+        "meshcall-router/internal/router/router.go",
+        "meshcall-ts/src/policy.ts"
+      ]
+    },
+    "proto.streaming": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/router.go",
+        "meshcall-ts/src/flow.ts",
+        "meshcall-py/src/meshcall/flow.py"
+      ]
+    },
+    "proto.duplex": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/router.go",
+        "meshcall-router/internal/router/httpapi.go"
+      ]
+    },
+    "proto.liveness": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/router.go",
+        "meshcall-ts/src/liveness.ts",
+        "meshcall-py/src/meshcall/transport.py",
+        "meshcall-go/transport.go"
+      ]
+    },
+    "proto.errors": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/protocol.go",
+        "meshcall-router/internal/router/router.go",
+        "meshcall-py/src/meshcall/errors.py",
+        "meshcall-py/src/meshcall/transport.py",
+        "meshcall-ts/src/errors.ts",
+        "meshcall-go/errors.go",
+        "meshcall-swift/Sources/MeshCall/Errors.swift",
+        "meshcall-jvm/meshcall/src/main/kotlin/io/github/t4wefan/meshcall/Errors.kt"
+      ]
+    },
+    "proto.validation": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-ts/src/validation.ts",
+        "meshcall-py/src/meshcall/errors.py",
+        "meshcall-py/src/meshcall/server.py",
+        "meshcall-go/schema.go"
+      ]
+    },
+    "proto.http": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/httpapi.go",
+        "meshcall-router/internal/router/openapi.go",
+        "meshcall-ts/src/web.ts",
+        "meshcall-ts/src/web-server.ts"
+      ]
+    },
+    "proto.cluster-link": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/cluster.go",
+        "meshcall-router/internal/router/cluster_link.go"
+      ]
+    },
+    "router.overview": {
+      "kind": "ssot",
+      "audience": ["developer", "operator", "ai"],
+      "sources": [
+        "meshcall-router/cmd/meshcall-router/main.go",
+        "meshcall-py/src/meshcall/router.py",
+        "meshcall-ts/src/router.ts",
+        "meshcall-go/router.go"
+      ]
+    },
+    "router.registration-routing": {
+      "kind": "ssot",
+      "audience": ["developer", "operator", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/router.go"
+      ]
+    },
+    "router.balancing-targeting": {
+      "kind": "ssot",
+      "audience": ["developer", "operator", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/balance.go"
+      ]
+    },
+    "router.resilience-limits": {
+      "kind": "ssot",
+      "audience": ["developer", "operator", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/router.go",
+        "meshcall-router/internal/router/breaker.go",
+        "meshcall-router/internal/router/dedup.go",
+        "meshcall-router/internal/router/deadline.go",
+        "meshcall-router/internal/router/queue.go"
+      ]
+    },
+    "router.cluster-ha": {
+      "kind": "ssot",
+      "audience": ["developer", "operator", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/cluster.go",
+        "meshcall-router/internal/router/cluster_link.go",
+        "meshcall-router/internal/router/cluster_auth.go",
+        "meshcall-router/internal/router/cluster_tunnel.go",
+        "meshcall-router/internal/router/cluster_endpoints.go",
+        "meshcall-router/internal/router/cluster_etcd.go"
+      ]
+    },
+    "router.auth-acl": {
+      "kind": "ssot",
+      "audience": ["developer", "operator", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/auth.go",
+        "meshcall-router/internal/router/router.go",
+        "meshcall-router/internal/router/tunnel.go"
+      ]
+    },
+    "router.http-gateway": {
+      "kind": "ssot",
+      "audience": ["developer", "operator", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/httpapi.go",
+        "meshcall-router/internal/router/openapi.go"
+      ]
+    },
+    "router.builtin-services": {
+      "kind": "ssot",
+      "audience": ["developer", "operator", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/management.go",
+        "meshcall-router/internal/router/tunnel.go",
+        "meshcall-router/internal/router/cluster_endpoints.go"
+      ]
+    },
+    "router.metrics": {
+      "kind": "ssot",
+      "audience": ["developer", "operator", "ai"],
+      "sources": [
+        "meshcall-router/internal/router/metrics.go"
+      ]
+    },
+    "router.cli-flags-ref": {
+      "kind": "ssot",
+      "audience": ["developer", "operator", "ai"],
+      "sources": [
+        "meshcall-router/cmd/meshcall-router/main.go",
+        "meshcall-router/cmd/meshcall/main.go",
+        "meshcall-router/internal/cli/"
+      ]
+    },
+    "router.connect-verify": {
+      "kind": "ssot",
+      "audience": ["developer", "operator"],
+      "sources": [
+        "scripts/check.sh",
+        "meshcall-py/tests/test_multilang_interop.py"
+      ]
+    }
+  }
 }
