@@ -683,5 +683,5 @@ MESHCALL_RUN_INTEROP=1 uv run --directory meshcall-py \
   pytest -q tests/test_multilang_interop.py
 ```
 
-The interop suite verifies unary, server-stream, and client-stream generated clients across Python, TypeScript, and Go, TCP and local transports, stream pinning, disconnect cleanup, launchers, cross-language token issuance, and cluster/tunnel flows. See [architecture: Conformance suite](architecture.md#conformance-suite) for the full conformance matrix.
+The interop suite verifies unary, server-stream, and client-stream generated clients across Python, TypeScript, and Go, TCP and local transports, stream pinning, disconnect cleanup, launchers, cross-language token issuance, and cluster/tunnel flows. See [architecture: Conformance suite](architecture.md#conformance-suite-and-cross-language-interop) for the full conformance matrix.
 <!-- /mc:block -->

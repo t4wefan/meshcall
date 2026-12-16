@@ -480,7 +480,7 @@ export function checkLinksAndHygiene(repoRoot, config) {
       continue;
     }
     const raw = fs.readFileSync(absPath, "utf8");
-    const cleaned = stripCodeFences(raw);
+    const cleaned = stripCodeFences(raw).replace(/`[^`\n]+`/g, "");
     const dir = path.dirname(absPath);
 
     if (cleaned.includes("file:///")) {

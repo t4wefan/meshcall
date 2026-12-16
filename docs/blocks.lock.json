@@ -1,6 +1,314 @@
 {
   "version": 1,
   "blocks": {
+    "arch.conformance": {
+      "en": {
+        "sha256": "11b5bb8537eafaff",
+        "parts": [
+          {
+            "file": "docs/architecture.md",
+            "line": 300,
+            "sha256": "11b5bb8537eafaff"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "a378553e088f31b0",
+        "parts": [
+          {
+            "file": "docs/zh-CN/architecture.md",
+            "line": 300,
+            "sha256": "a378553e088f31b0"
+          }
+        ]
+      }
+    },
+    "arch.contract-warnings": {
+      "en": {
+        "sha256": "6aab6907dfcaca8f",
+        "parts": [
+          {
+            "file": "docs/architecture.md",
+            "line": 245,
+            "sha256": "6aab6907dfcaca8f"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "ac665fd67cedffda",
+        "parts": [
+          {
+            "file": "docs/zh-CN/architecture.md",
+            "line": 245,
+            "sha256": "ac665fd67cedffda"
+          }
+        ]
+      }
+    },
+    "arch.di-and-binding": {
+      "en": {
+        "sha256": "61fa1bfdbb122d64",
+        "parts": [
+          {
+            "file": "docs/architecture.md",
+            "line": 98,
+            "sha256": "61fa1bfdbb122d64"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "95ec4cbea399b5a0",
+        "parts": [
+          {
+            "file": "docs/zh-CN/architecture.md",
+            "line": 98,
+            "sha256": "95ec4cbea399b5a0"
+          }
+        ]
+      }
+    },
+    "arch.execution-loops": {
+      "en": {
+        "sha256": "a551b80a7fac6845",
+        "parts": [
+          {
+            "file": "docs/architecture.md",
+            "line": 131,
+            "sha256": "a551b80a7fac6845"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "758c614f7ce53d38",
+        "parts": [
+          {
+            "file": "docs/zh-CN/architecture.md",
+            "line": 131,
+            "sha256": "758c614f7ce53d38"
+          }
+        ]
+      }
+    },
+    "arch.failure-security-boundaries": {
+      "en": {
+        "sha256": "7cb91e1a16bd2d9f",
+        "parts": [
+          {
+            "file": "docs/architecture.md",
+            "line": 197,
+            "sha256": "7cb91e1a16bd2d9f"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "943665748c7d7935",
+        "parts": [
+          {
+            "file": "docs/zh-CN/architecture.md",
+            "line": 197,
+            "sha256": "943665748c7d7935"
+          }
+        ]
+      }
+    },
+    "arch.flow-and-ownership": {
+      "en": {
+        "sha256": "1219bdbcff673a46",
+        "parts": [
+          {
+            "file": "docs/architecture.md",
+            "line": 162,
+            "sha256": "1219bdbcff673a46"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "502e2bad099ae5a1",
+        "parts": [
+          {
+            "file": "docs/zh-CN/architecture.md",
+            "line": 162,
+            "sha256": "502e2bad099ae5a1"
+          }
+        ]
+      }
+    },
+    "arch.four-layer-api": {
+      "en": {
+        "sha256": "217b3a5afa834cbe",
+        "parts": [
+          {
+            "file": "docs/architecture.md",
+            "line": 42,
+            "sha256": "217b3a5afa834cbe"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "35b457e1fce27463",
+        "parts": [
+          {
+            "file": "docs/zh-CN/architecture.md",
+            "line": 42,
+            "sha256": "35b457e1fce27463"
+          }
+        ]
+      }
+    },
+    "arch.interceptors-otel": {
+      "en": {
+        "sha256": "25bc9055b61250ed",
+        "parts": [
+          {
+            "file": "docs/architecture.md",
+            "line": 271,
+            "sha256": "25bc9055b61250ed"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "e71b366c105bca99",
+        "parts": [
+          {
+            "file": "docs/zh-CN/architecture.md",
+            "line": 271,
+            "sha256": "e71b366c105bca99"
+          }
+        ]
+      }
+    },
+    "arch.layers-diagram": {
+      "en": {
+        "sha256": "984d3e8f6ca68532",
+        "parts": [
+          {
+            "file": "docs/architecture.md",
+            "line": 1,
+            "sha256": "984d3e8f6ca68532"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "8d717a0f2b8c6f7d",
+        "parts": [
+          {
+            "file": "docs/zh-CN/architecture.md",
+            "line": 1,
+            "sha256": "8d717a0f2b8c6f7d"
+          }
+        ]
+      }
+    },
+    "clientrt.codegen-target": {
+      "en": {
+        "sha256": "d379ec90cff40f87",
+        "parts": [
+          {
+            "file": "docs/client-runtimes.md",
+            "line": 125,
+            "sha256": "d379ec90cff40f87"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "beca456518a08e09",
+        "parts": [
+          {
+            "file": "docs/zh-CN/client-runtimes.md",
+            "line": 125,
+            "sha256": "beca456518a08e09"
+          }
+        ]
+      }
+    },
+    "clientrt.conformance": {
+      "en": {
+        "sha256": "7f6dd94a6bee0d10",
+        "parts": [
+          {
+            "file": "docs/client-runtimes.md",
+            "line": 159,
+            "sha256": "7f6dd94a6bee0d10"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "49c8b0b2802a5966",
+        "parts": [
+          {
+            "file": "docs/zh-CN/client-runtimes.md",
+            "line": 159,
+            "sha256": "49c8b0b2802a5966"
+          }
+        ]
+      }
+    },
+    "clientrt.overview": {
+      "en": {
+        "sha256": "d0035f0907fa753d",
+        "parts": [
+          {
+            "file": "docs/client-runtimes.md",
+            "line": 1,
+            "sha256": "d0035f0907fa753d"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "4861bce5afa26785",
+        "parts": [
+          {
+            "file": "docs/zh-CN/client-runtimes.md",
+            "line": 1,
+            "sha256": "4861bce5afa26785"
+          }
+        ]
+      }
+    },
+    "clientrt.repo-wiring": {
+      "en": {
+        "sha256": "df5e3ba1b14a19aa",
+        "parts": [
+          {
+            "file": "docs/client-runtimes.md",
+            "line": 259,
+            "sha256": "df5e3ba1b14a19aa"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "a8c87a53901a0583",
+        "parts": [
+          {
+            "file": "docs/zh-CN/client-runtimes.md",
+            "line": 259,
+            "sha256": "a8c87a53901a0583"
+          }
+        ]
+      }
+    },
+    "clientrt.runtime-contract": {
+      "en": {
+        "sha256": "b81c6b623759663a",
+        "parts": [
+          {
+            "file": "docs/client-runtimes.md",
+            "line": 26,
+            "sha256": "b81c6b623759663a"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "7469d0ac166d5996",
+        "parts": [
+          {
+            "file": "docs/zh-CN/client-runtimes.md",
+            "line": 26,
+            "sha256": "7469d0ac166d5996"
+          }
+        ]
+      }
+    },
     "proto.calls": {
       "en": {
         "sha256": "44c2324feba7fe49",
@@ -641,22 +949,22 @@
     },
     "router.connect-verify": {
       "en": {
-        "sha256": "06339f36b2f019d2",
+        "sha256": "8b4be875e771a7e8",
         "parts": [
           {
             "file": "docs/router.md",
             "line": 615,
-            "sha256": "06339f36b2f019d2"
+            "sha256": "8b4be875e771a7e8"
           }
         ]
       },
       "zh-CN": {
-        "sha256": "76ca5ee122471e6c",
+        "sha256": "acc15c06bb262589",
         "parts": [
           {
             "file": "docs/zh-CN/router.md",
             "line": 615,
-            "sha256": "76ca5ee122471e6c"
+            "sha256": "acc15c06bb262589"
           }
         ]
       }

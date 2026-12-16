@@ -683,5 +683,5 @@ MESHCALL_RUN_INTEROP=1 uv run --directory meshcall-py \
   pytest -q tests/test_multilang_interop.py
 ```
 
-互操作测试套件覆盖 Python、TypeScript 与 Go 之间的一元、服务端流与客户端流生成客户端、TCP 与本地传输、流固定绑定、断线清理、各语言启动器、跨语言令牌签发及集群/隧道流程。完整一致性测试矩阵见[运行时架构：协议一致性测试套件](architecture.md#9-协议一致性测试套件conformance-suite)。
+互操作测试套件覆盖 Python、TypeScript 与 Go 之间的一元、服务端流与客户端流生成客户端、TCP 与本地传输、流固定绑定、断线清理、各语言启动器、跨语言令牌签发及集群/隧道流程。完整一致性测试矩阵见[运行时架构：协议一致性测试套件](architecture.md#一致性测试套件与跨语言互操作)。
 <!-- /mc:block -->

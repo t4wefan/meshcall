@@ -4,11 +4,15 @@
   "locales": {
     "en": [
       "docs/protocol.md",
-      "docs/router.md"
+      "docs/router.md",
+      "docs/architecture.md",
+      "docs/client-runtimes.md"
     ],
     "zh-CN": [
       "docs/zh-CN/protocol.md",
-      "docs/zh-CN/router.md"
+      "docs/zh-CN/router.md",
+      "docs/zh-CN/architecture.md",
+      "docs/zh-CN/client-runtimes.md"
     ]
   },
   "exactMirrors": [
@@ -344,6 +348,176 @@
       "sources": [
         "scripts/check.sh",
         "meshcall-py/tests/test_multilang_interop.py"
+      ]
+    },
+    "arch.layers-diagram": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-router/internal/codegen/",
+        "meshcall-ts/src/web.ts",
+        "meshcall-ts/src/web-server.ts",
+        "meshcall-swift/",
+        "meshcall-jvm/"
+      ]
+    },
+    "arch.four-layer-api": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-py/src/meshcall/router.py",
+        "meshcall-ts/src/router.ts",
+        "meshcall-ts/src/web.ts",
+        "meshcall-go/router.go",
+        "meshcall-swift/Sources/MeshCall/Mesh.swift",
+        "meshcall-jvm/meshcall/src/main/kotlin/io/github/t4wefan/meshcall/Mesh.kt"
+      ]
+    },
+    "arch.di-and-binding": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-py/src/meshcall/di.py",
+        "meshcall-py/src/meshcall/contract.py",
+        "meshcall-ts/src/di.ts",
+        "meshcall-ts/src/contract-core.ts",
+        "meshcall-go/di.go",
+        "meshcall-go/service.go",
+        "meshcall-router/internal/codegen/clientmodel.go"
+      ]
+    },
+    "arch.execution-loops": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-py/src/meshcall/server.py",
+        "meshcall-py/src/meshcall/worker.py",
+        "meshcall-ts/src/server.ts",
+        "meshcall-ts/src/web-server.ts",
+        "meshcall-ts/src/web-socket.ts",
+        "meshcall-go/server.go",
+        "meshcall-swift/Sources/MeshCall/ClientCore.swift",
+        "meshcall-jvm/meshcall/src/main/kotlin/io/github/t4wefan/meshcall/Client.kt",
+        "meshcall-jvm/meshcall/src/main/kotlin/io/github/t4wefan/meshcall/JavaApi.kt"
+      ]
+    },
+    "arch.flow-and-ownership": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-py/src/meshcall/flow.py",
+        "meshcall-py/src/meshcall/server.py",
+        "meshcall-ts/src/flow.ts",
+        "meshcall-ts/src/frame-sink.ts",
+        "meshcall-go/transport.go",
+        "meshcall-router/internal/router/queue.go"
+      ]
+    },
+    "arch.failure-security-boundaries": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-py/src/meshcall/errors.py",
+        "meshcall-py/src/meshcall/credentials.py",
+        "meshcall-py/src/meshcall/e2e.py",
+        "meshcall-py/src/meshcall/tunnel.py",
+        "meshcall-ts/src/errors.ts",
+        "meshcall-ts/src/credentials.ts",
+        "meshcall-ts/src/e2e.ts",
+        "meshcall-ts/src/endpoints.ts",
+        "meshcall-go/errors.go",
+        "meshcall-go/credentials.go",
+        "meshcall-go/e2e.go",
+        "meshcall-go/endpoints.go"
+      ]
+    },
+    "arch.contract-warnings": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-py/src/meshcall/diagnostics.py",
+        "meshcall-ts/src/diagnostics.ts",
+        "meshcall-go/diagnostics.go"
+      ]
+    },
+    "arch.interceptors-otel": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-py/src/meshcall/context.py",
+        "meshcall-py/src/meshcall/otel.py",
+        "meshcall-ts/src/client.ts",
+        "meshcall-ts/src/service.ts",
+        "meshcall-ts/src/otel.ts",
+        "meshcall-go/client.go",
+        "meshcall-go/server.go",
+        "meshcall-go/http.go",
+        "meshcall-swift/Sources/MeshCall/Options.swift",
+        "meshcall-jvm/meshcall/src/main/kotlin/io/github/t4wefan/meshcall/Calls.kt"
+      ]
+    },
+    "arch.conformance": {
+      "kind": "ssot",
+      "audience": ["developer", "ai"],
+      "sources": [
+        "meshcall-router/conformance/FIXTURE.md",
+        "meshcall-router/conformance/CLIENTS.md",
+        "meshcall-router/conformance/scenarios.go",
+        "meshcall-router/conformance/clients.go",
+        "scripts/check.sh"
+      ]
+    },
+    "clientrt.overview": {
+      "kind": "ssot",
+      "audience": ["developer", "contributor"],
+      "sources": [
+        "meshcall-swift/",
+        "meshcall-jvm/",
+        "meshcall-router/internal/codegen/swift.go",
+        "meshcall-router/internal/codegen/kotlin.go"
+      ]
+    },
+    "clientrt.runtime-contract": {
+      "kind": "ssot",
+      "audience": ["developer", "contributor"],
+      "sources": [
+        "meshcall-swift/Sources/MeshCall/",
+        "meshcall-jvm/meshcall/src/main/kotlin/io/github/t4wefan/meshcall/",
+        "meshcall-router/conformance/testdata/"
+      ]
+    },
+    "clientrt.codegen-target": {
+      "kind": "ssot",
+      "audience": ["developer", "contributor"],
+      "sources": [
+        "meshcall-router/internal/codegen/targets.go",
+        "meshcall-router/internal/codegen/clientmodel.go",
+        "meshcall-router/internal/codegen/naming.go",
+        "meshcall-router/internal/codegen/swift.go",
+        "meshcall-router/internal/codegen/kotlin.go",
+        "meshcall-router/internal/codegen/codegen_test.go"
+      ]
+    },
+    "clientrt.conformance": {
+      "kind": "ssot",
+      "audience": ["developer", "contributor"],
+      "sources": [
+        "meshcall-router/conformance/CLIENTS.md",
+        "meshcall-router/conformance/clients.go",
+        "meshcall-router/conformance/clients_swift.go",
+        "meshcall-router/conformance/clients_jvm.go",
+        "meshcall-router/conformance/clients_test.go",
+        "meshcall-router/conformance/env.go"
+      ]
+    },
+    "clientrt.repo-wiring": {
+      "kind": "ssot",
+      "audience": ["developer", "contributor"],
+      "sources": [
+        "scripts/check.sh",
+        "scripts/regenerate.sh",
+        ".github/workflows/ci.yml",
+        "AGENTS.md"
       ]
     }
   }
