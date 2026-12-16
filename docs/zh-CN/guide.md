@@ -757,7 +757,7 @@ _, _ = chunk, err
 
 各语言 SDK 的安装说明、默认选项与移动端生命周期钩子详见：
 
-- Go SDK：[`meshcall-go/README.md`](../../meshcall-go/README.md)
+- Go SDK：[`meshcall-go/README.zh-CN.md`](../../meshcall-go/README.zh-CN.md)
 - Swift SDK（iOS / macOS）：[`meshcall-swift/README.zh-CN.md`](../../meshcall-swift/README.zh-CN.md)
 - JVM SDK（Kotlin / Java / Android）：[`meshcall-jvm/README.zh-CN.md`](../../meshcall-jvm/README.zh-CN.md)
 

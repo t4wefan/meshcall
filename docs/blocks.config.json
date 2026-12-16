@@ -10,6 +10,12 @@
       "docs/architecture.md",
       "docs/client-runtimes.md",
       "docs/guide.md",
+      "meshcall-router/README.md",
+      "meshcall-go/README.md",
+      "meshcall-py/README.md",
+      "meshcall-ts/README.md",
+      "meshcall-swift/README.md",
+      "meshcall-jvm/README.md",
       "skills/meshcall/SKILL.md"
     ],
     "zh-CN": [
@@ -19,7 +25,13 @@
       "docs/zh-CN/router.md",
       "docs/zh-CN/architecture.md",
       "docs/zh-CN/client-runtimes.md",
-      "docs/zh-CN/guide.md"
+      "docs/zh-CN/guide.md",
+      "meshcall-router/README.zh-CN.md",
+      "meshcall-go/README.zh-CN.md",
+      "meshcall-py/README.zh-CN.md",
+      "meshcall-ts/README.zh-CN.md",
+      "meshcall-swift/README.zh-CN.md",
+      "meshcall-jvm/README.zh-CN.md"
     ]
   },
   "exactMirrors": [
@@ -717,6 +729,266 @@
       "kind": "derived",
       "audience": ["ai"],
       "derivedFrom": ["guide.mesh-lifecycle", "arch.execution-loops", "arch.interceptors-otel"]
+    },
+    "pkg.router.overview": {
+      "kind": "derived",
+      "audience": ["developer", "operator"],
+      "derivedFrom": ["router.overview"],
+      "sources": ["meshcall-router/go.mod", "meshcall-router/.goreleaser.yaml"]
+    },
+    "pkg.router.install-ready": {
+      "kind": "ssot",
+      "audience": ["developer", "operator"],
+      "sources": ["meshcall-router/cmd/meshcall-router/main.go", "meshcall-router/internal/router/router.go"]
+    },
+    "pkg.router.cli-ref": {
+      "kind": "derived",
+      "audience": ["developer", "operator"],
+      "derivedFrom": ["router.cli-flags-ref"]
+    },
+    "pkg.router.auth-tunnels-builtin": {
+      "kind": "derived",
+      "audience": ["developer", "operator"],
+      "derivedFrom": ["router.auth-acl", "router.builtin-services"]
+    },
+    "pkg.router.docker-prod": {
+      "kind": "ssot",
+      "audience": ["operator"],
+      "derivedFrom": ["router.resilience-limits", "router.http-gateway"],
+      "sources": ["meshcall-router/Dockerfile"]
+    },
+    "pkg.router.verify-links": {
+      "kind": "ssot",
+      "audience": ["developer", "operator"],
+      "sources": ["scripts/check.sh"]
+    },
+    "pkg.go.overview": {
+      "kind": "derived",
+      "audience": ["developer"],
+      "derivedFrom": ["arch.four-layer-api"],
+      "sources": ["meshcall-go/go.mod"]
+    },
+    "pkg.go.install": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "sources": ["meshcall-go/go.mod"]
+    },
+    "pkg.go.service-di": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["arch.di-and-binding"],
+      "sources": ["meshcall-go/service.go", "meshcall-go/di.go", "meshcall-go/router.go"]
+    },
+    "pkg.go.client-codegen": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["router.cli-flags-ref"],
+      "sources": ["meshcall-go/client.go", "meshcall-router/internal/codegen/golang.go"]
+    },
+    "pkg.go.transports-failover": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["proto.discovery", "proto.http"],
+      "sources": ["meshcall-go/router.go", "meshcall-go/http.go", "meshcall-go/endpoints.go"]
+    },
+    "pkg.go.auth-tunnels-e2e": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["proto.tokens", "proto.credentials", "proto.tunnels", "proto.e2e", "proto.e2e-auth"],
+      "sources": ["meshcall-go/credentials.go", "meshcall-go/tunnel.go", "meshcall-go/e2e.go"]
+    },
+    "pkg.go.errors-policies": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["proto.errors", "proto.validation", "arch.interceptors-otel"],
+      "sources": ["meshcall-go/errors.go", "meshcall-go/schema.go", "meshcall-go/client.go", "meshcall-go/server.go"]
+    },
+    "pkg.go.verify-links": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "sources": ["scripts/check.sh"]
+    },
+    "pkg.py.overview": {
+      "kind": "derived",
+      "audience": ["developer"],
+      "derivedFrom": ["arch.four-layer-api"],
+      "sources": ["meshcall-py/pyproject.toml"]
+    },
+    "pkg.py.install": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "sources": ["meshcall-py/pyproject.toml"]
+    },
+    "pkg.py.service-di": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["arch.di-and-binding", "arch.execution-loops"],
+      "sources": ["meshcall-py/src/meshcall/contract.py", "meshcall-py/src/meshcall/di.py", "meshcall-py/src/meshcall/router.py", "meshcall-py/src/meshcall/server.py"]
+    },
+    "pkg.py.client-codegen": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["router.cli-flags-ref"],
+      "sources": ["meshcall-py/src/meshcall/client.py", "meshcall-router/internal/codegen/python.go"]
+    },
+    "pkg.py.transports-failover": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["proto.discovery", "proto.http"],
+      "sources": ["meshcall-py/src/meshcall/transport.py", "meshcall-py/src/meshcall/http.py", "meshcall-py/src/meshcall/router.py"]
+    },
+    "pkg.py.auth-tunnels-e2e": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["proto.tokens", "proto.credentials", "proto.tunnels", "proto.e2e", "proto.e2e-auth"],
+      "sources": ["meshcall-py/src/meshcall/credentials.py", "meshcall-py/src/meshcall/tunnel.py", "meshcall-py/src/meshcall/e2e.py"]
+    },
+    "pkg.py.errors-policies": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["proto.errors", "proto.validation", "arch.interceptors-otel"],
+      "sources": ["meshcall-py/src/meshcall/errors.py", "meshcall-py/src/meshcall/context.py", "meshcall-py/src/meshcall/otel.py"]
+    },
+    "pkg.py.verify-links": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "sources": ["scripts/check.sh"]
+    },
+    "pkg.ts.overview": {
+      "kind": "derived",
+      "audience": ["developer"],
+      "derivedFrom": ["arch.four-layer-api"],
+      "sources": ["meshcall-ts/package.json"]
+    },
+    "pkg.ts.install": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "sources": ["meshcall-ts/package.json"]
+    },
+    "pkg.ts.service-di": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["arch.di-and-binding", "proto.validation"],
+      "sources": ["meshcall-ts/src/contract-core.ts", "meshcall-ts/src/di.ts", "meshcall-ts/src/validation.ts", "meshcall-ts/src/router.ts"]
+    },
+    "pkg.ts.client-codegen": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["router.cli-flags-ref"],
+      "sources": ["meshcall-ts/src/client.ts", "meshcall-router/internal/codegen/typescript.go"]
+    },
+    "pkg.ts.transports-failover": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["proto.discovery", "proto.http", "arch.execution-loops"],
+      "sources": ["meshcall-ts/src/web.ts", "meshcall-ts/src/web-server.ts", "meshcall-ts/src/web-socket.ts", "meshcall-ts/src/endpoints.ts"]
+    },
+    "pkg.ts.auth-tunnels-e2e": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["proto.tokens", "proto.credentials", "proto.tunnels", "proto.e2e", "proto.e2e-auth"],
+      "sources": ["meshcall-ts/src/credentials.ts", "meshcall-ts/src/tunnel.ts", "meshcall-ts/src/e2e.ts"]
+    },
+    "pkg.ts.errors-policies": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["proto.errors", "arch.interceptors-otel"],
+      "sources": ["meshcall-ts/src/errors.ts", "meshcall-ts/src/policy.ts", "meshcall-ts/src/otel.ts"]
+    },
+    "pkg.ts.verify-links": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "sources": ["scripts/check.sh"]
+    },
+    "pkg.swift.overview": {
+      "kind": "derived",
+      "audience": ["developer"],
+      "derivedFrom": ["arch.four-layer-api"],
+      "sources": ["meshcall-swift/Package.swift"]
+    },
+    "pkg.swift.install": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "sources": ["meshcall-swift/Package.swift"]
+    },
+    "pkg.swift.client-codegen": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["clientrt.codegen-target"],
+      "sources": ["meshcall-swift/Sources/MeshCall/Mesh.swift", "meshcall-router/internal/codegen/swift.go"]
+    },
+    "pkg.swift.tunnels-e2e": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["proto.tunnels", "proto.e2e", "proto.e2e-auth"],
+      "sources": ["meshcall-swift/Sources/MeshCall/Tunnel.swift", "meshcall-swift/Sources/MeshCall/E2E.swift", "meshcall-swift/Sources/MeshCall/Auth.swift"]
+    },
+    "pkg.swift.errors-policies": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["proto.errors", "arch.interceptors-otel"],
+      "sources": ["meshcall-swift/Sources/MeshCall/Errors.swift", "meshcall-swift/Sources/MeshCall/Options.swift"]
+    },
+    "pkg.swift.lifecycle-failover": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["proto.discovery", "proto.liveness"],
+      "sources": ["meshcall-swift/Sources/MeshCall/ClientCore.swift", "meshcall-swift/Sources/MeshCall/Endpoints.swift"]
+    },
+    "pkg.swift.differences": {
+      "kind": "derived",
+      "audience": ["developer"],
+      "derivedFrom": ["arch.four-layer-api"]
+    },
+    "pkg.swift.verify-links": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "sources": ["scripts/check.sh"]
+    },
+    "pkg.jvm.overview": {
+      "kind": "derived",
+      "audience": ["developer"],
+      "derivedFrom": ["arch.four-layer-api"],
+      "sources": ["meshcall-jvm/meshcall/build.gradle.kts", "meshcall-jvm/gradle/libs.versions.toml"]
+    },
+    "pkg.jvm.install": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "sources": ["meshcall-jvm/meshcall/build.gradle.kts", "meshcall-jvm/gradle/libs.versions.toml"]
+    },
+    "pkg.jvm.client-codegen": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["clientrt.codegen-target"],
+      "sources": ["meshcall-jvm/meshcall/src/main/kotlin/io/github/t4wefan/meshcall/Mesh.kt", "meshcall-jvm/meshcall/src/main/kotlin/io/github/t4wefan/meshcall/JavaApi.kt", "meshcall-router/internal/codegen/kotlin.go"]
+    },
+    "pkg.jvm.tunnels-e2e": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["proto.tunnels", "proto.e2e", "proto.e2e-auth"],
+      "sources": ["meshcall-jvm/meshcall/src/main/kotlin/io/github/t4wefan/meshcall/E2E.kt", "meshcall-jvm/meshcall/src/main/kotlin/io/github/t4wefan/meshcall/Tunnels.kt", "meshcall-jvm/meshcall/src/main/kotlin/io/github/t4wefan/meshcall/Auth.kt", "meshcall-jvm/meshcall/src/main/kotlin/io/github/t4wefan/meshcall/Registry.kt"]
+    },
+    "pkg.jvm.errors-policies": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["proto.errors", "arch.interceptors-otel"],
+      "sources": ["meshcall-jvm/meshcall/src/main/kotlin/io/github/t4wefan/meshcall/Errors.kt", "meshcall-jvm/meshcall/src/main/kotlin/io/github/t4wefan/meshcall/Options.kt", "meshcall-jvm/meshcall/src/main/kotlin/io/github/t4wefan/meshcall/Transport.kt"]
+    },
+    "pkg.jvm.lifecycle-failover": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["proto.discovery", "proto.liveness"],
+      "sources": ["meshcall-jvm/meshcall/src/main/kotlin/io/github/t4wefan/meshcall/Client.kt", "meshcall-jvm/meshcall/src/main/kotlin/io/github/t4wefan/meshcall/Endpoints.kt"]
+    },
+    "pkg.jvm.differences": {
+      "kind": "derived",
+      "audience": ["developer"],
+      "derivedFrom": ["arch.four-layer-api"]
+    },
+    "pkg.jvm.verify-links": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "sources": ["scripts/check.sh"]
     }
   }
 }

@@ -342,7 +342,7 @@ uv run --project best-practice demo     # DI, TypeScript CLI, and Go client
 | **[Router & CLI Package](meshcall-router/README.md)** | Installing and operating the standalone `meshcall-router` binary and `meshcall` CLI | [Router 与 CLI 指南](meshcall-router/README.zh-CN.md) |
 | **[Python SDK](meshcall-py/README.md)** | Python runtime installation, exports, options, and errors | [Python SDK 指南](meshcall-py/README.zh-CN.md) |
 | **[TypeScript SDK](meshcall-ts/README.md)** | Node.js (`meshcall`) and browser/edge (`meshcall/web`) APIs | [TypeScript SDK 指南](meshcall-ts/README.zh-CN.md) |
-| **[Go SDK](meshcall-go/README.md)** | Go services, clients, DI, and contract export | [Go SDK](meshcall-go/README.md) |
+| **[Go SDK](meshcall-go/README.md)** | Go services, clients, DI, and contract export | [Go SDK 指南](meshcall-go/README.zh-CN.md) |
 | **[Swift SDK](meshcall-swift/README.md)** | iOS and macOS client runtime and Swift codegen | [Swift SDK 指南](meshcall-swift/README.zh-CN.md) |
 | **[JVM SDK](meshcall-jvm/README.md)** | Kotlin, Java, and Android client runtime and Kotlin codegen | [JVM SDK 指南](meshcall-jvm/README.zh-CN.md) |
 | **[Contributing](CONTRIBUTING.md)** | Local checks, protocol-first workflow, conformance, docs blocks, and releases | [贡献指南](CONTRIBUTING.zh-CN.md) |

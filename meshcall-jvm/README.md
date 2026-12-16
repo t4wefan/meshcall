@@ -1,323 +1,357 @@
+<!-- mc:block id="pkg.jvm.overview" -->
 # MeshCall for the JVM (Kotlin, Java, Android)
 
-**English** | [简体中文](README.zh-CN.md)
+**English** | [简体中文](./README.zh-CN.md)
 
-`meshcall-jvm` is the JVM client runtime for [MeshCall](../README.md): it
-calls services written in Python, TypeScript or Go through the MeshCall
-Router, speaking `meshcall/1` over WebSocket exactly like the other runtimes
-(same frames, error codes, `details` keys, deadlines, flow control, reconnect
-and keepalive). It is written in Kotlin, with coroutines and `Flow`; Java
-callers get `CompletableFuture`s and callbacks. It runs on Android
-(minSdk 24) and any JVM (Java 11 bytecode; the tests run on JDK 17).
+`meshcall-jvm` is the JVM and Android client runtime for [MeshCall](../README.md). Kotlin, Java, and Android apps call Python, TypeScript, or Go services through a MeshCall `Router` over a single multiplexed WebSocket using the `meshcall/1` protocol ([`docs/protocol.md`](../docs/protocol.md)), with identical frames, error codes, `details` keys, deadlines, credit flow control, tunnels, end-to-end encryption, and cluster failover.
 
-This release is the **client side**: it does not register services.
-
-| | |
+| Dimension | Specification |
 | --- | --- |
-| Calls | unary, server stream, client stream, duplex; targeted calls (`instance`) |
-| Router features | tunnels (`mtun_…`), end-to-end sealed tunnels (Noise NK, pinned instance key; IK / IKpsk2 when the client authenticates itself and pairs), tokens, Registry, AuthService, TunnelService |
-| Transport | `ws://`, `wss://` (OkHttp), several Routers for failover |
-| Codegen | `meshcall generate … --language kotlin`: kotlinx.serialization classes plus suspend / `Flow` methods and `…Async` methods for Java |
-| Dependencies | kotlinx-coroutines, kotlinx-serialization-json, OkHttp, BouncyCastle (X25519 only) |
+| **Targets & bytecode** | JVM `11` bytecode (built and tested on JDK `17`); Android `minSdk 24` |
+| **Languages** | Kotlin `2.1+` (coroutines & `Flow`) + Java (`*Async` methods via `CompletableFuture` & `StreamObserver`) |
+| **Role** | Client-only (no service registration or `LocalRouter`) |
+| **Transport** | `ws://` and `wss://` (OkHttp; `16 MiB` effective single-message outbound cap; credentials in `Authorization` header) |
+| **Security & HA** | Tunnels (`mtun_`), E2E sealing (`Noise_NK_25519_AESGCM_SHA256`, `Noise_IK_25519_AESGCM_SHA256`, `Noise_IKpsk2_25519_AESGCM_SHA256`), built-in `registry` / `auth` / `tunnels`, automatic cluster `meshcall.router.v1.Endpoints/list` discovery and failover |
+| **Codegen** | `meshcall generate --language kotlin` (`kotlinx.serialization` models + `suspend`/`Flow` + Java `*Async` methods) |
+<!-- /mc:block -->
 
+<!-- mc:block id="pkg.jvm.install" -->
 ## Install
 
-The artifact is `io.github.t4wefan:meshcall`. Until it is published, build
-it from this repository (an included build):
+The Gradle artifact is `io.github.t4wefan:meshcall:0.5.1`. Until it is published to Maven Central, include `meshcall-jvm` as a Gradle included build from a checkout or submodule of this repository:
 
 ```kotlin
-// settings.gradle.kts of your app
+// settings.gradle.kts
 includeBuild("path/to/meshcall/meshcall-jvm")
+
 // build.gradle.kts
-dependencies { implementation("io.github.t4wefan:meshcall:0.5.1") }
-plugins { kotlin("plugin.serialization") } // generated clients use kotlinx.serialization
+plugins {
+    kotlin("plugin.serialization") // generated clients use kotlinx.serialization
+}
+dependencies {
+    implementation("io.github.t4wefan:meshcall:0.5.1")
+}
 ```
 
-Requirements for the app: Kotlin 2.1 or later, with the Kotlin
-serialization plugin of the same version; the runtime asks for
-kotlinx-coroutines 1.10.2 and kotlinx-serialization-json 1.8.1 or later
-(Gradle uses newer ones if the app has them). These are the oldest releases
-built with Kotlin 2.1, and the runtime's metadata is pinned to Kotlin 2.2,
-which a Kotlin 2.1 compiler still reads. A generated client compiled with
-Kotlin 2.1.21 confirms it.
+### Dependencies and compatibility
 
-**R8 / ProGuard.** No rules are needed beyond those kotlinx.serialization,
-coroutines and OkHttp ship: the runtime uses no reflection. Shrinking keeps
-none of BouncyCastle's classes beyond what X25519 inlines, but its jar's
-multi-release resources (about 100 KiB) are copied as-is; an Android app can
-drop them:
+- **Kotlin & Gradle**: requires Kotlin `2.1+` with the matching `kotlin("plugin.serialization")` plugin. The runtime's Kotlin metadata is pinned to Kotlin `2.2` (readable by Kotlin `2.1`+ compilers) and compiles to Java `11` bytecode using a JDK `17` toolchain.
+- **Runtime libraries**: exposes `kotlinx-coroutines-core` (`1.10.2+`), `kotlinx-serialization-json` (`1.8.1+`), and `com.squareup.okhttp3:okhttp` (`5.5.1`) as `api` dependencies, plus `org.bouncycastle:bcprov-jdk18on` (`1.87`, `implementation`) strictly for pure-Java RFC 7748 X25519.
+- **Android `minSdk 24` & R8 / ProGuard**: no extra keep rules are needed beyond what `kotlinx.serialization`, coroutines, and OkHttp ship — the runtime uses zero reflection. R8 strips all unused BouncyCastle classes, leaving only its multi-release resources (~`100 KiB`), which you can exclude in your Android build:
 
 ```kotlin
-android { packaging { resources.excludes += "META-INF/versions/*/org/bouncycastle/**" } }
+android {
+    packaging {
+        resources.excludes += "META-INF/versions/*/org/bouncycastle/**"
+    }
+}
 ```
+<!-- /mc:block -->
 
-## A generated client
+<!-- mc:block id="pkg.jvm.client-codegen" -->
+## Codegen and calling services
 
-Generate a typed client from any service's contract: a Python
-`module:Class`, or a `*.meshcall.json` document that a TypeScript or Go
-service exported.
+Generate a typed Kotlin/Java client from any Python `module:Class` or portable `.meshcall.json` contract:
 
 ```bash
 uv run meshcall generate my_app.service:Chat --language kotlin \
   --package-name com.example.chat --output app/src/main/kotlin/com/example/chat
-meshcall generate chat.meshcall.json --language kotlin --package-name com.example.chat --output Chat.kt
+meshcall generate chat.meshcall.json --language kotlin \
+  --package-name com.example.chat --output Chat.kt
 ```
 
-The result is one file, `<Name>Client.kt` (`demo.v1.Chat` → `ChatClient`), with every payload type as a
-`@Serializable` class and a client class whose methods mirror the server's
-business parameters 1:1:
+Codegen produces one self-contained file (`<Name>Client.kt`, e.g., `demo.v1.Chat` → `ChatClient.kt`) containing `@Serializable` payload models, Kotlin `suspend`/`Flow` methods, and Java `*Async` overloads. Never edit generated files by hand; regenerate them when the contract changes.
+
+### All 4 call shapes in Kotlin
 
 ```kotlin
+import io.github.t4wefan.meshcall.*
+import kotlinx.coroutines.launch
+
 val mesh = Mesh(Router("wss://router.example.com"), MeshOptions(token = "mk_…"))
 val chat = ChatClient(mesh).withOptions(CallOptions.DEFAULT.withTimeoutMs(10_000))
 
-val reply = chat.send(text = "hi")                         // unary: suspend fun
-chat.watch(room = "general").collect { println(it) }        // server stream: Flow
-val total = chat.upload(name = "a.txt", items = chunks)     // client stream: Flow in
-chat.talk().use { call ->                                   // duplex
-    launch { call.output.collect { println(it) } }          // read while sending
-    call.send(Line("hello")); call.closeSend(); call.await()
+// 1. Unary (suspend)
+val reply = chat.send(text = "hi")
+
+// 2. Server stream (cold Flow; collectWithTrailers returns server trailers)
+val trailers = chat.watch(room = "general").collectWithTrailers { event ->
+    println(event)
+}
+
+// 3. Client stream (Flow in, suspend result)
+val total = chat.upload(name = "a.txt", items = chunks)
+
+// 4. Duplex (collect output concurrently with sending to avoid credit stall)
+chat.talk().use { call ->
+    launch { call.output.collect { println(it) } }
+    call.send(Line("hello"))
+    call.closeSend()
+    call.await()
+    println(call.trailers)
 }
 mesh.close()
 ```
 
-| JSON Schema | Kotlin |
-| --- | --- |
-| `integer` / `number` / `string` / `boolean` | `Long` / `Double` / `String` / `Boolean` |
-| array, object with `additionalProperties` | `List<T>`, `Map<String, T>` |
-| object with properties | `data class`; an inline object becomes a nested class (`Request.Diff`) |
-| string `enum` | `typealias` of `String` plus an `…Values` object of known constants (a newer server may add values) |
-| not required, or `null` allowed | `T? = null`; an omitted field lets the server's default apply. A parameter with a schema default takes it as its Kotlin default |
-| unions of several types | `JsonElement` |
+### All 4 call shapes in Java (`*Async`)
 
-Methods of a **targeted** service take `instance: String` first, so the
-compiler enforces it. Methods annotated idempotent set `idempotent` for the
-retry policy. Without codegen, `Mesh` takes and returns `JsonElement`
-(`mesh.unary(service, method, request)`), and the extension functions in
-`io.github.t4wefan.meshcall` add serializers.
+Every generated method also has an `*Async` variant using JDK `8+` / Android API `24+` primitives (no reactive library required):
 
-### Java
-
-Each method also has an `…Async` variant for Java: unary and client-stream
-calls return a `CompletableFuture` (cancelling it cancels the call), server
-streams report to a `StreamObserver` and return a `CallHandle`, and duplex
-calls return a `JavaDuplexCall` with `send` / `closeSend` futures.
+- `unary` / `client_stream`: returns `CompletableFuture<T>` (cancelling the future cancels the call; client-stream input accepts `Iterable<Item>`, pumped via `javaItems` on `Dispatchers.IO`).
+- `server_stream`: delivers items to `StreamObserver<Item>` and returns a `CallHandle` (`handle.cancel()` sends `call.cancel`). Item credit (`16` initial, `+1` per item) is granted only after `onNext` returns, so a slow observer applies backpressure to the server.
+- `duplex`: returns `CompletableFuture<JavaDuplexCall<In, Out>>` whose `send(item)` and `closeSend()` execute strictly in call order and return `CompletableFuture<Void?>`.
 
 ```java
-try (Mesh mesh = new Mesh(new Router("ws://127.0.0.1:8765"))) {
+try (Mesh mesh = new Mesh(new Router("wss://router.example.com"), MeshOptions.DEFAULT.withToken("mk_…"))) {
     ChatClient chat = new ChatClient(mesh);
     Reply reply = chat.sendAsync("hi").get();
+
     CallHandle handle = chat.watchAsync("general", new StreamObserver<Event>() {
-        public void onNext(Event event) { … }
-        public void onCompleted(Map<String, String> trailers) { … }
-        public void onError(Throwable error) { … }
+        @Override public void onNext(Event event) { /* handle item */ }
+        @Override public void onCompleted(Map<String, String> trailers) { /* done */ }
+        @Override public void onError(Throwable error) { /* handle error */ }
     });
+
+    Total total = chat.uploadAsync("a.txt", items).get();
+
+    JavaDuplexCall<Line, Line> talk = chat.talkAsync(lineObserver).get();
+    talk.send(new Line("hello"));
+    talk.closeSend().get();
 }
 ```
 
-Why futures and callbacks: `CompletableFuture` is in every JDK from 8 and on
-Android from API 24, and callbacks need no reactive library. Flow control
-holds too: the next item credit is granted only after `onNext` returns, so a
-slow observer slows the producer. Interceptors are Kotlin-only (they are
-suspend functions).
+### Targeted services, options, schema mapping, and raw calls
 
-## Tunnels and end-to-end encryption
+- **Targeted services**: generated clients for `targeted: true` services bind `instance` in the **constructor** — `SessionsClient(mesh, "a")` in Kotlin or `new SessionsClient(mesh, "a")` in Java — not as a per-call first parameter. `withOptions(...)` preserves the bound instance.
+- **Scoped and per-call options**: chain `.withOptions(CallOptions.DEFAULT.withTimeoutMs(5_000))` on `Mesh` or any generated client, or pass trailing `options: CallOptions`. Methods annotated idempotent set `idempotent = true` automatically.
+- **JSON Schema to Kotlin mapping** (serialized via `MeshCallJson`, configured with `ignoreUnknownKeys = true`, `encodeDefaults = false`, `explicitNulls = true`):
 
-A tunnel credential reaches exactly one service instance; an end-to-end one
-(`mtun_e2e.…`) seals every payload, metadata entry and error message between
-the client and that instance, so the Router sees only ciphertext:
+| JSON Schema | Kotlin generated type |
+| --- | --- |
+| `integer` / `number` / `string` / `boolean` | `Long` / `Double` / `String` / `Boolean` |
+| `array`, `object` with `additionalProperties` | `List<T>`, `Map<String, T>` |
+| `object` with properties | `@Serializable data class` (inline objects become nested classes, e.g., `Request.Diff`) |
+| string `enum` | `typealias` of `String` plus a `*Values` object of known constants (open set; unknown values from newer servers still decode) |
+| Optional or nullable field | `T? = null`; omitted defaults are not encoded (`encodeDefaults = false`) so the server's default applies; schema defaults become Kotlin parameter defaults |
+| Unions of multiple types | `JsonElement` |
+
+- **Raw calls**: without codegen, `Mesh` (`MeshCallRpc`) exposes `unary`, `serverStream`, `clientStream`, and `duplex` taking and returning `JsonElement`. Typed extension functions in `io.github.t4wefan.meshcall` accept `SerializationStrategy` / `DeserializationStrategy` using `MeshCallJson`.
+<!-- /mc:block -->
+
+<!-- mc:block id="pkg.jvm.tunnels-e2e" -->
+## Tunnels, end-to-end encryption, and built-in Router clients
+
+### Tunnel credentials and key pinning
+
+A tunnel credential (`mtun_` or `mtun_e2e.`) scopes a `Mesh` to a single target instance (`instance_id` is supplied by the `Router`). With `e2eKey` set, every call's payloads, metadata, and error messages/details are sealed end-to-end (`Noise_NK_25519_AESGCM_SHA256` by default):
 
 ```kotlin
 val mesh = Mesh(
     Router("wss://router.example.com"),
     MeshOptions(tunnel = credential, e2eKey = instancePublicKey), // both from your issuer
 )
-val sessions = SessionsClient(mesh)                // the Router supplies instance_id
+val sessions = SessionsClient(mesh)
 ```
 
-The client starts the handshake (`Noise_NK_25519_AESGCM_SHA256` unless it
-authenticates itself, below) towards the pinned key, never towards a key the
-Router offers; a wrong key fails with a non-retryable
-`UnauthenticatedException` (`reason = "e2e_handshake_failed"`) and never
-falls back to plaintext. An end-to-end credential without `e2eKey`,
-or a key with a plain credential, is refused when the `Mesh` is constructed.
-When the instance restarts and loses its sessions, the client handshakes
-again on a new connection and retries a unary call once
-(`e2e_session_unknown`). A revoked tunnel's calls fail with
-`UnauthenticatedException` and `reason = "tunnel_revoked"`, and later calls
-fail at once with the same error.
+- **Pre-connect agreement**: `Mesh` throws `IllegalArgumentException` synchronously if more than one of `token`/`credentials`/`tunnel` is set, if `mtun_` is passed via `token`/`credentials`, if `mtun_e2e.` lacks `e2eKey`, or if `e2eKey` is set without an `mtun_e2e.` tunnel credential.
+- **No downgrade**: the client always handshakes towards the pinned `e2eKey` (never a key offered by the `Router`) and never falls back to plaintext. Calls to `meshcall.router.*` stay unsealed; clear content frames arriving on a sealed call fail with `UnauthenticatedException` (`reason` `e2e_frame_rejected`).
 
-### Client authentication and pairing
+### Client authentication (`IK`) and one-time pairing (`IKpsk2`)
 
-By default the client has no key of its own and the Router alone decides who
-may connect. A client that keeps an X25519 key pair authenticates itself to
-the instance too (`Noise_IK_25519_AESGCM_SHA256`), so the instance can refuse
-every client it does not know, and services that require it
-(`require_e2e_peer`) answer only such clients; others get
-`PermissionDeniedException` with `reason = "e2e_peer_required"`.
+To authenticate the client to the instance with its own X25519 key (`Noise_IK_25519_AESGCM_SHA256`), generate a key pair once and pass `E2EIdentity`:
 
 ```kotlin
-val key = E2EKeyPair.generate()                // once; keep key.privateKey in the app's secure storage
+val key = E2EKeyPair.generate() // store key.privateKey securely
+val pub = E2EKeyPair.publicKey(key.privateKey)
+
 val mesh = Mesh(
     Router("wss://router.example.com"),
     MeshOptions(
         tunnel = credential,
-        e2eKey = instancePublicKey,            // the issuer's, or the one the app pinned itself
+        e2eKey = instancePublicKey,
         e2eIdentity = E2EIdentity(key.privateKey, instanceId),
     ),
 )
 ```
 
-To be accepted the first time, the client pairs: the instance's owner hands it,
-out of band and never through the Router (for example in a QR code on the
-instance's device), the instance's id and public key, a pairing id and a
-one-time 32-byte PSK. The app may use that instance id and key instead of the
-issuer's; the issuer still pins the key when it opens the tunnel.
+For first-time out-of-band pairing (e.g., from a QR code on the instance's device, never through the `Router`), attach `E2EPairing(id, psk)`:
 
 ```kotlin
 val identity = E2EIdentity(key.privateKey, qr.instanceId, E2EPairing(qr.pairingId, qr.psk))
-val mesh = Mesh(router, MeshOptions(tunnel = credential, e2eKey = qr.instanceKey, e2eIdentity = identity))
-mesh.connect()                                 // pairs, or throws
+val mesh = Mesh(
+    Router("wss://router.example.com"),
+    MeshOptions(tunnel = credential, e2eKey = qr.instanceKey, e2eIdentity = identity),
+)
+mesh.connect() // runs Noise_IKpsk2_25519_AESGCM_SHA256 + confirmation
 ```
 
-From Java: `new E2EIdentity(privateKey, instanceId).withPairing(new E2EPairing(id, psk))`
-and `MeshOptions.DEFAULT.withTunnel(…).withE2eKey(…).withE2eIdentity(identity)`.
+Java builders: `new E2EIdentity(privateKey, instanceId).withPairing(new E2EPairing(id, psk))` and `MeshOptions.DEFAULT.withTunnel(…).withE2eKey(…).withE2eIdentity(identity)`.
 
-The first connection handshakes with `Noise_IKpsk2_25519_AESGCM_SHA256` and
-confirms the pairing before any call; the instance may wait for a person to
-accept the client, so the confirmation has 120 s (the handshake itself keeps
-`handshakeTimeoutMs`). Once confirmed, every later handshake of the same `Mesh`
-(reconnects included) uses IK with the same key. The pairing is then spent:
-store that the key is paired and construct later `Mesh`es without the pairing.
-A pairing that was never confirmed is tried again on the next connection until
-the instance refuses it. An unknown key, a spent pairing or a wrong PSK fail
-with a non-retryable `UnauthenticatedException` (`reason =
-"e2e_handshake_failed"`; the instance does not say which). The client never
-falls back to NK. An `e2eIdentity` without `e2eKey`, a private key or PSK that
-is not 32 bytes of base64url, an empty instance id or a pairing id outside 1 to
-128 bytes are refused before connecting.
+- **Handshake & confirmation**: the first connection uses `Noise_IKpsk2_25519_AESGCM_SHA256` and confirms pairing before any call (`120s` confirmation timeout plus client deadline grace, allowing interactive human approval). After confirmation, all subsequent handshakes on that `Mesh` (including reconnects) automatically switch to `Noise_IK_25519_AESGCM_SHA256`. Persist the paired state and omit `pairing` for new `Mesh` instances. The client never falls back from `IK` or `IKpsk2` to `NK`.
+- **Pre-connect validation & redaction**: `e2eIdentity` without `e2eKey`, non-32-byte base64url keys/PSK, empty `instanceId`, or `pairing.id` outside `1`–`128` UTF-8 bytes throw `IllegalArgumentException` at construction. `E2EKeyPair`, `E2EIdentity`, and `E2EPairing` mask secrets in `toString()`.
+- **E2E failure & recovery contract**:
 
-X25519 comes from BouncyCastle's pure-Java RFC 7748 code, called directly
-(no JCA provider is registered, so it does not clash with Android's built-in
-copy). JCA's `XDH` needs Android API 33. AES-256-GCM, SHA-256 and HMAC come
-from JCA, available on every Android level. The NK, IK and IKpsk2 handshakes
-are checked against the same published Noise test vectors as the conformance
-harness, and the MeshCall requests, session ids and pairing confirmation
-against its `e2e_handshakes.json`.
-BouncyCastle is kept instead of a hand-written RFC 7748: its field arithmetic
-is constant-time and maintained, and R8 removes the rest of the jar (above).
+| Exception (`code`) | `reason` / `details.stage` | Retryable | Trigger & recovery |
+| --- | --- | --- | --- |
+| `UnauthenticatedException` (`unauthenticated`) | `pairing_unknown` | `false` | Unknown, already spent, or expired `pairing_id` (distinct from `e2e_handshake_failed`). Obtain a new out-of-band pairing. |
+| `UnauthenticatedException` (`unauthenticated`) | `e2e_handshake_failed` | `false` | Unknown client key (`IK`), wrong PSK (`IKpsk2`), or wrong pinned `e2eKey`. Re-pair or verify pinned keys. |
+| `PermissionDeniedException` (`permission_denied`) | `e2e_peer_required` | `false` | Service requires client authentication (`require_e2e_peer`), but the tunnel used `NK`. Supply `e2eIdentity`. |
+| `UnauthenticatedException` (`unauthenticated`) | `e2e_session_unknown` | `false` | Instance restarted and lost its E2E session table. The client drops only that connection, re-handshakes on a new connection, and automatically retries `unary` calls **once**; streams fail and must be re-collected. |
+| Any non-auth `MeshCallException` | `details["stage"] == "e2e_handshake"` | Varies | Transport loss, deadline, or `Router` error during handshake or confirmation; `stage` is preserved in `details`. |
+| `UnauthenticatedException` (`unauthenticated`) | `tunnel_revoked` (close `4401`) | `false` | Tunnel was revoked. Cached on the `Mesh`; request a new tunnel credential from your issuer. |
 
-## Calls, errors, deadlines
+### Built-in Router clients (`mesh.registry`, `mesh.auth`, `mesh.tunnels`)
 
-- `CallOptions` (`withTimeoutMs`, `withIdleTimeoutMs`, `withMetadata` /
-  `withMetadataEntry`, `withIdempotencyKey`, `withIdempotent`, `withInstance`)
-  apply per call or through `withOptions` on a `Mesh` or generated client.
-  `meshcall-` metadata keys are refused locally (`reserved_metadata`).
-- Every protocol code has its exception: `InvalidArgumentException` (with
-  `violations`), `DeadlineExceededException`, `UnavailableException`,
-  `CallCancelledException`, …; application codes stay `MeshCallException`.
-  `source`, `reason`, `instanceId` and `attempts` read the `details` keys.
-- `timeoutMs` covers connecting and the call. The client fails locally
-  `max(1 s, 10 %)` after the server's deadline would have fired
-  (`source = "client"`) and sends `call.cancel`. `idleTimeoutMs` bounds the
-  gap between output items (`reason = "idle"`).
-- Cancelling the calling coroutine (or leaving a `Flow` collection early)
-  sends `call.cancel`. A server stream is a cold `Flow`: each collection opens
-  one call, so `watch(id).retry { it is UnavailableException }` re-watches
-  after a drop. `collectWithTrailers { … }` returns the server's trailers.
-- The retry policy re-sends a failed **unary** call when the error is
-  retryable, its code is in the policy's set (`unavailable`,
-  `resource_exhausted`), and the method is idempotent or the call carries an
-  idempotency key. Streams are never retried.
-- Frames over `maxFrameSize` (64 MiB) are not sent; only that call fails
-  (`resource_exhausted`, `frame_too_large`). OkHttp cannot send a single
-  message over 16 MiB, so on the JVM that is the effective outgoing limit;
-  stream larger data.
+> [!NOTE]
+> All three built-in Router clients expose **Kotlin `suspend` methods only** — there are **no Java `*Async` wrappers**.
 
-## Connections, reconnect and Android lifecycle
+| Property | Built-in Router service | Methods (Kotlin `suspend`) |
+| --- | --- | --- |
+| `mesh.registry` (`RegistryClient`) | `meshcall.router.v1.Registry` | `list(options)` → `List<RegistryService>`; `describe(service, options)` → `RegistryService` |
+| `mesh.auth` (`AuthClient`) | `meshcall.router.v1.AuthService` | `whoami(options)` → `RouterIdentity`; `issueToken(scopes, ttlSeconds = 900, principal = null, options)` → `IssuedToken`; `renewToken(tokenId, ttlSeconds, options)` → `RenewedToken`; `listTokens(options)` → `List<TokenInfo>`; `revokeToken(tokenId, options)` → `Boolean` |
+| `mesh.tunnels` (`TunnelsClient`) | `meshcall.router.v1.TunnelService` | `open(instance, scopes, principal, ttlSeconds = 3600, maxConnections = null, e2eKey = null, options)` → `OpenedTunnel`; `revoke(tunnelId, options)` → `Boolean`; `list(options)` → `List<TunnelInfo>` |
 
-One `Mesh` holds one multiplexed WebSocket, opened by the first call (or
-`connect()`). The client pings every 15 s and drops the connection when a
-pong is 10 s late. A lost connection fails the calls on it with retryable
-`unavailable`; the next call reconnects with exponential backoff and jitter
-(`ReconnectPolicy`), waiting at most its own timeout. Calls are never
-replayed automatically. Given several Router URLs, the client tries them in
-order, starting from the last one that worked. A Router that closes the
-connection with 4401 (revoked credentials) or refuses them is reported at
-once and is not retried.
+See [`docs/protocol.md#tunnels`](../docs/protocol.md#tunnels), [`docs/protocol.md#end-to-end-encryption`](../docs/protocol.md#end-to-end-encryption), and [`docs/router.md#built-in-router-services`](../docs/router.md#built-in-router-services) for wire and Router rules.
+<!-- /mc:block -->
 
-`close()` drops the connection, and the `Mesh` stays usable: the next call
-connects again. That is the whole background/foreground recipe:
+<!-- mc:block id="pkg.jvm.errors-policies" -->
+## Errors, options, policies, and interceptors
+
+### Exception hierarchy
+
+- **Synchronous configuration errors** throw `IllegalArgumentException` before any I/O (empty/non-`ws(s)://` `Router` URL, conflicting `token`/`credentials`/`tunnel`, invalid E2E/pairing keys or agreement, non-positive limits, invalid `CallOptions`, or invalid policies).
+- **RPC and runtime errors** inherit from `MeshCallException` (`code: String`, `message`, `retryable: Boolean`, `details: JsonObject?`, plus `.source`, `.reason`, `.instanceId`, `.attempts`). `MeshCallException.fromCode` maps all 10 standard protocol codes (`ErrorCode.*`) to dedicated subclasses; custom application codes stay plain `MeshCallException`:
+
+| Exception subclass | `ErrorCode` constant (wire `code`) | Extra fields / notes |
+| --- | --- | --- |
+| `InvalidArgumentException` | `ErrorCode.INVALID_ARGUMENT` (`invalid_argument`) | `.violations: List<Violation>` (`path`, `code`, `message`); local `meshcall-*` metadata keys fail with `reserved_metadata` (empty key → `invalid_metadata`) |
+| `MethodNotFoundException` | `ErrorCode.METHOD_NOT_FOUND` (`method_not_found`) | — |
+| `UnauthenticatedException` | `ErrorCode.UNAUTHENTICATED` (`unauthenticated`) | Close `4401` (`tunnel_revoked`, `tunnel_closed`, `key_changed`, `token_revoked`) is cached so later calls fail immediately |
+| `PermissionDeniedException` | `ErrorCode.PERMISSION_DENIED` (`permission_denied`) | Close `1008` maps to `policy_violation`; close `4403` maps like HTTP `403` |
+| `DeadlineExceededException` | `ErrorCode.DEADLINE_EXCEEDED` (`deadline_exceeded`) | Local timeout sets `source = "client"`; stream idle timeout sets `reason` `idle` |
+| `CallCancelledException` | `ErrorCode.CANCELLED` (`cancelled`) | **Not** a coroutine `CancellationException` so callers can catch peer cancellations as regular errors |
+| `UnavailableException` | `ErrorCode.UNAVAILABLE` (`unavailable`) | Connection drops set `retryable = true`; close `4503` maps like HTTP `503` |
+| `ResourceExhaustedException` | `ErrorCode.RESOURCE_EXHAUSTED` (`resource_exhausted`) | Oversized frames fail only that call with `frame_too_large`; close `4429` maps like HTTP `429` |
+| `ProtocolErrorException` | `ErrorCode.PROTOCOL_ERROR` (`protocol_error`) | `.violations: List<Violation>`; deserialization mismatches set `invalid_response` or `invalid_output_item` |
+| `InternalException` | `ErrorCode.INTERNAL` (`internal`) | — |
+
+### Options and policy defaults
+
+From Java, start from `MeshOptions.DEFAULT` and chain `.withToken(...)`, `.withCredentials(...)`, `.withTunnel(...)`, `.withE2eKey(...)`, `.withE2eIdentity(...)`, `.withPeerId(...)`, `.withPingIntervalMs(...)`, `.withPingTimeoutMs(...)`, `.withDeadlineGraceMs(...)`, `.withHandshakeTimeoutMs(...)`, `.withMaxFrameSize(...)`, `.withHttpClient(...)`, `.withInterceptors(...)`, `.withReconnect(...)`, `.withRetry(...)`.
+
+| Type & property | Default | Bounds & behavior |
+| --- | --- | --- |
+| `MeshOptions.token` / `credentials` / `tunnel` | `null` | Set at most one (`RouterCredentials.bearer(...)` or `.basic(...)`); sent in the WebSocket `Authorization` upgrade header |
+| `MeshOptions.peerId` | `null` → random UUID hex | 32-char lowercase hex ID when omitted |
+| `MeshOptions.pingIntervalMs` / `pingTimeoutMs` | `15_000L` (`15s`) / `10_000L` (`10s`) | `pingIntervalMs = null` or `0` disables keepalive; `pingTimeoutMs > 0` |
+| `MeshOptions.deadlineGraceMs` | `null` → `max(1s, 10%)` | Local wait past `CallOptions.timeoutMs` before sending `call.cancel`; must be `>= 0` |
+| `MeshOptions.handshakeTimeoutMs` | `10_000L` (`10s`) | Must be `> 0`; pairing confirmation uses `120s` (+ client grace) |
+| `MeshOptions.maxFrameSize` | `64 MiB` (`DEFAULT_MAX_FRAME_SIZE`) | Must be `> 0`; **OkHttp caps any single outgoing message at `16 MiB`** (stream larger payloads) |
+| `MeshOptions.httpClient` | `null` → lazy shared `OkHttpClient` | **On Android, pass your app's shared `OkHttpClient`** so MeshCall reuses its dispatcher and connection pool instead of spinning up a second pool |
+| `MeshOptions.interceptors` | `emptyList()` | Kotlin `suspend` `ClientInterceptor` only (outermost first; wraps each retry attempt; mutates `info.options` and reads `info.trailers` after `next`) |
+| `CallOptions` (`CallOptions.DEFAULT`) | All `null` / `idempotent = false` | Immutable `.withTimeoutMs`, `.withIdleTimeoutMs`, `.withMetadata`, `.withMetadataEntry`, `.withIdempotencyKey` (`1`–`128` bytes), `.withIdempotent`, `.withInstance` |
+| `ReconnectPolicy` (`ReconnectPolicy.DEFAULT`) | `enabled = true`, `100ms` → `30s`, `2.0x`, `±20%` jitter, `maxAttempts = null` | Unlimited attempts after initial connect until closed or call `timeoutMs`; `initialDelayMs > 0`, `maxDelayMs >= initialDelayMs`, `multiplier >= 1`, `jitter` in `0.0..1.0` |
+| `RetryPolicy` (`RetryPolicy.DEFAULT`) | `enabled = true`, `3` attempts, `100ms` → `2s`, `2.0x`, `±20%` jitter, `{unavailable, resource_exhausted}` | Retries **only `unary`** calls with `retryable == true` when `idempotent == true` or `idempotencyKey != null`; sets `.attempts` when `> 1`; use `RetryPolicy.DISABLED` to turn off. Streams never retry |
+
+See [`docs/protocol.md#errors-and-close-codes`](../docs/protocol.md#errors-and-close-codes) and [`docs/protocol.md#idempotency-keys-and-retries`](../docs/protocol.md#idempotency-keys-and-retries) for protocol rules.
+<!-- /mc:block -->
+
+<!-- mc:block id="pkg.jvm.lifecycle-failover" -->
+## Connections, cluster failover, and Android lifecycle
+
+### Lazy connect, static URLs, and cluster `Endpoints/list` failover
+
+- **Lazy or eager connect**: `Mesh` opens its single multiplexed WebSocket on the first call, or eagerly via `mesh.connect()` / `Mesh.connect(router, options)` (Java: `mesh.connectAsync()`). Calling `Router()` with no arguments reads `MESHCALL_ROUTER_URL` or defaults to `ws://127.0.0.1:8765`.
+- **Static failover**: pass multiple `Router` URLs via `Router(listOf("wss://a", "wss://b"))`.
+- **Automatic cluster endpoint discovery (`meshcall.router.v1.Endpoints/list`)**: after connecting, `Mesh` polls `meshcall.router.v1.Endpoints/list` (`5s` per-request timeout; stops on `method_not_found`, retries after `5s` on transient errors).
+  - Refresh cadence honors `refresh_after_seconds` clamped to `>= 1s` (`1_000L` ms, no upper clamp; defaults to `60s` / `60_000L` ms).
+  - Excludes the active URL/answering node and **never downgrades `wss://` to `ws://`**.
+  - On reconnect after a loss, candidate order is: **discovered alternate edges first → remaining static configured URLs (from the rotated cursor) → previously active URL last** (deduplicated).
+  - Inspect the current or most recently used endpoint via `mesh.endpoint`.
+
+### `close()` reusability and Android background/foreground lifecycle
+
+`mesh.close()` (implements `AutoCloseable`) drops the socket on the owning `Mesh` (no-op on `withOptions` views) and fails in-flight calls with `unavailable`, while keeping the `Mesh` **reusable**: the next call reconnects (and re-handshakes E2E tunnels). Because server streams are cold `Flow`s, re-collecting opens a fresh stream:
 
 ```kotlin
-class SessionsViewModel(private val mesh: Mesh) : ViewModel() {
+class SessionsViewModel(private val mesh: Mesh, private val sessions: SessionsClient) : ViewModel() {
     private var watching: Job? = null
 
-    fun onForeground() {                     // ProcessLifecycleOwner ON_START
+    fun onForeground() { // ProcessLifecycleOwner ON_START
         watching = viewModelScope.launch {
             sessions.watch(id)
                 .retryWhen { e, _ -> e is UnavailableException && e.retryable }
-                .collect { event -> cache.apply(event) }   // snapshot, then whole-item replacements
+                .collect { event -> cache.apply(event) }
         }
     }
 
-    fun onBackground() {                     // ON_STOP
-        watching?.cancel()                   // call.cancel for the stream
-        mesh.close()                         // release the socket; nothing is replayed later
+    fun onBackground() { // ON_STOP
+        watching?.cancel() // sends call.cancel
+        mesh.close()       // releases socket; Mesh remains reusable
     }
 }
 ```
 
-When the app returns, collecting again reconnects (and re-handshakes an
-end-to-end tunnel) and the server sends a fresh snapshot. If the OS froze the
-process without closing the socket, keepalive notices within
-`pingIntervalMs + pingTimeoutMs`. Calling `close()` in the background avoids
-that wait.
+### Foreground liveness probe (`checkConnection`)
 
-An app that keeps its streams open while briefly in the background calls
-`checkConnection()` when it returns (`onResume`, or `checkConnectionAsync()`
-from Java) instead. It pings the Router and waits at most `timeoutMs`
-(default 3 s, capped at `pingTimeoutMs`). A connection the system cut while the
-app was suspended is dropped at once, so its streams fail with a retryable
-`unavailable` and the `retryWhen` above re-subscribes. It returns whether a live
-connection answered, and never connects by itself.
+If your app keeps streams open across brief background intervals instead of calling `close()`, call `mesh.checkConnection(timeoutMs = 3_000L)` (Java: `mesh.checkConnectionAsync(3_000L)`) in `onResume`:
 
 ```kotlin
 override fun onResume() {
     super.onResume()
-    lifecycleScope.launch { mesh.checkConnection() }
+    lifecycleScope.launch { mesh.checkConnection() } // default timeoutMs: 3_000L
 }
 ```
 
-## What differs from the other runtimes
+- Sends an immediate `ping` and waits up to `min(timeoutMs, pingTimeoutMs)` (default `3s`).
+- Returns `Boolean` indicating whether a live connection answered, and **never initiates a new connection** when disconnected.
+- Drops a frozen/dead socket immediately so active streams fail with retryable `unavailable` and `retryWhen` re-subscribes without waiting for the `15s + 10s` keepalive window.
 
-- Client only: no `mount` / `serve`.
-- WebSocket only: `http(s)://` Routers (the HTTP call mapping), `unix://` and
-  `pipe://` are refused with a hint.
-- Outgoing frames are limited to 16 MiB by OkHttp (see above).
-- Responses and items are validated by decoding them into the generated
-  classes, the way Python clients validate through Pydantic. A mismatch is
-  `ProtocolErrorException` with `reason = "invalid_response"` or
-  `"invalid_output_item"`.
+See [`docs/protocol.md#cluster-endpoint-discovery`](../docs/protocol.md#cluster-endpoint-discovery) and [`docs/protocol.md#liveness`](../docs/protocol.md#liveness) for protocol details.
+<!-- /mc:block -->
 
-## Develop
+<!-- mc:block id="pkg.jvm.differences" -->
+## Differences from full-stack runtimes
+
+| Capability | `meshcall-jvm` | Full-stack runtimes (`meshcall-py`, `meshcall-ts`, `meshcall-go`) |
+| --- | --- | --- |
+| **Service hosting & `LocalRouter`** | Client-only; no `mount` / `serve` or `LocalRouter` | Client + Server + `LocalRouter` |
+| **Transports & outbound frame cap** | `ws://` and `wss://` only (`http(s)://`, `unix://`, `pipe://` rejected with a hint); OkHttp caps a single outgoing WebSocket message at `16 MiB` (even though `DEFAULT_MAX_FRAME_SIZE` is `64 MiB`) | `ws(s)://`, `http(s)://`, `unix://`, `pipe://`, Direct server; full `64 MiB` ceiling |
+| **Dynamic `CredentialSource`** | Not yet supported (`#83`); static `token` / `credentials` / `tunnel` only | Supported (refresh on reconnect / auth errors) |
+| **Java interop scope** | Generated clients have `*Async` wrappers, but built-in `mesh.registry`, `mesh.auth`, `mesh.tunnels`, and `ClientInterceptor` are **Kotlin `suspend`-only** (no Java `*Async`) | N/A |
+| **OpenTelemetry** | No built-in OpenTelemetry package | `meshcall[otel]` (Python), `meshcall/otel` (TS Node) |
+| **X25519 on Android API 24–32** | Calls BouncyCastle's pure-Java RFC 7748 `X25519` directly without registering a JCA Provider (avoiding clashes with Android's built-in provider; JCA `XDH` requires Android API 33+). AES-256-GCM, SHA-256, and HMAC use JCA on all API 24+ levels | Platform/stdlib crypto |
+| **Payload validation** | Validates by decoding through `kotlinx.serialization` (`MeshCallJson`), throwing `ProtocolErrorException` (`invalid_response` / `invalid_output_item`), not full JSON Schema keyword validation | Full JSON Schema validation in TS; Pydantic in Python; schema validation in Go |
+
+See [`docs/architecture.md#6-runtime-feature-matrix`](../docs/architecture.md#6-runtime-feature-matrix) for the complete 6-runtime comparison.
+<!-- /mc:block -->
+
+<!-- mc:block id="pkg.jvm.verify-links" -->
+## Verification and documentation
+
+Run Gradle verification from `meshcall-jvm/` (or `scripts/check.sh jvm` from the repository root):
 
 ```bash
 cd meshcall-jvm
-./gradlew build      # compile, unit tests, integration tests, Kotlin codegen goldens
-./gradlew :examples:run   # the showcase demo's Kotlin client (MESHCALL_ROUTER_URL)
+./gradlew build          # compile, unit tests, conformance integration tests, Kotlin codegen goldens
+./gradlew :examples:run  # showcase demo's Kotlin client (uses MESHCALL_ROUTER_URL)
 ```
 
-The integration tests run in the shared client conformance environment:
-Gradle builds `meshcall-conformance` and the Go conformance fixture with
-`go build`, and the tests start `meshcall-conformance env --fixture …`, which
-runs a Router plus fixture and takes `restart_router` / `pause_router` /
-`restart_fixture` commands. Each scenario is marked
-`// conformance-scenario: <id>`, and `go test ./conformance/...` in
-`meshcall-router` checks that every client scenario is covered. Set
-`MESHCALL_FIXTURE` to a command to run against another fixture (for example
-the Python one) and `MESHCALL_CONFORMANCE_BINARY` to use a prebuilt binary.
-Without Go they are skipped. The `examples` module holds the
-generated showcase client (`scripts/regenerate.sh kotlin`, drift-checked in
-CI) with a Kotlin and a Java caller. The `:meshcall` tests also compile every
-Kotlin golden under `meshcall-router/internal/codegen/testdata`.
+From the repository root:
+
+```bash
+scripts/check.sh jvm
+scripts/regenerate.sh kotlin
+```
+
+Integration tests run against the shared client conformance harness (`meshcall-conformance env`, see [`meshcall-router/conformance/CLIENTS.md`](../meshcall-router/conformance/CLIENTS.md)): Gradle builds `meshcall-conformance` and the Go fixture with `go build` (skipped if Go is unavailable), verifies all client scenarios marked `// conformance-scenario: <id>`, compiles every Kotlin golden under `meshcall-router/internal/codegen/testdata`, and checks Noise `NK` / `IK` / `IKpsk2` handshakes against the shared test vectors and `e2e_handshakes.json`. Set `MESHCALL_FIXTURE` to test against another runtime's fixture, or `MESHCALL_CONFORMANCE_BINARY` to use a prebuilt harness binary.
+
+### Related documentation
+
+- [MeshCall overview](../README.md)
+- [Protocol specification](../docs/protocol.md)
+- [Runtime architecture](../docs/architecture.md)
+- [Building a client-only runtime](../docs/client-runtimes.md)
+- [Developer guide](../docs/guide.md)
+- [Client conformance harness](../meshcall-router/conformance/CLIENTS.md)
+<!-- /mc:block -->

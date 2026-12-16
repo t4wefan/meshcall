@@ -1,142 +1,219 @@
+<!-- mc:block id="pkg.router.overview" -->
 # meshcall-router
 
 **English** | [简体中文](./README.zh-CN.md)
 
-The standalone Go implementation of MeshCall's Router. Python, TypeScript
-and Go (`LocalRouter` / `StartLocalRouter`) start this executable as a child
-process when managing a local Router; the language SDKs do not implement
-routing.
+The standalone Go implementation of the MeshCall Router (`meshcall-router`) and CLI (`meshcall`). Python, TypeScript, and Go SDKs (`LocalRouter` / `StartLocalRouter`) spawn `meshcall-router` as a child process for local routing; language SDKs do not re-implement routing.
 
-## Build and run
+| Dimension | Specification |
+| --- | --- |
+| **Binaries** | `meshcall-router` (Router daemon + `hash-password` / `new-api-key`) and `meshcall` (CLI: `router inspect`, `call`, `token renew`, `generate`, `export`, `init`, `version`) |
+| **Build requirement** | Go `1.26.0`+ (source builds only; prebuilt binaries need no Go toolchain) |
+| **Prebuilt targets** | 14 OS/arch pairs — Linux (`amd64`, `arm64`, `386`, `armv7`, `riscv64`, `ppc64le`, `s390x`), macOS (`amd64`, `arm64`), Windows (`amd64`, `arm64`, `386`), FreeBSD (`amd64`, `arm64`) with `checksums.txt` |
+| **Transports** | `ws://` / `wss://` (via TLS reverse proxy), `http://` / `https://` (`/v1/`), `unix://` (Linux/macOS/FreeBSD), `pipe://` (Windows) |
+| **Built-in services** | `meshcall.router.v1.Registry`, `meshcall.router.v1.AuthService`, `meshcall.router.v1.TunnelService`, `meshcall.router.v1.Endpoints` (plus instance-side `meshcall.router.v1.TunnelHost`) |
+| **Docker image** | `FROM scratch`, static binary (`CGO_ENABLED=0`), runs as UID/GID `65532`, exposes port `8765` |
+<!-- /mc:block -->
 
-From the monorepo root, with Go 1.26 or newer:
+<!-- mc:block id="pkg.router.install-ready" -->
+## Installation, resolution, and readiness
 
-```bash
-go -C meshcall-router build -trimpath -o bin/meshcall-router ./cmd/meshcall-router
-./meshcall-router/bin/meshcall-router --host 127.0.0.1 --port 8765
-```
+### Distribution and building from source
 
-Only building requires Go. Each tagged release publishes prebuilt binaries for
-Linux (amd64, arm64, 386, armv7, riscv64, ppc64le, s390x), macOS (amd64,
-arm64), Windows (amd64, arm64, 386) and FreeBSD (amd64, arm64) with
-a `checksums.txt`, and the
-same binaries are bundled into the SDK packages (`scripts/release/bundle.sh`):
-a PyPI platform wheel per target and an npm `meshcall-router-<os>-<cpu>`
-package that `meshcall` lists as an optional dependency. Installing the SDK
-therefore installs the binaries. The download path is used as a fallback for
-platforms without a bundle; it fetches the release that matches the SDK
-version into the per-user cache (`~/.cache/meshcall/router/<version>/`,
-honouring `XDG_CACHE_HOME`), verifying the SHA-256 first:
+Each tagged release publishes 14 prebuilt archives (each containing `meshcall-router` and `meshcall` side by side) with a `checksums.txt`. `scripts/release/bundle.sh` bundles those same binaries into the SDK packages: platform wheels (`meshcall/bin/`) on PyPI and optional `meshcall-router-<os>-<cpu>` dependencies on npm. Installing an SDK installs both binaries automatically.
+
+On platforms without a bundled wheel or npm package, download the matching release into the per-user cache (`~/.cache/meshcall/router/<version>/`, honouring `XDG_CACHE_HOME`) with SHA-256 verification:
 
 ```bash
 uv run meshcall router install      # Python
 npx meshcall router install         # Node
 ```
 
-The archive holds two binaries, `meshcall-router` and the `meshcall` CLI
-(`generate`, `export`, `router inspect`, `call`, `init`), installed side by
-side. `uv run meshcall …` and `npx meshcall …` are thin launchers that run
-the CLI (installing it on first use); they answer only `router install` and
-`router path` themselves.
+`uv run meshcall …` and `npx meshcall …` are thin launchers: they handle only `router install` and `router path` themselves, and exec the Go `meshcall` binary for every other command (installing it on first use if needed).
 
-Launchers resolve the binary in this order: `MESHCALL_ROUTER_BINARY` or an
-explicit `binary_path` / `binaryPath`; the bundled binary (the wheel's
-`meshcall/bin/`, or the npm platform package); the per-user cache; `meshcall-router/bin` of the source checkout that contains the SDK;
-`meshcall-router` on `PATH`. The working directory is never searched.
-`meshcall router path` prints the resolved binary. Launchers never build or
-fall back to a language-specific Router.
-
-The CLI defaults to `127.0.0.1` and an automatically selected port. It prints one
-`router.ready` JSON line on stdout after binding. Diagnostics go to stderr.
-SIGINT/SIGTERM drain the Router first: new calls fail with retryable
-`unavailable` (`reason: "router_draining"`) and idle connections close with
-1001; calls still in flight after `--shutdown-timeout` (default `10s`; `0`
-ends them at once) end with retryable `unavailable`
-(`reason: "router_shutdown"`). A second signal skips the
-wait. See [Router shutdown](../docs/protocol.md#router-shutdown). SDKs additionally use
-`--shutdown-on-stdin-close` so an abruptly terminated parent does not leave a
-Router running. `LocalRouter` / `StartLocalRouter` wait for readiness, bound startup/shutdown waits,
-reap failed children, and can restart after a failed bind.
-
-`--metrics-listen 127.0.0.1:9464` serves Prometheus metrics on a separate
-listener (off by default); see [Router metrics](../docs/router.md#metrics).
-
-Use `--unix-socket /tmp/meshcall.sock` instead of `--host` / `--port` for the
-local transport on Linux, macOS and FreeBSD. Existing paths are never replaced.
-Shutdown removes the socket only when it is still the file owned by this Router.
-On Windows the local transport is a named pipe instead: `--pipe meshcall`
-listens on `\\.\pipe\meshcall`, reachable only by the same user, SYSTEM and
-Administrators. Each flag is refused on the other platform with a hint, and
-`router.ready` reports `unix_path` or `pipe`. Clients and the CLI address
-them as `unix:///tmp/meshcall.sock` and `pipe://meshcall`.
-
-`--deadline-grace` (default `500ms`) is added to every call's `timeout_ms`
-before the Router enforces it, so the service's own `deadline_exceeded`
-normally wins and the Router only steps in for an instance that has stopped
-answering. `--idle-timeout` (default `45s`) closes any connection that sends
-nothing for that long; clients and services keep healthy connections alive
-with protocol pings every 15 s. `--breaker-threshold` (default `5`) and
-`--breaker-cooldown` (default `10s`) configure the per-instance circuit
-breaker. See [the protocol](../docs/protocol.md#timeouts).
-`--max-connections` (default `10000`) bounds open WebSocket connections;
-past it new upgrades get `503` with `Retry-After`. HTTP calls are not
-counted; `--http-max-inflight` bounds them. `--max-calls-per-connection`
-(default `1000`, `0` for no limit) bounds the calls one connection has in
-flight; past it a call fails with retryable `resource_exhausted`
-(`reason: "overloaded"`). `--max-frame-size` (default and maximum 64 MiB)
-bounds a frame, and `--outbox-size` (default 256 MiB, at least the frame
-size; `LocalRouter` options `outbox_size` / `outboxSize`) bounds the bytes queued for a
-peer that is not reading before it is disconnected. HTTP
-request bodies must keep arriving within `--idle-timeout` while the Router
-is reading them.
-
-HTTP calls (`/v1/…`, see [the protocol](../docs/protocol.md#http-calls))
-have `--http-default-timeout` (default `30s`), `--http-max-timeout` (no
-maximum by default), `--http-max-inflight` (default `10000`) and
-`--http-cors-origin` (repeatable or comma-separated). `/healthz` and
-`/readyz` are liveness and readiness probes.
-
-## Environment variables
-
-Every flag can be set as `MESHCALL_ROUTER_<FLAG>`: upper case, `-` becomes
-`_` (`--idle-timeout` → `MESHCALL_ROUTER_IDLE_TIMEOUT=30s`,
-`--auth-file` → `MESHCALL_ROUTER_AUTH_FILE`). A flag given on the command
-line wins over its variable; an invalid value fails startup and names the
-variable. `MESHCALL_ROUTER_AUTH` holds the auth document itself (the JSON an
-auth file would contain), for platforms that inject secrets as variables;
-setting it together with an auth file is an error. Routers started by
-`LocalRouter` / `StartLocalRouter` inherit the launching process's
-environment, so these variables apply to them too.
-
-## Authentication
-
-Use `--auth-file /path/to/router-auth.json` (or `MESHCALL_ROUTER_AUTH_FILE`,
-or the document inline in `MESHCALL_ROUTER_AUTH`) to enable account
-authentication.
-See [Router authentication and RPC management](../docs/router.md) for the
-configuration format, scoped temporary tokens, and Python, TypeScript and Go examples.
-Without an auth file, the listener is in development mode; AuthService cannot
-issue tokens. An invalid or empty supplied auth file fails startup.
-
-Without credentials a caller is the reserved `anonymous` user (configurable
-in the auth file, no permissions by default); `--max-anonymous-connections`
-(default `1000`) caps those connections. `new-api-key ID` prints a new API
-key once and the `api_keys` entry (its SHA-256 digest) for the auth file.
-
-`hash-password` reads a password from stdin and prints a salted
-PBKDF2-HMAC-SHA256 hash. For a hidden interactive password prompt:
+To build both binaries from a monorepo checkout (Go `1.26.0`+):
 
 ```bash
-python3 -c 'import getpass,sys; sys.stdout.write(getpass.getpass("Password: "))' \
-  | ./meshcall-router/bin/meshcall-router hash-password
+go -C meshcall-router build -trimpath -o bin/meshcall-router ./cmd/meshcall-router
+go -C meshcall-router build -trimpath -o bin/meshcall ./cmd/meshcall
+./meshcall-router/bin/meshcall-router --host 127.0.0.1 --port 8765
 ```
 
-Copy only the resulting hash into the auth file. Passwords and tokens are sent
-in the WebSocket HTTP handshake, never URL query strings or Router command-line
-arguments. Use `wss://` through a TLS-terminating reverse proxy for network
-deployments; the Go listener itself serves plain WebSocket.
+### Binary resolution order
 
-## Docker
+SDK launchers and `LocalRouter` resolve `meshcall-router` strictly in this order and **never** search the current working directory, build from source, or fall back to a language-specific Router:
+
+1. Explicit `binary_path` / `binaryPath` (or `WithRouterBinary`), or `MESHCALL_ROUTER_BINARY`.
+2. Bundled SDK binary (PyPI wheel `meshcall/bin/` or npm `meshcall-router-<os>-<cpu>`).
+3. Per-user cache (`~/.cache/meshcall/router/<version>/`).
+4. `meshcall-router/bin/` inside the monorepo checkout containing the SDK.
+5. `meshcall-router` on `PATH`.
+
+Run `meshcall router path` to inspect the resolved executable path.
+
+### Startup readiness (`router.ready`)
+
+After binding its listener, `meshcall-router` writes one machine-readable JSON line to **stdout** and sends all diagnostic logs to **stderr**. `LocalRouter` / `StartLocalRouter` wait for this line before returning.
+
+| Field | Presence | Meaning |
+| --- | --- | --- |
+| `kind` | Always | `"router.ready"` |
+| `protocol` | Always | `"meshcall/1"` |
+| `pid` | Always | Process ID of the Router |
+| `host`, `port` | TCP listener | Bound TCP host and resolved port (when `--port 0`, the OS-assigned port) |
+| `unix_path` | `--unix-socket` | Bound Unix domain socket path |
+| `pipe` | `--pipe` | Bound Windows named pipe name (`\\.\pipe\<pipe>`) |
+| `metrics` | `--metrics-listen` | Bound Prometheus metrics TCP address |
+| `node`, `cluster_address` | Cluster mode | Node ID and advertised inter-node link address |
+<!-- /mc:block -->
+
+<!-- mc:block id="pkg.router.cli-ref" -->
+## CLI and flags reference
+
+### Environment variable mapping
+
+Every `meshcall-router` flag **except `--version`** can be set via `MESHCALL_ROUTER_<FLAG>`: uppercase with `-` replaced by `_` (for example, `--idle-timeout` → `MESHCALL_ROUTER_IDLE_TIMEOUT=30s`, `--auth-file` → `MESHCALL_ROUTER_AUTH_FILE`). A flag passed on the command line overrides its environment variable. An invalid environment value fails startup and names the variable. `LocalRouter` / `StartLocalRouter` subprocesses inherit the parent process environment.
+
+### `meshcall-router` flags
+
+#### Listener and transport
+
+| Flag | Environment variable | Default | Behavior |
+| --- | --- | --- | --- |
+| `--host` | `MESHCALL_ROUTER_HOST` | `127.0.0.1` | TCP bind host; mutually exclusive with `--unix-socket` and `--pipe` |
+| `--port` | `MESHCALL_ROUTER_PORT` | `0` | TCP bind port (`0` selects an ephemeral port); mutually exclusive with `--unix-socket` and `--pipe` |
+| `--unix-socket` | `MESHCALL_ROUTER_UNIX_SOCKET` | `""` | Unix domain socket path (Linux, macOS, FreeBSD only; refused on Windows); never overwrites existing paths; removed on exit only if still owned; cannot combine with `--cluster-etcd` |
+| `--pipe` | `MESHCALL_ROUTER_PIPE` | `""` | Windows named pipe `\\.\pipe\<NAME>` (Windows only; refused elsewhere; same-user, `SYSTEM`, and `Administrators` ACL); cannot combine with `--cluster-etcd` |
+
+#### Framing, capacity, deadlines, and lifecycle
+
+| Flag | Environment variable | Default | Behavior |
+| --- | --- | --- | --- |
+| `--max-frame-size` | `MESHCALL_ROUTER_MAX_FRAME_SIZE` | `64 MiB` | Max logical frame bytes (`1..67108864`; `64 MiB` is also the upper bound) |
+| `--outbox-size` | `MESHCALL_ROUTER_OUTBOX_SIZE` | `256 MiB` | Per-peer queued bytes before disconnecting a slow reader (`>= --max-frame-size`) |
+| `--max-connections` | `MESHCALL_ROUTER_MAX_CONNECTIONS` | `10000` | Max open WebSocket connections; excess upgrades get HTTP `503` + `Retry-After` (HTTP calls not counted) |
+| `--max-anonymous-connections` | `MESHCALL_ROUTER_MAX_ANONYMOUS_CONNECTIONS` | `1000` | Cap on unauthenticated (`anonymous`) WebSocket connections within `--max-connections` |
+| `--max-calls-per-connection` | `MESHCALL_ROUTER_MAX_CALLS_PER_CONNECTION` | `1000` | Max concurrent in-flight calls per connection (`0` = unlimited); excess fails with retryable `resource_exhausted` (`overloaded`) |
+| `--deadline-grace` | `MESHCALL_ROUTER_DEADLINE_GRACE` | `500ms` | Added to each call's `timeout_ms` before the Router enforces timeout so the service's `deadline_exceeded` arrives first |
+| `--idle-timeout` | `MESHCALL_ROUTER_IDLE_TIMEOUT` | `45s` | Closes connections silent for this long (peers send `ping` every `15s`); also bounds HTTP request body arrival |
+| `--breaker-threshold` | `MESHCALL_ROUTER_BREAKER_THRESHOLD` | `5` | Consecutive instance failures (`internal`, `unavailable`, or Router deadline) that open the circuit breaker |
+| `--breaker-cooldown` | `MESHCALL_ROUTER_BREAKER_COOLDOWN` | `10s` | Open-circuit exclusion duration before admitting one half-open probe call |
+| `--shutdown-timeout` | `MESHCALL_ROUTER_SHUTDOWN_TIMEOUT` | `10s` | Max drain wait on `SIGTERM`/`SIGINT` before ending in-flight calls (`0` ends them immediately) |
+| `--shutdown-on-stdin-close` | `MESHCALL_ROUTER_SHUTDOWN_ON_STDIN_CLOSE` | `false` | Exit immediately when parent closes stdin (used by `LocalRouter` to prevent orphans) |
+| `--version` | *(none)* | `false` | Print `meshcall-router <version>` and exit; excluded from `MESHCALL_ROUTER_*` mapping |
+
+#### HTTP v1 gateway, metrics, and authentication
+
+The HTTP v1 gateway serves `POST /v1/call/{service}/{method}`, `GET /v1/services`, `GET /v1/openapi.json`, `GET /healthz`, and `GET /readyz`.
+
+| Flag | Environment variable | Default | Behavior |
+| --- | --- | --- | --- |
+| `--http-default-timeout` | `MESHCALL_ROUTER_HTTP_DEFAULT_TIMEOUT` | `30s` | Default timeout for HTTP unary and client-stream calls without `MeshCall-Timeout-Ms` |
+| `--http-max-timeout` | `MESHCALL_ROUTER_HTTP_MAX_TIMEOUT` | `0` | Upper bound on HTTP call timeouts (`0` = no maximum) |
+| `--http-max-inflight` | `MESHCALL_ROUTER_HTTP_MAX_INFLIGHT` | `10000` | Max concurrent HTTP calls; excess requests receive HTTP `429` |
+| `--http-cors-origin` | `MESHCALL_ROUTER_HTTP_CORS_ORIGIN` | `""` | Allowed browser origins (repeatable or comma-separated; `*` allows any); applies to HTTP v1 and cross-origin WebSocket upgrades |
+| `--metrics-listen` | `MESHCALL_ROUTER_METRICS_LISTEN` | `""` | Separate TCP address serving Prometheus `/metrics` (off by default; never on the public port) |
+| `--auth-file` | `MESHCALL_ROUTER_AUTH_FILE` | `""` | Path to JSON account/ACL document; mutually exclusive with inline `MESHCALL_ROUTER_AUTH` |
+| `--token-max-ttl` | `MESHCALL_ROUTER_TOKEN_MAX_TTL` | `720h` (`30d`) | Maximum TTL accepted by `issue_token` and `renew_token` (`>= 1s`; expiry gates new connections only) |
+| `--max-tokens` | `MESHCALL_ROUTER_MAX_TOKENS` | `4096` | Max outstanding temporary tokens (`>= 1`), including expired tokens still holding live connections |
+
+#### Cluster mode (all 16 flags)
+
+Setting `--cluster-etcd` enables multi-node Router cluster mode backed by etcd and inter-node links (`/cluster/v1/link`). **`--cluster-etcd` cannot be combined with `--unix-socket` or `--pipe`.**
+
+| Flag | Environment variable | Default | Behavior |
+| --- | --- | --- | --- |
+| `--cluster-etcd` | `MESHCALL_ROUTER_CLUSTER_ETCD` | `""` | Comma-separated etcd endpoints; enables cluster mode |
+| `--cluster-name` | `MESHCALL_ROUTER_CLUSTER_NAME` | `"meshcall"` | Key-prefix namespace separating clusters sharing one etcd |
+| `--node-id` | `MESHCALL_ROUTER_NODE_ID` | random | Unique cluster node ID (two live nodes cannot share an ID) |
+| `--cluster-listen` | `MESHCALL_ROUTER_CLUSTER_LISTEN` | `""` | Private TCP address accepting `/cluster/v1/link` inter-node links |
+| `--cluster-advertise` | `MESHCALL_ROUTER_CLUSTER_ADVERTISE` | bound `--cluster-listen` | Address other cluster nodes dial |
+| `--cluster-key-file` | `MESHCALL_ROUTER_CLUSTER_KEY_FILE` | `""` | Path to shared cluster HMAC key (`>= 16` bytes); mutually exclusive with `MESHCALL_ROUTER_CLUSTER_KEY` |
+| `--cluster-tls-cert` | `MESHCALL_ROUTER_CLUSTER_TLS_CERT` | `""` | TLS certificate for inter-node cluster links (requires `--cluster-tls-key`) |
+| `--cluster-tls-key` | `MESHCALL_ROUTER_CLUSTER_TLS_KEY` | `""` | TLS private key for inter-node cluster links (requires `--cluster-tls-cert`) |
+| `--cluster-tls-ca` | `MESHCALL_ROUTER_CLUSTER_TLS_CA` | `""` | CA bundle enabling mutual TLS (`mTLS`) on inter-node links |
+| `--cluster-etcd-ca` | `MESHCALL_ROUTER_CLUSTER_ETCD_CA` | `""` | CA certificate for etcd TLS |
+| `--cluster-etcd-cert` | `MESHCALL_ROUTER_CLUSTER_ETCD_CERT` | `""` | Client certificate for etcd mTLS (requires `--cluster-etcd-key`) |
+| `--cluster-etcd-key` | `MESHCALL_ROUTER_CLUSTER_ETCD_KEY` | `""` | Client private key for etcd mTLS (requires `--cluster-etcd-cert`) |
+| `--cluster-lease-ttl` | `MESHCALL_ROUTER_CLUSTER_LEASE_TTL` | `10s` | etcd lease TTL for node membership and instance directory entries |
+| `--cluster-offline-grace` | `MESHCALL_ROUTER_CLUSTER_OFFLINE_GRACE` | `60s` | Window after a node loss during which calls return retryable `instance_offline` |
+| `--cluster-store-grace` | `MESHCALL_ROUTER_CLUSTER_STORE_GRACE` | `5m` | Window during an etcd outage in which cached temporary tokens and tunnels still authenticate new connections |
+| `--cluster-public-url` | `MESHCALL_ROUTER_CLUSTER_PUBLIC_URL` | `""` | Public `ws://` or `wss://` URL(s) advertised via `meshcall.router.v1.Endpoints/list` (repeatable or comma-separated) |
+
+**Environment-only variables** (no CLI flag): `MESHCALL_ROUTER_AUTH` (inline auth JSON), `MESHCALL_ROUTER_CLUSTER_KEY` (inline cluster link key), `MESHCALL_ROUTER_CLUSTER_ETCD_USERNAME`, and `MESHCALL_ROUTER_CLUSTER_ETCD_PASSWORD`.
+
+### `meshcall` CLI reference (all 7 subcommands)
+
+Global flags (accepted before or after the subcommand): `--router URL` (default `MESHCALL_ROUTER_URL` or `ws://127.0.0.1:8765`), `--auth user:pass` (Basic), `--token T` (API key `mk_` or temporary token; rejects `mtun_`), `--tunnel C` (tunnel credential `mtun_`; mutually exclusive with `--auth` and `--token`), `--json` (machine-readable output), and `--timeout D` (default `30s`).
+
+| Subcommand | Purpose and key flags |
+| --- | --- |
+| `router inspect [service]` | List services, instances, breaker/drain health, methods, your tunnels, your tokens, and cluster topology (or one service's contract) |
+| `call svc.method ['{json}']` | Invoke unary, stream, or duplex methods (`--metadata k=v`, `--idempotency-key K`, `--idle-timeout D`, `--instance ID`, `--stdin`, `--http`). **Refuses `mtun_e2e.` tunnel credentials** before sending any unsealed payload (`router inspect` still works) |
+| `token renew TOKEN_ID --ttl D` | Extend a temporary token's expiry (for example `720h`) without rotating its secret or disconnecting active sessions |
+| `generate <contract.json\|module:Class> --output PATH` | Generate typed clients for all 5 targets: `--language python\|typescript\|go\|swift\|kotlin` (plus `--single-file`, `--service`, `--class-name`, `--package-name`, `--package-version`, `--runtime-import`, `--runtime-version`, `--meshcall-requirement`) |
+| `export module:Class --output contract.json` | Export a Python service's portable `.meshcall.json` contract |
+| `init [dir]` | Install the embedded MeshCall coding-agent skill (`--agent universal\|claude\|cursor\|copilot\|windsurf\|all`, `--force`) |
+| `version` | Print `meshcall <version>` and exit |
+
+**Exit codes**: `0` on success; `1` on RPC or runtime failure (structured JSON written to stderr when `--json` is set); `2` on usage, flag, or argument errors.
+
+For exhaustive Router operations, Prometheus metric names, cluster HA internals, and full flag details, see [Router architecture and operations](../docs/router.md#cli-and-flags-reference).
+<!-- /mc:block -->
+
+<!-- mc:block id="pkg.router.auth-tunnels-builtin" -->
+## Authentication, close codes, and built-in services
+
+### Account and ACL configuration
+
+Enable authentication with `--auth-file /path/to/router-auth.json`, `MESHCALL_ROUTER_AUTH_FILE`, or inline `MESHCALL_ROUTER_AUTH` (setting both a file and `MESHCALL_ROUTER_AUTH` fails startup). Without an auth config, the Router runs in development mode and `AuthService` cannot issue tokens.
+
+An auth document defines `users`, `api_keys`, or both — **at least one entry across `users` + `api_keys` is required** (an `api_keys`-only document is valid). Unauthenticated connections map to the reserved `anonymous` user (`roles: ["client"]` only, no `password_hash`, no `register`, zero call permissions unless configured), capped by `--max-anonymous-connections`.
+
+Generate credentials with the Router's helper subcommands:
+
+```bash
+# Salted PBKDF2-HMAC-SHA256 password hash (reads password from stdin)
+python3 -c 'import getpass,sys; sys.stdout.write(getpass.getpass("Password: "))' \
+  | ./meshcall-router/bin/meshcall-router hash-password
+
+# Prints the mk_ API key once to stdout and its SHA-256 api_keys entry to stderr
+./meshcall-router/bin/meshcall-router new-api-key billing-worker
+```
+
+Send credentials only in the HTTP `Authorization` header (or in the `hello` frame for browser WebSockets), never in URL query strings or CLI arguments. `meshcall-router` itself serves plain WebSocket and HTTP; terminate TLS (`wss://` / `https://`) at a reverse proxy for network deployments and disable proxy response buffering for streaming calls.
+
+### WebSocket close codes
+
+| Close code | Trigger | Notes |
+| --- | --- | --- |
+| `4401` | Invalid, expired, or revoked credentials | Carries structured reason `tunnel_revoked`, `tunnel_closed`, `key_changed`, or `token_revoked` when applicable |
+| `4403` | Permission denied at handshake (for example disallowed role) | Non-retryable |
+| `4429` | Temporary connection or auth rate limit reached | Retryable |
+| `4503` | Temporary auth/store outage, or `instance_id_held` (draining or cluster-fenced instance) | Retryable |
+| `1008` | Protocol or policy violation (`policy_violation`, malformed/disallowed frame, registration conflict) | Non-retryable |
+| `1001` | Graceful Router shutdown (`going away`) | Clients reconnect / fail over |
+
+### Built-in Router services
+
+| Service | Methods | Purpose |
+| --- | --- | --- |
+| `meshcall.router.v1.Registry` | `list`, `describe` | Inspect registered services, live instances, breaker/drain status, and widest retained JSON contract |
+| `meshcall.router.v1.AuthService` | `whoami`, `issue_token`, `renew_token`, `list_tokens`, `revoke_token` | Caller introspection and scoped temporary token lifecycle (`principal` injection) |
+| `meshcall.router.v1.TunnelService` | `open`, `revoke`, `list` | Open, revoke, and list instance-scoped tunnels (pairs with instance-side `meshcall.router.v1.TunnelHost`) |
+| `meshcall.router.v1.Endpoints` | `list` | Advertise cluster edge URLs (`--cluster-public-url`) for automatic client/server failover |
+
+See [Accounts, API keys, and ACL configuration](../docs/router.md#accounts-api-keys-and-acl-configuration) and [Errors and close codes](../docs/protocol.md#errors-and-close-codes) for full schemas and rules.
+<!-- /mc:block -->
+
+<!-- mc:block id="pkg.router.docker-prod" -->
+## Docker and production lifecycle
+
+### Running in Docker
+
+The `Dockerfile` produces a minimal `FROM scratch` image containing only the static `meshcall-router` executable (`CGO_ENABLED=0`), running as non-root UID/GID `65532` with default `CMD ["--host", "0.0.0.0", "--port", "8765"]` and port `8765` exposed. Ensure any mounted auth, TLS, or cluster key files are readable by UID/GID `65532`.
+
+Bind-mount configuration:
 
 ```bash
 docker build -t meshcall-router ./meshcall-router
@@ -145,27 +222,54 @@ docker run --rm -p 127.0.0.1:8765:8765 \
   meshcall-router --host 0.0.0.0 --port 8765 --auth-file /config/auth.json
 ```
 
-or, configured entirely through the environment:
+Environment-only configuration (no mounted files):
 
 ```bash
 docker run --rm -p 127.0.0.1:8765:8765 \
-  -e MESHCALL_ROUTER_HOST=0.0.0.0 -e MESHCALL_ROUTER_PORT=8765 \
+  -e MESHCALL_ROUTER_HOST=0.0.0.0 \
+  -e MESHCALL_ROUTER_PORT=8765 \
   -e MESHCALL_ROUTER_AUTH="$(cat router-auth.json)" \
   meshcall-router
 ```
 
-The image contains only the static Go executable and runs as UID/GID 65532.
-Make the mounted auth file readable by that user. Production TLS and any
-replication or deployment supervision belong outside this process.
+### Health probes (`/healthz` and `/readyz`)
 
-## Verification
+Neither probe requires credentials and neither reveals registered services.
+
+| Endpoint | Normal response | Draining / degraded response |
+| --- | --- | --- |
+| `GET /healthz` | `200` `{"status":"ok"}` | `200` while process is alive |
+| `GET /readyz` | `200` `{"status":"ready"}` (standalone) or `{"status":"ready","cluster_store":"up"}` (cluster) | `503` `{"status":"stopping"}` during drain; during an etcd outage in cluster mode returns `200` with `{"status":"ready","cluster_store":"unavailable"}` so load balancers do not drop established connections |
+
+### Graceful `SIGTERM` / `SIGINT` drain
+
+On `SIGTERM` or `SIGINT`, `meshcall-router` drains before exiting:
+
+1. `/readyz` immediately returns `503` (`{"status":"stopping"}`).
+2. New WebSocket upgrades and HTTP calls receive HTTP `503`.
+3. New `call.open` frames on existing connections fail with retryable `unavailable` (`router_draining`).
+4. Idle connections close immediately with WebSocket `1001`; busy connections close once their last in-flight call finishes.
+5. Calls still in flight after `--shutdown-timeout` (default `10s`; `0` skips waiting) fail with retryable `unavailable` (`router_shutdown`) and their instances receive `call.cancel`.
+6. A second signal skips the remaining wait and exits immediately. Subprocess Routers started with `--shutdown-on-stdin-close` terminate immediately when stdin closes.
+
+See [Router shutdown](../docs/protocol.md#router-shutdown), [Prometheus metrics](../docs/router.md#prometheus-metrics), and [Router cluster high availability](../docs/router.md#router-cluster-high-availability).
+<!-- /mc:block -->
+
+<!-- mc:block id="pkg.router.verify-links" -->
+## Verification and related documentation
+
+Run static checks and the race-enabled Go test suite from the monorepo root:
 
 ```bash
 go -C meshcall-router vet ./...
 go -C meshcall-router test -race ./...
 ```
 
-Go tests cover ownership, route cleanup, authentication, scope delegation,
-expiry/revocation, frame scheduling, sticky canonicalization and socket cleanup.
-The Python, TypeScript and Go runtime suites and cross-language suite use the same executable.
-CI builds it once and distributes that exact artifact to all runtime jobs.
+The Go tests cover call ownership, route cleanup, authentication, scope delegation, token expiry/revocation, tunnels, cluster HA/fencing, fair outbox scheduling, sticky canonicalization, HTTP v1, and socket cleanup. Python, TypeScript, Go, Swift, and JVM suites run against this same executable; CI builds it once and distributes the artifact across jobs.
+
+- [MeshCall overview](../README.md)
+- [Router architecture and operations](../docs/router.md)
+- [Protocol specification](../docs/protocol.md)
+- [Runtime architecture](../docs/architecture.md)
+- [Developer guide](../docs/guide.md)
+<!-- /mc:block -->

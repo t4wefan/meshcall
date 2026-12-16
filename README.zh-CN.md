@@ -235,7 +235,7 @@ for await (const tick of client.countdown(3)) {
 
 ### Go、Swift 与 JVM（Kotlin / Java / Android）
 
-- **Go**（[`meshcall-go`](meshcall-go/README.md)）：包含客户端、服务端与 `LocalRouter` 的完整运行时。使用 `--language go --output internal/greeterclient` 生成 Go 客户端，使用 `meshcall.WriteContract` 导出 Go 服务契约。
+- **Go**（[`meshcall-go`](meshcall-go/README.zh-CN.md)）：包含客户端、服务端与 `LocalRouter` 的完整运行时。使用 `--language go --output internal/greeterclient` 生成 Go 客户端，使用 `meshcall.WriteContract` 导出 Go 服务契约。
 - **Swift**（[`meshcall-swift`](meshcall-swift/README.zh-CN.md)）：面向 iOS `16+` / macOS `13+` 的纯客户端运行时，提供 `Codable` 模型、`async` 流、`TunnelGrant` 与 Noise E2E。使用 `--language swift --output Sources/App/Generated` 生成客户端。
 - **Kotlin、Java 与 Android**（[`meshcall-jvm`](meshcall-jvm/README.zh-CN.md)）：面向 JVM `11` / Android `minSdk 24` 的纯客户端运行时，提供 Kotlin 协程/`Flow` 与 Java `CompletableFuture`（`*Async`）接口。使用 `--language kotlin --package-name com.example.greeter --output app/src/main/kotlin/greeter` 生成客户端。
 <!-- /mc:block -->
@@ -342,7 +342,7 @@ uv run --project best-practice demo     # 依赖注入、TypeScript CLI 与 Go �
 | **[Router 与 CLI 指南](meshcall-router/README.zh-CN.md)** | 安装与运维独立的 `meshcall-router` 二进制与 `meshcall` CLI | [Router & CLI Package](meshcall-router/README.md) |
 | **[Python SDK 指南](meshcall-py/README.zh-CN.md)** | Python 运行时安装、导出 API、选项默认值与错误类型 | [Python SDK](meshcall-py/README.md) |
 | **[TypeScript SDK 指南](meshcall-ts/README.zh-CN.md)** | Node.js（`meshcall`）与浏览器/边缘运行时（`meshcall/web`）API | [TypeScript SDK](meshcall-ts/README.md) |
-| **[Go SDK](meshcall-go/README.md)** | Go 服务端、客户端、依赖注入与契约导出（中文版待补） | [Go SDK](meshcall-go/README.md) |
+| **[Go SDK 指南](meshcall-go/README.zh-CN.md)** | Go 服务端、客户端、依赖注入与契约导出 | [Go SDK](meshcall-go/README.md) |
 | **[Swift SDK 指南](meshcall-swift/README.zh-CN.md)** | iOS 与 macOS 客户端运行时与 Swift 代码生成 | [Swift SDK](meshcall-swift/README.md) |
 | **[JVM SDK 指南](meshcall-jvm/README.zh-CN.md)** | Kotlin、Java 与 Android 客户端运行时与 Kotlin 代码生成 | [JVM SDK](meshcall-jvm/README.md) |
 | **[贡献指南](CONTRIBUTING.zh-CN.md)** | 本地验证、协议优先流程、一致性测试、文档块校对与发布清单 | [Contributing](CONTRIBUTING.md) |

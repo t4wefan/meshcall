@@ -539,12 +539,12 @@
         ]
       },
       "zh-CN": {
-        "sha256": "e2c21ba9d1c9db31",
+        "sha256": "acbe6ffa3303ba59",
         "parts": [
           {
             "file": "docs/zh-CN/guide.md",
             "line": 689,
-            "sha256": "e2c21ba9d1c9db31"
+            "sha256": "acbe6ffa3303ba59"
           }
         ]
       },
@@ -713,6 +713,1153 @@
         "proto.capacity": "d77d81ba4657becb",
         "proto.targeted": "35959ad7d51509d6",
         "router.balancing-targeting": "c0106847ac25d0b8"
+      }
+    },
+    "pkg.go.auth-tunnels-e2e": {
+      "en": {
+        "sha256": "c7453cae3cc09781",
+        "parts": [
+          {
+            "file": "meshcall-go/README.md",
+            "line": 237,
+            "sha256": "c7453cae3cc09781"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "6a2db5fe7d21a9b9",
+        "parts": [
+          {
+            "file": "meshcall-go/README.zh-CN.md",
+            "line": 237,
+            "sha256": "6a2db5fe7d21a9b9"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "proto.credentials": "3f93fcf57aca50ef",
+        "proto.e2e": "01d6eb85a5df6c9d",
+        "proto.e2e-auth": "d55bd10b6f68be70",
+        "proto.tokens": "849d5c9c2e0a1430",
+        "proto.tunnels": "ebf85189a84bfe0d"
+      }
+    },
+    "pkg.go.client-codegen": {
+      "en": {
+        "sha256": "96d715d31bbb657b",
+        "parts": [
+          {
+            "file": "meshcall-go/README.md",
+            "line": 156,
+            "sha256": "96d715d31bbb657b"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "c7483f0a9d404bd6",
+        "parts": [
+          {
+            "file": "meshcall-go/README.zh-CN.md",
+            "line": 156,
+            "sha256": "c7483f0a9d404bd6"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "router.cli-flags-ref": "976c9c04f663415c"
+      }
+    },
+    "pkg.go.errors-policies": {
+      "en": {
+        "sha256": "0886e869c0122733",
+        "parts": [
+          {
+            "file": "meshcall-go/README.md",
+            "line": 309,
+            "sha256": "0886e869c0122733"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "d6fe790de27be009",
+        "parts": [
+          {
+            "file": "meshcall-go/README.zh-CN.md",
+            "line": 309,
+            "sha256": "d6fe790de27be009"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "arch.interceptors-otel": "25bc9055b61250ed",
+        "proto.errors": "83360f35c889cdcf",
+        "proto.validation": "61f64d78dabe8bc8"
+      }
+    },
+    "pkg.go.install": {
+      "en": {
+        "sha256": "b22ac19aa977f3a8",
+        "parts": [
+          {
+            "file": "meshcall-go/README.md",
+            "line": 18,
+            "sha256": "b22ac19aa977f3a8"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "49c73c4bd35708fc",
+        "parts": [
+          {
+            "file": "meshcall-go/README.zh-CN.md",
+            "line": 18,
+            "sha256": "49c73c4bd35708fc"
+          }
+        ]
+      }
+    },
+    "pkg.go.overview": {
+      "en": {
+        "sha256": "a53f063ba8193500",
+        "parts": [
+          {
+            "file": "meshcall-go/README.md",
+            "line": 1,
+            "sha256": "a53f063ba8193500"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "1c4e02e26e0bb066",
+        "parts": [
+          {
+            "file": "meshcall-go/README.zh-CN.md",
+            "line": 1,
+            "sha256": "1c4e02e26e0bb066"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "arch.four-layer-api": "217b3a5afa834cbe"
+      }
+    },
+    "pkg.go.service-di": {
+      "en": {
+        "sha256": "366add54bd96b4ae",
+        "parts": [
+          {
+            "file": "meshcall-go/README.md",
+            "line": 36,
+            "sha256": "366add54bd96b4ae"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "586c13f481b4de8b",
+        "parts": [
+          {
+            "file": "meshcall-go/README.zh-CN.md",
+            "line": 36,
+            "sha256": "586c13f481b4de8b"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "arch.di-and-binding": "61fa1bfdbb122d64"
+      }
+    },
+    "pkg.go.transports-failover": {
+      "en": {
+        "sha256": "90fba92073b2ff9d",
+        "parts": [
+          {
+            "file": "meshcall-go/README.md",
+            "line": 204,
+            "sha256": "90fba92073b2ff9d"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "7be3af582797da6c",
+        "parts": [
+          {
+            "file": "meshcall-go/README.zh-CN.md",
+            "line": 204,
+            "sha256": "7be3af582797da6c"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "proto.discovery": "77621aeb881d3003",
+        "proto.http": "2ee5d2eeffb9910e"
+      }
+    },
+    "pkg.go.verify-links": {
+      "en": {
+        "sha256": "d408151324e23da0",
+        "parts": [
+          {
+            "file": "meshcall-go/README.md",
+            "line": 351,
+            "sha256": "d408151324e23da0"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "dd46cb85b762e6bf",
+        "parts": [
+          {
+            "file": "meshcall-go/README.zh-CN.md",
+            "line": 351,
+            "sha256": "dd46cb85b762e6bf"
+          }
+        ]
+      }
+    },
+    "pkg.jvm.client-codegen": {
+      "en": {
+        "sha256": "e3dc1299377ad056",
+        "parts": [
+          {
+            "file": "meshcall-jvm/README.md",
+            "line": 51,
+            "sha256": "e3dc1299377ad056"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "e5a7965b1ce38740",
+        "parts": [
+          {
+            "file": "meshcall-jvm/README.zh-CN.md",
+            "line": 51,
+            "sha256": "e5a7965b1ce38740"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "clientrt.codegen-target": "d379ec90cff40f87"
+      }
+    },
+    "pkg.jvm.differences": {
+      "en": {
+        "sha256": "d594c705461245ec",
+        "parts": [
+          {
+            "file": "meshcall-jvm/README.md",
+            "line": 313,
+            "sha256": "d594c705461245ec"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "69216b9ae821edeb",
+        "parts": [
+          {
+            "file": "meshcall-jvm/README.zh-CN.md",
+            "line": 313,
+            "sha256": "69216b9ae821edeb"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "arch.four-layer-api": "217b3a5afa834cbe"
+      }
+    },
+    "pkg.jvm.errors-policies": {
+      "en": {
+        "sha256": "5d88647b11040b64",
+        "parts": [
+          {
+            "file": "meshcall-jvm/README.md",
+            "line": 217,
+            "sha256": "5d88647b11040b64"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "59b9d1b2d339a2a6",
+        "parts": [
+          {
+            "file": "meshcall-jvm/README.zh-CN.md",
+            "line": 217,
+            "sha256": "59b9d1b2d339a2a6"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "arch.interceptors-otel": "25bc9055b61250ed",
+        "proto.errors": "83360f35c889cdcf"
+      }
+    },
+    "pkg.jvm.install": {
+      "en": {
+        "sha256": "06de6e3c6ba3aa0f",
+        "parts": [
+          {
+            "file": "meshcall-jvm/README.md",
+            "line": 18,
+            "sha256": "06de6e3c6ba3aa0f"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "296807a61a4481b9",
+        "parts": [
+          {
+            "file": "meshcall-jvm/README.zh-CN.md",
+            "line": 18,
+            "sha256": "296807a61a4481b9"
+          }
+        ]
+      }
+    },
+    "pkg.jvm.lifecycle-failover": {
+      "en": {
+        "sha256": "c731b6ffe48e7acd",
+        "parts": [
+          {
+            "file": "meshcall-jvm/README.md",
+            "line": 259,
+            "sha256": "c731b6ffe48e7acd"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "c1fc4118a290fe40",
+        "parts": [
+          {
+            "file": "meshcall-jvm/README.zh-CN.md",
+            "line": 259,
+            "sha256": "c1fc4118a290fe40"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "proto.discovery": "77621aeb881d3003",
+        "proto.liveness": "bf965597184c60bd"
+      }
+    },
+    "pkg.jvm.overview": {
+      "en": {
+        "sha256": "33bfbcfca43ea69e",
+        "parts": [
+          {
+            "file": "meshcall-jvm/README.md",
+            "line": 1,
+            "sha256": "33bfbcfca43ea69e"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "fbc98087b22b0aeb",
+        "parts": [
+          {
+            "file": "meshcall-jvm/README.zh-CN.md",
+            "line": 1,
+            "sha256": "fbc98087b22b0aeb"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "arch.four-layer-api": "217b3a5afa834cbe"
+      }
+    },
+    "pkg.jvm.tunnels-e2e": {
+      "en": {
+        "sha256": "6a2ab9ac9b7d8888",
+        "parts": [
+          {
+            "file": "meshcall-jvm/README.md",
+            "line": 141,
+            "sha256": "6a2ab9ac9b7d8888"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "2bf95da277f41272",
+        "parts": [
+          {
+            "file": "meshcall-jvm/README.zh-CN.md",
+            "line": 141,
+            "sha256": "2bf95da277f41272"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "proto.e2e": "01d6eb85a5df6c9d",
+        "proto.e2e-auth": "d55bd10b6f68be70",
+        "proto.tunnels": "ebf85189a84bfe0d"
+      }
+    },
+    "pkg.jvm.verify-links": {
+      "en": {
+        "sha256": "3a6cc0a3a4820306",
+        "parts": [
+          {
+            "file": "meshcall-jvm/README.md",
+            "line": 329,
+            "sha256": "3a6cc0a3a4820306"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "dd7f29ac89afef42",
+        "parts": [
+          {
+            "file": "meshcall-jvm/README.zh-CN.md",
+            "line": 329,
+            "sha256": "dd7f29ac89afef42"
+          }
+        ]
+      }
+    },
+    "pkg.py.auth-tunnels-e2e": {
+      "en": {
+        "sha256": "547ba4c80618a5b2",
+        "parts": [
+          {
+            "file": "meshcall-py/README.md",
+            "line": 258,
+            "sha256": "547ba4c80618a5b2"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "7ae083ec36569b5d",
+        "parts": [
+          {
+            "file": "meshcall-py/README.zh-CN.md",
+            "line": 258,
+            "sha256": "7ae083ec36569b5d"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "proto.credentials": "3f93fcf57aca50ef",
+        "proto.e2e": "01d6eb85a5df6c9d",
+        "proto.e2e-auth": "d55bd10b6f68be70",
+        "proto.tokens": "849d5c9c2e0a1430",
+        "proto.tunnels": "ebf85189a84bfe0d"
+      }
+    },
+    "pkg.py.client-codegen": {
+      "en": {
+        "sha256": "0cbaa0d1487b5e34",
+        "parts": [
+          {
+            "file": "meshcall-py/README.md",
+            "line": 181,
+            "sha256": "0cbaa0d1487b5e34"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "c40b5be74ce5da98",
+        "parts": [
+          {
+            "file": "meshcall-py/README.zh-CN.md",
+            "line": 181,
+            "sha256": "c40b5be74ce5da98"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "router.cli-flags-ref": "976c9c04f663415c"
+      }
+    },
+    "pkg.py.errors-policies": {
+      "en": {
+        "sha256": "6f309515b73fabb1",
+        "parts": [
+          {
+            "file": "meshcall-py/README.md",
+            "line": 360,
+            "sha256": "6f309515b73fabb1"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "ea69a7c5433bc13c",
+        "parts": [
+          {
+            "file": "meshcall-py/README.zh-CN.md",
+            "line": 360,
+            "sha256": "ea69a7c5433bc13c"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "arch.interceptors-otel": "25bc9055b61250ed",
+        "proto.errors": "83360f35c889cdcf",
+        "proto.validation": "61f64d78dabe8bc8"
+      }
+    },
+    "pkg.py.install": {
+      "en": {
+        "sha256": "2847b25e010151d9",
+        "parts": [
+          {
+            "file": "meshcall-py/README.md",
+            "line": 18,
+            "sha256": "2847b25e010151d9"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "531bc034f34d21d7",
+        "parts": [
+          {
+            "file": "meshcall-py/README.zh-CN.md",
+            "line": 18,
+            "sha256": "531bc034f34d21d7"
+          }
+        ]
+      }
+    },
+    "pkg.py.overview": {
+      "en": {
+        "sha256": "60f9c6ba6851b7f1",
+        "parts": [
+          {
+            "file": "meshcall-py/README.md",
+            "line": 1,
+            "sha256": "60f9c6ba6851b7f1"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "7e3a84c4421aee64",
+        "parts": [
+          {
+            "file": "meshcall-py/README.zh-CN.md",
+            "line": 1,
+            "sha256": "7e3a84c4421aee64"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "arch.four-layer-api": "217b3a5afa834cbe"
+      }
+    },
+    "pkg.py.service-di": {
+      "en": {
+        "sha256": "63db0ab13bc0c614",
+        "parts": [
+          {
+            "file": "meshcall-py/README.md",
+            "line": 48,
+            "sha256": "63db0ab13bc0c614"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "6fe92f8ae491fb39",
+        "parts": [
+          {
+            "file": "meshcall-py/README.zh-CN.md",
+            "line": 48,
+            "sha256": "6fe92f8ae491fb39"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "arch.di-and-binding": "61fa1bfdbb122d64",
+        "arch.execution-loops": "a551b80a7fac6845"
+      }
+    },
+    "pkg.py.transports-failover": {
+      "en": {
+        "sha256": "bad717f35763697a",
+        "parts": [
+          {
+            "file": "meshcall-py/README.md",
+            "line": 234,
+            "sha256": "bad717f35763697a"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "ce4aa56347f0ce1c",
+        "parts": [
+          {
+            "file": "meshcall-py/README.zh-CN.md",
+            "line": 234,
+            "sha256": "ce4aa56347f0ce1c"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "proto.discovery": "77621aeb881d3003",
+        "proto.http": "2ee5d2eeffb9910e"
+      }
+    },
+    "pkg.py.verify-links": {
+      "en": {
+        "sha256": "6bcfb312dc72c5dd",
+        "parts": [
+          {
+            "file": "meshcall-py/README.md",
+            "line": 426,
+            "sha256": "6bcfb312dc72c5dd"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "88231f7f905bc3f1",
+        "parts": [
+          {
+            "file": "meshcall-py/README.zh-CN.md",
+            "line": 426,
+            "sha256": "88231f7f905bc3f1"
+          }
+        ]
+      }
+    },
+    "pkg.router.auth-tunnels-builtin": {
+      "en": {
+        "sha256": "c9ebc2268218bfe6",
+        "parts": [
+          {
+            "file": "meshcall-router/README.md",
+            "line": 164,
+            "sha256": "c9ebc2268218bfe6"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "8fb45ab46bd2a853",
+        "parts": [
+          {
+            "file": "meshcall-router/README.zh-CN.md",
+            "line": 164,
+            "sha256": "8fb45ab46bd2a853"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "router.auth-acl": "7ee6ddd3605e1e1a",
+        "router.builtin-services": "ee9ab612f32f9570"
+      }
+    },
+    "pkg.router.cli-ref": {
+      "en": {
+        "sha256": "1961785c36f4386b",
+        "parts": [
+          {
+            "file": "meshcall-router/README.md",
+            "line": 70,
+            "sha256": "1961785c36f4386b"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "3c640cbb66295dc2",
+        "parts": [
+          {
+            "file": "meshcall-router/README.zh-CN.md",
+            "line": 70,
+            "sha256": "3c640cbb66295dc2"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "router.cli-flags-ref": "976c9c04f663415c"
+      }
+    },
+    "pkg.router.docker-prod": {
+      "en": {
+        "sha256": "c24f941cde335b11",
+        "parts": [
+          {
+            "file": "meshcall-router/README.md",
+            "line": 209,
+            "sha256": "c24f941cde335b11"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "798f0b9dd9ae101a",
+        "parts": [
+          {
+            "file": "meshcall-router/README.zh-CN.md",
+            "line": 209,
+            "sha256": "798f0b9dd9ae101a"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "router.http-gateway": "4c97f170ce806345",
+        "router.resilience-limits": "e559988fef190a72"
+      }
+    },
+    "pkg.router.install-ready": {
+      "en": {
+        "sha256": "73f5e53afe993838",
+        "parts": [
+          {
+            "file": "meshcall-router/README.md",
+            "line": 18,
+            "sha256": "73f5e53afe993838"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "8dfbb8f1c612a740",
+        "parts": [
+          {
+            "file": "meshcall-router/README.zh-CN.md",
+            "line": 18,
+            "sha256": "8dfbb8f1c612a740"
+          }
+        ]
+      }
+    },
+    "pkg.router.overview": {
+      "en": {
+        "sha256": "4ab58b78aedb9c97",
+        "parts": [
+          {
+            "file": "meshcall-router/README.md",
+            "line": 1,
+            "sha256": "4ab58b78aedb9c97"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "d51ea5d20caea669",
+        "parts": [
+          {
+            "file": "meshcall-router/README.zh-CN.md",
+            "line": 1,
+            "sha256": "d51ea5d20caea669"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "router.overview": "5992ac89287c392c"
+      }
+    },
+    "pkg.router.verify-links": {
+      "en": {
+        "sha256": "59c33ee49db37368",
+        "parts": [
+          {
+            "file": "meshcall-router/README.md",
+            "line": 258,
+            "sha256": "59c33ee49db37368"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "fca83452ce451e18",
+        "parts": [
+          {
+            "file": "meshcall-router/README.zh-CN.md",
+            "line": 258,
+            "sha256": "fca83452ce451e18"
+          }
+        ]
+      }
+    },
+    "pkg.swift.client-codegen": {
+      "en": {
+        "sha256": "71952f026da5a3e8",
+        "parts": [
+          {
+            "file": "meshcall-swift/README.md",
+            "line": 37,
+            "sha256": "71952f026da5a3e8"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "5f50ae8399420701",
+        "parts": [
+          {
+            "file": "meshcall-swift/README.zh-CN.md",
+            "line": 37,
+            "sha256": "5f50ae8399420701"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "clientrt.codegen-target": "d379ec90cff40f87"
+      }
+    },
+    "pkg.swift.differences": {
+      "en": {
+        "sha256": "9c704ddc3c68ebb9",
+        "parts": [
+          {
+            "file": "meshcall-swift/README.md",
+            "line": 278,
+            "sha256": "9c704ddc3c68ebb9"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "c8ff2392b33a17b5",
+        "parts": [
+          {
+            "file": "meshcall-swift/README.zh-CN.md",
+            "line": 278,
+            "sha256": "c8ff2392b33a17b5"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "arch.four-layer-api": "217b3a5afa834cbe"
+      }
+    },
+    "pkg.swift.errors-policies": {
+      "en": {
+        "sha256": "9c601b6eb7fd7f2c",
+        "parts": [
+          {
+            "file": "meshcall-swift/README.md",
+            "line": 189,
+            "sha256": "9c601b6eb7fd7f2c"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "cb30391642e7009c",
+        "parts": [
+          {
+            "file": "meshcall-swift/README.zh-CN.md",
+            "line": 189,
+            "sha256": "cb30391642e7009c"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "arch.interceptors-otel": "25bc9055b61250ed",
+        "proto.errors": "83360f35c889cdcf"
+      }
+    },
+    "pkg.swift.install": {
+      "en": {
+        "sha256": "bd339f55ef8bca7c",
+        "parts": [
+          {
+            "file": "meshcall-swift/README.md",
+            "line": 18,
+            "sha256": "bd339f55ef8bca7c"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "3b846702214735ae",
+        "parts": [
+          {
+            "file": "meshcall-swift/README.zh-CN.md",
+            "line": 18,
+            "sha256": "3b846702214735ae"
+          }
+        ]
+      }
+    },
+    "pkg.swift.lifecycle-failover": {
+      "en": {
+        "sha256": "f265824a9087ec53",
+        "parts": [
+          {
+            "file": "meshcall-swift/README.md",
+            "line": 241,
+            "sha256": "f265824a9087ec53"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "13e2ef4339a7b2a4",
+        "parts": [
+          {
+            "file": "meshcall-swift/README.zh-CN.md",
+            "line": 241,
+            "sha256": "13e2ef4339a7b2a4"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "proto.discovery": "77621aeb881d3003",
+        "proto.liveness": "bf965597184c60bd"
+      }
+    },
+    "pkg.swift.overview": {
+      "en": {
+        "sha256": "3aa9d5f90dea2151",
+        "parts": [
+          {
+            "file": "meshcall-swift/README.md",
+            "line": 1,
+            "sha256": "3aa9d5f90dea2151"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "d06bc96673ee2d4d",
+        "parts": [
+          {
+            "file": "meshcall-swift/README.zh-CN.md",
+            "line": 1,
+            "sha256": "d06bc96673ee2d4d"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "arch.four-layer-api": "217b3a5afa834cbe"
+      }
+    },
+    "pkg.swift.tunnels-e2e": {
+      "en": {
+        "sha256": "355f5bd38b047290",
+        "parts": [
+          {
+            "file": "meshcall-swift/README.md",
+            "line": 116,
+            "sha256": "355f5bd38b047290"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "d158e847f29b978e",
+        "parts": [
+          {
+            "file": "meshcall-swift/README.zh-CN.md",
+            "line": 116,
+            "sha256": "d158e847f29b978e"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "proto.e2e": "01d6eb85a5df6c9d",
+        "proto.e2e-auth": "d55bd10b6f68be70",
+        "proto.tunnels": "ebf85189a84bfe0d"
+      }
+    },
+    "pkg.swift.verify-links": {
+      "en": {
+        "sha256": "b6a3ea12b390b747",
+        "parts": [
+          {
+            "file": "meshcall-swift/README.md",
+            "line": 294,
+            "sha256": "b6a3ea12b390b747"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "c58f61cb2658f07f",
+        "parts": [
+          {
+            "file": "meshcall-swift/README.zh-CN.md",
+            "line": 294,
+            "sha256": "c58f61cb2658f07f"
+          }
+        ]
+      }
+    },
+    "pkg.ts.auth-tunnels-e2e": {
+      "en": {
+        "sha256": "4394c69c56dd0d3d",
+        "parts": [
+          {
+            "file": "meshcall-ts/README.md",
+            "line": 288,
+            "sha256": "4394c69c56dd0d3d"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "1e6edbda9000f643",
+        "parts": [
+          {
+            "file": "meshcall-ts/README.zh-CN.md",
+            "line": 288,
+            "sha256": "1e6edbda9000f643"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "proto.credentials": "3f93fcf57aca50ef",
+        "proto.e2e": "01d6eb85a5df6c9d",
+        "proto.e2e-auth": "d55bd10b6f68be70",
+        "proto.tokens": "849d5c9c2e0a1430",
+        "proto.tunnels": "ebf85189a84bfe0d"
+      }
+    },
+    "pkg.ts.client-codegen": {
+      "en": {
+        "sha256": "83f1cecc52aac045",
+        "parts": [
+          {
+            "file": "meshcall-ts/README.md",
+            "line": 173,
+            "sha256": "83f1cecc52aac045"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "c57a8cb16dde5c1a",
+        "parts": [
+          {
+            "file": "meshcall-ts/README.zh-CN.md",
+            "line": 173,
+            "sha256": "c57a8cb16dde5c1a"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "router.cli-flags-ref": "976c9c04f663415c"
+      }
+    },
+    "pkg.ts.errors-policies": {
+      "en": {
+        "sha256": "f297fcfb31ff9874",
+        "parts": [
+          {
+            "file": "meshcall-ts/README.md",
+            "line": 385,
+            "sha256": "f297fcfb31ff9874"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "0a8aa6d2ee417b4e",
+        "parts": [
+          {
+            "file": "meshcall-ts/README.zh-CN.md",
+            "line": 385,
+            "sha256": "0a8aa6d2ee417b4e"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "arch.interceptors-otel": "25bc9055b61250ed",
+        "proto.errors": "83360f35c889cdcf"
+      }
+    },
+    "pkg.ts.install": {
+      "en": {
+        "sha256": "480424f476adb11b",
+        "parts": [
+          {
+            "file": "meshcall-ts/README.md",
+            "line": 18,
+            "sha256": "480424f476adb11b"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "25bd463415370de0",
+        "parts": [
+          {
+            "file": "meshcall-ts/README.zh-CN.md",
+            "line": 18,
+            "sha256": "25bd463415370de0"
+          }
+        ]
+      }
+    },
+    "pkg.ts.overview": {
+      "en": {
+        "sha256": "578f35dc57341294",
+        "parts": [
+          {
+            "file": "meshcall-ts/README.md",
+            "line": 1,
+            "sha256": "578f35dc57341294"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "88a0ed0443accf20",
+        "parts": [
+          {
+            "file": "meshcall-ts/README.zh-CN.md",
+            "line": 1,
+            "sha256": "88a0ed0443accf20"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "arch.four-layer-api": "217b3a5afa834cbe"
+      }
+    },
+    "pkg.ts.service-di": {
+      "en": {
+        "sha256": "538af2fc92d4a009",
+        "parts": [
+          {
+            "file": "meshcall-ts/README.md",
+            "line": 44,
+            "sha256": "538af2fc92d4a009"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "cfa3b725bce34489",
+        "parts": [
+          {
+            "file": "meshcall-ts/README.zh-CN.md",
+            "line": 44,
+            "sha256": "cfa3b725bce34489"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "arch.di-and-binding": "61fa1bfdbb122d64",
+        "proto.validation": "61f64d78dabe8bc8"
+      }
+    },
+    "pkg.ts.transports-failover": {
+      "en": {
+        "sha256": "c796c37c83d3bb97",
+        "parts": [
+          {
+            "file": "meshcall-ts/README.md",
+            "line": 231,
+            "sha256": "c796c37c83d3bb97"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "5cd3a26bfe911daf",
+        "parts": [
+          {
+            "file": "meshcall-ts/README.zh-CN.md",
+            "line": 231,
+            "sha256": "5cd3a26bfe911daf"
+          }
+        ]
+      },
+      "derivedFrom": {
+        "arch.execution-loops": "a551b80a7fac6845",
+        "proto.discovery": "77621aeb881d3003",
+        "proto.http": "2ee5d2eeffb9910e"
+      }
+    },
+    "pkg.ts.verify-links": {
+      "en": {
+        "sha256": "10baa1a5b7e2b068",
+        "parts": [
+          {
+            "file": "meshcall-ts/README.md",
+            "line": 451,
+            "sha256": "10baa1a5b7e2b068"
+          }
+        ]
+      },
+      "zh-CN": {
+        "sha256": "8e1b5732b1ef3a2b",
+        "parts": [
+          {
+            "file": "meshcall-ts/README.zh-CN.md",
+            "line": 451,
+            "sha256": "8e1b5732b1ef3a2b"
+          }
+        ]
       }
     },
     "proto.calls": {
@@ -1272,22 +2419,22 @@
     },
     "readme.examples-docs": {
       "en": {
-        "sha256": "4051fdca386ac663",
+        "sha256": "3d418852687428d5",
         "parts": [
           {
             "file": "README.md",
             "line": 315,
-            "sha256": "4051fdca386ac663"
+            "sha256": "3d418852687428d5"
           }
         ]
       },
       "zh-CN": {
-        "sha256": "f52d18f40d6155ba",
+        "sha256": "a5435a1e0d109051",
         "parts": [
           {
             "file": "README.zh-CN.md",
             "line": 315,
-            "sha256": "f52d18f40d6155ba"
+            "sha256": "a5435a1e0d109051"
           }
         ]
       }
@@ -1431,12 +2578,12 @@
         ]
       },
       "zh-CN": {
-        "sha256": "853211f10c1d37e2",
+        "sha256": "c3bbc1ff0151e20f",
         "parts": [
           {
             "file": "README.zh-CN.md",
             "line": 161,
-            "sha256": "853211f10c1d37e2"
+            "sha256": "c3bbc1ff0151e20f"
           }
         ]
       },
