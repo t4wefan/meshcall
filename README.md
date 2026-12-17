@@ -336,7 +336,7 @@ uv run --project best-practice demo     # DI, TypeScript CLI, and Go client
 | --- | --- | --- |
 | **[User Guide & Cookbook](docs/guide.md)** | Task-oriented recipes for streaming, DI, balancing, retries, auth, tunnels, and E2E | [快速上手与实战指南](docs/zh-CN/guide.md) |
 | **[Protocol Specification (`meshcall/1`)](docs/protocol.md)** | Normative SSOT for frames, error codes, close codes, timeouts, E2E, HTTP v1, and cluster links | [协议规范（`meshcall/1`）](docs/zh-CN/protocol.md) |
-| **[Router Architecture & Operations](docs/router.md)** | Normative SSOT for all 40 Router flags, 7 CLI subcommands, etcd cluster HA, ACLs, and metrics | [Router 架构与运维参考](docs/zh-CN/router.md) |
+| **[Router Architecture & Operations](docs/router.md)** | Normative SSOT for all 42 Router flags, 7 CLI subcommands, etcd cluster HA, ACLs, and metrics | [Router 架构与运维参考](docs/zh-CN/router.md) |
 | **[Runtime Architecture](docs/architecture.md)** | 4-layer API, 6-runtime capability matrix, DI, execution loops, contract warnings, and conformance | [运行时架构设计](docs/zh-CN/architecture.md) |
 | **[Adding a Client Runtime](docs/client-runtimes.md)** | Client-only runtime contract, codegen targets, and all 42 client conformance scenarios | [新增纯客户端运行时](docs/zh-CN/client-runtimes.md) |
 | **[Router & CLI Package](meshcall-router/README.md)** | Installing and operating the standalone `meshcall-router` binary and `meshcall` CLI | [Router 与 CLI 指南](meshcall-router/README.zh-CN.md) |

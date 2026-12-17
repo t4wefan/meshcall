@@ -42,6 +42,11 @@ type User struct {
 	// token, so an expired token holding some is kept for revoke_token.
 	connections int
 	expiredGC   bool // deleted from cluster store after expiry while connections stayed live
+	// Heap positions (1-based; 0 means absent) for Auth's expiry and cluster GC
+	// min-heaps, protected by Auth.mu.
+	expiryPos   int
+	gcPos       int
+	expiredIdle bool // expired with connections == 0 in cluster mode; excluded from active capacity
 	kind        identityKind
 	// registerInstances restricts a token's registration per service.
 	registerInstances map[string][]string
@@ -103,11 +108,74 @@ type Auth struct {
 	tokens    map[string]*User // by token id
 	// tokenDigests finds a token's id from its secret's digest.
 	tokenDigests map[[32]byte]string
-	verified     map[[32]byte]verifiedBasic // successful Basic checks, a cache
+	// expiryHeap orders potentially unexpired tokens by earliest expiry so
+	// capacity checks and expiration pruning avoid O(N) scans.
+	expiryHeap tokenExpiryHeap
+	// clusterGCHeap orders cluster-managed expired idle tokens by oldest expiry
+	// so leader GC deletes entries past gcGrace without scanning active tokens.
+	clusterGCHeap tokenGCHeap
+	// expiredIdle counts tokens in tokens currently marked expiredIdle (excluded
+	// from maxTokens capacity even while cluster GC deletes them from the store).
+	expiredIdle int
+	verified    map[[32]byte]verifiedBasic // successful Basic checks, a cache
 	// Token limits, set by the Router (Config.TokenMaxTTL, MaxTokens).
 	tokenMaxTTL    time.Duration
 	maxTokens      int
 	clusterManaged bool
+}
+
+// tokenExpiryHeap orders temporary tokens by expires (earliest first).
+// Mutated only under Auth.mu.
+type tokenExpiryHeap []*User
+
+func (h tokenExpiryHeap) Len() int           { return len(h) }
+func (h tokenExpiryHeap) Less(i, j int) bool { return h[i].expires.Before(h[j].expires) }
+func (h tokenExpiryHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].expiryPos, h[j].expiryPos = i+1, j+1
+}
+
+func (h *tokenExpiryHeap) Push(x any) {
+	u := x.(*User)
+	*h = append(*h, u)
+	u.expiryPos = len(*h)
+}
+
+func (h *tokenExpiryHeap) Pop() any {
+	old := *h
+	n := len(old)
+	u := old[n-1]
+	old[n-1] = nil
+	u.expiryPos = 0
+	*h = old[:n-1]
+	return u
+}
+
+// tokenGCHeap orders cluster-managed expired idle tokens by expires (oldest
+// first). Mutated only under Auth.mu.
+type tokenGCHeap []*User
+
+func (h tokenGCHeap) Len() int           { return len(h) }
+func (h tokenGCHeap) Less(i, j int) bool { return h[i].expires.Before(h[j].expires) }
+func (h tokenGCHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].gcPos, h[j].gcPos = i+1, j+1
+}
+
+func (h *tokenGCHeap) Push(x any) {
+	u := x.(*User)
+	*h = append(*h, u)
+	u.gcPos = len(*h)
+}
+
+func (h *tokenGCHeap) Pop() any {
+	old := *h
+	n := len(old)
+	u := old[n-1]
+	old[n-1] = nil
+	u.gcPos = 0
+	*h = old[:n-1]
+	return u
 }
 
 func (a *Auth) setTokenLimits(maxTTL time.Duration, maxTokens int) {
@@ -121,8 +189,17 @@ func (a *Auth) setClusterManaged(enabled bool) {
 		return
 	}
 	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.clusterManaged == enabled {
+		return
+	}
 	a.clusterManaged = enabled
-	a.mu.Unlock()
+	if !enabled {
+		now := time.Now()
+		for len(a.clusterGCHeap) > 0 {
+			a.reindexTokenLocked(a.clusterGCHeap[0], now)
+		}
+	}
 }
 
 type apiKeyEntry struct {
@@ -415,7 +492,7 @@ func authenticate(w http.ResponseWriter, user *User, failure *authFailure) (*Use
 // admits: a new connection or HTTP request may use this identity. An
 // expired token admits nothing new.
 func (a *Auth) admits(user *User) bool {
-	if user == nil || user.tokenID == "" {
+	if a == nil || user == nil || user.tokenID == "" {
 		return true
 	}
 	a.mu.Lock()
@@ -423,10 +500,26 @@ func (a *Auth) admits(user *User) bool {
 	return a.tokens[user.tokenID] == user && time.Now().Before(user.expires)
 }
 
+// admitConnection atomically verifies that user is an unexpired live token and
+// increments its connection count under one lock acquisition so expiration
+// pruning cannot race between admission and counting.
+func (a *Auth) admitConnection(user *User) bool {
+	if a == nil || user == nil || user.tokenID == "" {
+		return true
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.tokens[user.tokenID] != user || !time.Now().Before(user.expires) {
+		return false
+	}
+	user.connections++
+	return true
+}
+
 // live: a connection already admitted may go on. Only revocation ends it;
 // expiry does not (docs/protocol.md → Temporary tokens).
 func (a *Auth) live(user *User) bool {
-	if user == nil || user.tokenID == "" {
+	if a == nil || user == nil || user.tokenID == "" {
 		return true
 	}
 	a.mu.Lock()
@@ -436,15 +529,36 @@ func (a *Auth) live(user *User) bool {
 
 // countConnection adjusts a token's live connections by delta.
 func (a *Auth) countConnection(user *User, delta int) {
-	if user == nil || user.tokenID == "" {
+	if a == nil || user == nil || user.tokenID == "" {
 		return
 	}
 	a.mu.Lock()
+	defer a.mu.Unlock()
 	user.connections += delta
-	if user.connections <= 0 && user.expiredGC && a.tokens[user.tokenID] == user {
-		a.forgetLocked(user.tokenID, user)
+	if user.connections < 0 {
+		user.connections = 0
 	}
-	a.mu.Unlock()
+	if a.tokens[user.tokenID] != user {
+		return
+	}
+	if user.connections == 0 {
+		if user.expiredGC {
+			a.forgetLocked(user.tokenID, user)
+			return
+		}
+		now := time.Now()
+		if !now.Before(user.expires) {
+			if a.clusterManaged {
+				a.reindexTokenLocked(user, now)
+			} else {
+				a.forgetLocked(user.tokenID, user)
+			}
+		}
+		return
+	}
+	if user.expiredIdle {
+		a.clearExpiredIdleLocked(user)
+	}
 }
 
 func (u *User) allowsRole(role string) bool {

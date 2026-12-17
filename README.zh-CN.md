@@ -336,7 +336,7 @@ uv run --project best-practice demo     # 依赖注入、TypeScript CLI 与 Go �
 | --- | --- | --- |
 | **[快速上手与实战指南](docs/zh-CN/guide.md)** | 流式调用、依赖注入、负载均衡、重试、鉴权、隧道与 E2E 的任务式配方 | [User Guide & Cookbook](docs/guide.md) |
 | **[协议规范（`meshcall/1`）](docs/zh-CN/protocol.md)** | 帧结构、错误码、关闭码、超时、E2E、HTTP v1 与集群链路的权威 SSOT | [Protocol Specification (`meshcall/1`)](docs/protocol.md) |
-| **[Router 架构与运维参考](docs/zh-CN/router.md)** | 全部 40 项 Router 标志、7 个 CLI 子命令、etcd 集群 HA、ACL 与指标的权威 SSOT | [Router Architecture & Operations](docs/router.md) |
+| **[Router 架构与运维参考](docs/zh-CN/router.md)** | 全部 42 项 Router 标志、7 个 CLI 子命令、etcd 集群 HA、ACL 与指标的权威 SSOT | [Router Architecture & Operations](docs/router.md) |
 | **[运行时架构设计](docs/zh-CN/architecture.md)** | 四层 API、6 运行时能力矩阵、依赖注入、执行模型、契约告警与一致性套件 | [Runtime Architecture](docs/architecture.md) |
 | **[新增纯客户端运行时](docs/zh-CN/client-runtimes.md)** | 纯客户端运行时契约、代码生成目标与全部 42 项客户端一致性场景 | [Adding a Client Runtime](docs/client-runtimes.md) |
 | **[Router 与 CLI 指南](meshcall-router/README.zh-CN.md)** | 安装与运维独立的 `meshcall-router` 二进制与 `meshcall` CLI | [Router & CLI Package](meshcall-router/README.md) |

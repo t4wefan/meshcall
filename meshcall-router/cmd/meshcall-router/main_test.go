@@ -21,6 +21,9 @@ func withFlags(t *testing.T, args ...string) *time.Duration {
 	flag.CommandLine = flag.NewFlagSet("meshcall-router", flag.ContinueOnError)
 	idle := flag.Duration("idle-timeout", 45*time.Second, "")
 	flag.Int("max-connections", 10000, "")
+	flag.Int("max-tokens", router.DefaultMaxTokens, "")
+	flag.Int("max-tunnels", router.DefaultMaxTunnels, "")
+	flag.Int("max-routes", router.DefaultMaxRoutes, "")
 	flag.String("auth-file", "", "")
 	if err := flag.CommandLine.Parse(args); err != nil {
 		t.Fatal(err)
@@ -38,6 +41,23 @@ func TestEnvironmentFillsFlagsTheCommandLineDidNotSet(t *testing.T) {
 	idle = withFlags(t, "--idle-timeout", "10s")
 	if err := applyEnvironment(); err != nil || *idle != 10*time.Second {
 		t.Fatalf("flag should win over env: %v %v", err, *idle)
+	}
+	// Capacity flags map to MESHCALL_ROUTER_MAX_* environment variables.
+	t.Setenv("MESHCALL_ROUTER_MAX_TOKENS", "131072")
+	t.Setenv("MESHCALL_ROUTER_MAX_TUNNELS", "100000")
+	t.Setenv("MESHCALL_ROUTER_MAX_ROUTES", "200000")
+	withFlags(t)
+	if err := applyEnvironment(); err != nil {
+		t.Fatalf("capacity env: %v", err)
+	}
+	for name, want := range map[string]string{
+		"max-tokens":  "131072",
+		"max-tunnels": "100000",
+		"max-routes":  "200000",
+	} {
+		if got := flag.CommandLine.Lookup(name).Value.String(); got != want {
+			t.Fatalf("--%s = %s, want %s", name, got, want)
+		}
 	}
 	// A bad value names the variable.
 	t.Setenv("MESHCALL_ROUTER_MAX_CONNECTIONS", "lots")

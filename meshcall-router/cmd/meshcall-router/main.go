@@ -89,6 +89,8 @@ func run() error {
 	flag.IntVar(&config.MaxConnections, "max-connections", router.DefaultMaxConnections, "open WebSocket connections; more are refused with 503 (HTTP calls are not counted)")
 	flag.DurationVar(&config.TokenMaxTTL, "token-max-ttl", router.DefaultTokenMaxTTL, "longest ttl issue_token and renew_token accept (expiry bounds new connections only)")
 	flag.IntVar(&config.MaxTokens, "max-tokens", router.DefaultMaxTokens, "outstanding temporary tokens, expired ones still holding connections included")
+	flag.IntVar(&config.MaxTunnels, "max-tunnels", router.DefaultMaxTunnels, "active tunnels plus in-flight offers; more fail with resource_exhausted")
+	flag.IntVar(&config.MaxRoutes, "max-routes", router.DefaultMaxRoutes, "concurrent calls routed on this node; more fail with resource_exhausted")
 	flag.StringVar(&config.MetricsListen, "metrics-listen", "", "serve Prometheus /metrics on this TCP address (e.g. 127.0.0.1:9464); off by default, never on the public port")
 	flag.StringVar(&clusterFlags.etcdEndpoints, "cluster-etcd", "", "comma-separated etcd endpoints; enables cluster mode (cannot be combined with --unix-socket or --pipe)")
 	flag.StringVar(&clusterFlags.name, "cluster-name", "meshcall", "cluster name separating clusters sharing one etcd")

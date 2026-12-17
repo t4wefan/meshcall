@@ -199,7 +199,7 @@ WebSocket 可运行在 TCP（`ws://host:port`、`wss://host:port`）或各平台
 | --- | --- | --- | --- |
 | `max_inflight`（`server.register`） | 单个服务实例跨全部服务总并发 | `0`（不限） | `Router` 跳过满载实例；全部满载时返回可重试的 `resource_exhausted`（`overloaded`）。实例自身同步执行该上限（`source: "server"`，`overloaded`）以保持直连模式一致 |
 | `--max-calls-per-connection` | 单条客户端连接并发调用数（含加入的幂等等待者） | `1000`（`0` 为不限） | 超出的 `call.open` 返回可重试的 `resource_exhausted`（`overloaded`），连接保持打开 |
-| 活跃路由全局上限 | 单个 `Router` 节点全局 | `65536` | 超出的 `call.open` 返回可重试的 `resource_exhausted`（`overloaded`） |
+| `--max-routes` | 单个 `Router` 节点全局 | `65536` | 超出的 `call.open` 返回可重试的 `resource_exhausted`（`overloaded`） |
 
 ### 按实例熔断器
 
@@ -303,7 +303,7 @@ WebSocket 可运行在 TCP（`ws://host:port`、`wss://host:port`）或各平台
 
 **隧道**允许受信任的签发方为客户端签发仅通向**单个服务实例**的受限凭据。在隧道连接上，`Router` 表现得像该实例专属的 `Router`：仅存在该实例在 `scopes` 内的服务，`instance_id` 隐式固定，范围外的一切均不可达。实例从 `Router` 注入的元数据（`meshcall-tunnel-id`、`meshcall-tunnel-principal`）得知调用方身份，而非轻信客户端自带元数据。
 
-一条隧道记录包含：`tunnel_id`（`tun_<24-hex>`）、凭据的 SHA-256 摘要（`mtun_…` 或 `mtun_e2e.…`）、目标 `instance_id`、`scopes`（`1..128` 个目标实例提供的唯一服务及方法列表或 `"*"`）、签发方指定的 `principal`（`1..512` UTF-8 字节）、`expires_at`（`ttl_seconds` `1..86400`）、可选 `max_connections`（`0` 表示不限）以及可选 `e2e_key`（32 字节 X25519 公钥，无填充 base64url）。单个 `Router` 最多容纳 **`65536`** 条活跃隧道与进行中要约（超出返回 `resource_exhausted`、`overloaded`）。
+一条隧道记录包含：`tunnel_id`（`tun_<24-hex>`）、凭据的 SHA-256 摘要（`mtun_…` 或 `mtun_e2e.…`）、目标 `instance_id`、`scopes`（`1..128` 个目标实例提供的唯一服务及方法列表或 `"*"`）、签发方指定的 `principal`（`1..512` UTF-8 字节）、`expires_at`（`ttl_seconds` `1..86400`）、可选 `max_connections`（`0` 表示不限）以及可选 `e2e_key`（32 字节 X25519 公钥，无填充 base64url）。单个 `Router` 最多容纳 **`--max-tunnels`**（默认 `65536`）条活跃隧道与进行中要约（超出返回 `resource_exhausted`、`overloaded`）。
 
 - **单机模式**：隧道仅保存在 `Router` 内存中；`Router` 重启后所有隧道丢失，客户端需重新向签发方申请。
 - **集群模式**：隧道持久化保存在集群存储（`etcd`，不绑定节点 Lease）并实时同步到所有边缘节点，**单个 `Router` 节点重启不会丢失隧道**。已过期且无活跃连接、无集群隧道固定标记（Tunnel Pin）的隧道由集群 Leader 在 `LeaseTTL` 宽限期后执行垃圾回收。集群存储中断期间，`open` 与 `revoke` 返回可重试的 `unavailable`（`cluster_store_unavailable`），缓存的隧道仍在 `--cluster-store-grace`（默认 `5m`）内继续放行新连接。
@@ -420,7 +420,7 @@ WebSocket 可运行在 TCP（`ws://host:port`、`wss://host:port`）或各平台
 ### 上限、权限范围与 `principal`
 
 - **调用方限制**：仅账号（且 `call` ACL 包含对应方法）可调用上述四个方法；`renew_token`、`revoke_token` 与 `list_tokens` 仅作用于调用方自己签发的令牌。
-- **TTL 与容量**：`ttl_seconds` 取值范围为 `1` 至 `--token-max-ttl`（默认 `720h` / 30 天；SDK 默认 `900s`）。小于 `1` 返回 `invalid_argument`（`ttl_invalid`）；超过上限返回 `invalid_argument`（`ttl_too_long`，并附 `details.max_ttl_seconds`）。`Router` 最多同时持有 `--max-tokens`（默认 `4096`）个活跃令牌（含仍持有连接的过期令牌）；超出返回可重试的 `resource_exhausted`（`overloaded`）。
+- **TTL 与容量**：`ttl_seconds` 取值范围为 `1` 至 `--token-max-ttl`（默认 `720h` / 30 天；SDK 默认 `900s`）。小于 `1` 返回 `invalid_argument`（`ttl_invalid`）；超过上限返回 `invalid_argument`（`ttl_too_long`，并附 `details.max_ttl_seconds`）。`Router` 最多同时持有 `--max-tokens`（默认 `65536`）个活跃令牌（含仍持有连接的过期令牌）；超出返回可重试的 `resource_exhausted`（`overloaded`）。
 - **权限范围（`scopes`）**：`1..128` 个唯一的具体业务服务名（禁止 `*`、`/` 与 `meshcall.router.*`），每项至少授予 `methods`（`*` 或具体方法名）或 `register: true` 之一。`instance_ids` 仅允许用于注册范围，省略时继承签发方的 `instance_ids` 约束。
 - **身份主体（`principal`）**：可选的签发方自定义字符串（`<= 512` UTF-8 字节，超出返回 `invalid_argument`）。会在 `issue_token`、`list_tokens` 与 `whoami` 中返回；`Router` 会在该令牌的每条 WebSocket 与 HTTP `call.open` 上剥离客户端 `meshcall-token-*` 后注入 `meshcall-token-principal`；将一元调用幂等去重隔离在 `p:<principal>` 作用域内；服务端运行时仅在 `Router` 连接上将其暴露为调用上下文（`ctx.token_principal` / `ctx.tokenPrincipal` / `ctx.TokenPrincipal`）。
 
@@ -584,7 +584,7 @@ MeshCall 在协议层使用 `ping` / `pong` 帧保活，而非依赖底层传输
 | --- | --- | --- | --- | --- |
 | `no_instances` | `unavailable` | `router` | 是 | `service` 没有任何已注册实例；退避重试 |
 | `instance_lost` | `unavailable` | `router` | 是 | 处理中的实例断开（附 `instance_id`）；切换实例重试 |
-| `overloaded` | `resource_exhausted` | `router` / `server` | 是 | 触达 `max_inflight`、`--max-calls-per-connection`、全局 `65536` 路由/隧道上限、`--max-tokens` 或 `--http-max-inflight` |
+| `overloaded` | `resource_exhausted` | `router` / `server` | 是 | 触达 `max_inflight`、`--max-calls-per-connection`、`--max-routes`、`--max-tunnels`、`--max-tokens` 或 `--http-max-inflight` |
 | `circuit_open` | `unavailable` | `router` | 是 | 所有提供该方法的实例均处于熔断状态；等待冷却后重试 |
 | `balance_disabled` | `unavailable` | `router` | 是 | `balance: disabled` 方法存在多个已注册实例 |
 | `cancelled` | `cancelled` | `router` | 是 | 加入的幂等调用被主调用方取消或断链 |

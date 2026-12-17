@@ -199,7 +199,7 @@ Response schema:
 | --- | --- | --- | --- |
 | `max_inflight` (`server.register`) | Per service instance across all its services | `0` (unlimited) | Router skips full instances; if every serving instance is full, returns retryable `resource_exhausted` (`overloaded`). Instances also enforce locally (`source: "server"`, `overloaded`) for direct-mode parity |
 | `--max-calls-per-connection` | Per client connection (including joined idempotent waiters) | `1000` (`0` = unlimited) | Excess `call.open` fails with retryable `resource_exhausted` (`overloaded`); connection stays open |
-| Active routes cap | Global per Router node | `65536` | Excess `call.open` fails with retryable `resource_exhausted` (`overloaded`) |
+| `--max-routes` | Global per Router node | `65536` | Excess `call.open` fails with retryable `resource_exhausted` (`overloaded`) |
 
 ### Per-instance circuit breaker
 
@@ -303,7 +303,7 @@ Accounts, API keys, and temporary token registration scopes may list allowed `in
 
 A **tunnel** lets a trusted issuer hand a client a credential scoped to **one service instance**. On a tunnel connection, the Router behaves like that instance's dedicated Router: only that instance's scoped services exist, `instance_id` is implied, and nothing outside the scopes is reachable. The instance learns the caller's identity from Router-injected metadata (`meshcall-tunnel-id`, `meshcall-tunnel-principal`), never from caller-supplied metadata.
 
-A tunnel record holds: `tunnel_id` (`tun_<24-hex>`), SHA-256 digest of its credential (`mtun_…` or `mtun_e2e.…`), target `instance_id`, `scopes` (`1..128` unique services served by the target, methods or `"*"`), issuer-chosen `principal` (`1..512` UTF-8 bytes), `expires_at` (`ttl_seconds` `1..86400`), optional `max_connections` (`0` = unlimited), and optional `e2e_key` (32-byte X25519 public key, base64url without padding). A Router holds at most **`65536`** active tunnels plus in-flight offers (`resource_exhausted`, `overloaded` beyond).
+A tunnel record holds: `tunnel_id` (`tun_<24-hex>`), SHA-256 digest of its credential (`mtun_…` or `mtun_e2e.…`), target `instance_id`, `scopes` (`1..128` unique services served by the target, methods or `"*"`), issuer-chosen `principal` (`1..512` UTF-8 bytes), `expires_at` (`ttl_seconds` `1..86400`), optional `max_connections` (`0` = unlimited), and optional `e2e_key` (32-byte X25519 public key, base64url without padding). A Router holds at most **`--max-tunnels`** (default `65536`) active tunnels plus in-flight offers (`resource_exhausted`, `overloaded` beyond).
 
 - **Standalone mode**: Tunnels live in the Router's memory only; a Router restart loses every tunnel, and clients ask the issuer for a new credential.
 - **Cluster mode**: Tunnels are persisted in the cluster store (`etcd`, with no node lease) and replicated to every edge node, so **a single Router node restart does not lose tunnels**. Expired tunnels with zero connections and no cluster tunnel pins are garbage-collected by the cluster leader after `LeaseTTL` grace. During a cluster store outage, `open` and `revoke` fail with retryable `unavailable` (`cluster_store_unavailable`), while cached tunnels continue authenticating new connections for `--cluster-store-grace` (default `5m`).
@@ -420,7 +420,7 @@ A client with its own static X25519 key pair authenticates itself to the instanc
 ### Limits, scopes, and `principal`
 
 - **Caller restriction**: Only accounts (with the method in their `call` ACL) may call these four methods; `renew_token`, `revoke_token`, and `list_tokens` operate strictly on the caller's own tokens.
-- **TTL and capacity**: `ttl_seconds` must be `1` up to `--token-max-ttl` (default `720h` / 30 days; SDK default `900s`). Below `1` fails with `invalid_argument` (`ttl_invalid`); above maximum fails with `invalid_argument` (`ttl_too_long`, including `details.max_ttl_seconds`). At most `--max-tokens` (default `4096`) active tokens (including expired tokens still holding connections) may exist; beyond fails with retryable `resource_exhausted` (`overloaded`).
+- **TTL and capacity**: `ttl_seconds` must be `1` up to `--token-max-ttl` (default `720h` / 30 days; SDK default `900s`). Below `1` fails with `invalid_argument` (`ttl_invalid`); above maximum fails with `invalid_argument` (`ttl_too_long`, including `details.max_ttl_seconds`). At most `--max-tokens` (default `65536`) active tokens (including expired tokens still holding connections) may exist; beyond fails with retryable `resource_exhausted` (`overloaded`).
 - **Scopes**: `1..128` unique concrete business service names (no `*`, `/`, or `meshcall.router.*`), each granting `methods` (`*` or concrete method names) and/or `register: true`. `instance_ids` is allowed on registration scopes only and inherits the issuer's `instance_ids` when omitted.
 - **Principal**: Optional issuer-chosen string (`<= 512` UTF-8 bytes; longer fails with `invalid_argument`). Reported by `issue_token`, `list_tokens`, and `whoami`; injected by the Router as `meshcall-token-principal` on every WebSocket and HTTP `call.open` after stripping client `meshcall-token-*`; scopes unary idempotency deduplication (`p:<principal>`); exposed on server context (`ctx.token_principal` / `ctx.tokenPrincipal` / `ctx.TokenPrincipal`) on Router connections only.
 
@@ -584,7 +584,7 @@ Protocol errors use stable machine-readable codes inside `call.error.error = {co
 | --- | --- | --- | --- | --- |
 | `no_instances` | `unavailable` | `router` | Yes | No instance registered for `service`; retry with backoff |
 | `instance_lost` | `unavailable` | `router` | Yes | Serving instance disconnected mid-call (`instance_id` set); retry on another instance |
-| `overloaded` | `resource_exhausted` | `router` / `server` | Yes | `max_inflight`, `--max-calls-per-connection`, global `65536` route/tunnel cap, `--max-tokens`, or `--http-max-inflight` reached |
+| `overloaded` | `resource_exhausted` | `router` / `server` | Yes | `max_inflight`, `--max-calls-per-connection`, `--max-routes`, `--max-tunnels`, `--max-tokens`, or `--http-max-inflight` reached |
 | `circuit_open` | `unavailable` | `router` | Yes | Every serving instance excluded by circuit breaker; retry after cooldown |
 | `balance_disabled` | `unavailable` | `router` | Yes | Multiple instances registered for a `balance: disabled` method |
 | `cancelled` | `cancelled` | `router` | Yes | Primary caller of a joined idempotent call cancelled or disconnected |

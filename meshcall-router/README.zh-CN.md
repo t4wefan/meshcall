@@ -94,6 +94,8 @@ SDK 启动器与 `LocalRouter` 严格按以下顺序查找 `meshcall-router`，*
 | `--max-connections` | `MESHCALL_ROUTER_MAX_CONNECTIONS` | `10000` | 最大并发 WebSocket 连接数；超出时新升级请求返回 HTTP `503` + `Retry-After`（不计入 HTTP 调用） |
 | `--max-anonymous-connections` | `MESHCALL_ROUTER_MAX_ANONYMOUS_CONNECTIONS` | `1000` | `--max-connections` 内未携带凭据（`anonymous`）的连接上限 |
 | `--max-calls-per-connection` | `MESHCALL_ROUTER_MAX_CALLS_PER_CONNECTION` | `1000` | 单条连接最大并发调用数（`0` 表示不限）；超出时以可重试的 `resource_exhausted`（`overloaded`）拒绝 |
+| `--max-routes` | `MESHCALL_ROUTER_MAX_ROUTES` | `65536` | 单节点最大并发路由调用数（`>= 1`）；超出时以可重试的 `resource_exhausted`（`overloaded`）拒绝 |
+| `--max-tunnels` | `MESHCALL_ROUTER_MAX_TUNNELS` | `65536` | 活跃隧道与进行中要约上限（`>= 1`）；超出时以可重试的 `resource_exhausted`（`overloaded`）拒绝 |
 | `--deadline-grace` | `MESHCALL_ROUTER_DEADLINE_GRACE` | `500ms` | 在 Router 兜底触发超时前叠加到每次调用 `timeout_ms` 上的宽限，使服务实例自身的 `deadline_exceeded` 优先返回 |
 | `--idle-timeout` | `MESHCALL_ROUTER_IDLE_TIMEOUT` | `45s` | 关闭在此期间无任何上行数据的连接（对端每 `15s` 发送 `ping`）；同时约束 HTTP 请求体持续到达间隔 |
 | `--breaker-threshold` | `MESHCALL_ROUTER_BREAKER_THRESHOLD` | `5` | 触发实例熔断器打开的连续失败次数（`internal`、`unavailable` 或 Router 超时） |
@@ -115,7 +117,7 @@ HTTP v1 网关暴露 `POST /v1/call/{service}/{method}`、`GET /v1/services`、`
 | `--metrics-listen` | `MESHCALL_ROUTER_METRICS_LISTEN` | `""` | 在独立 TCP 地址上暴露 Prometheus `/metrics`（默认关闭，绝不暴露在公共端口） |
 | `--auth-file` | `MESHCALL_ROUTER_AUTH_FILE` | `""` | JSON 账号与 ACL 权限配置文件路径；与内联环境变量 `MESHCALL_ROUTER_AUTH` 互斥 |
 | `--token-max-ttl` | `MESHCALL_ROUTER_TOKEN_MAX_TTL` | `720h`（`30d`） | `issue_token` 与 `renew_token` 允许的最大 TTL（`>= 1s`；过期仅限制新建连接） |
-| `--max-tokens` | `MESHCALL_ROUTER_MAX_TOKENS` | `4096` | 活跃临时范围令牌上限（`>= 1`），含已过期但仍持有在线连接的令牌 |
+| `--max-tokens` | `MESHCALL_ROUTER_MAX_TOKENS` | `65536` | 活跃临时范围令牌上限（`>= 1`），含已过期但仍持有在线连接的令牌 |
 
 #### 集群模式（全部 16 项标志）
 

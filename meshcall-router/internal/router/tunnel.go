@@ -33,7 +33,6 @@ const (
 	tunnelPrincipalKey = "meshcall-tunnel-principal"
 	tunnelMetaPrefix   = "meshcall-tunnel-"
 	offerTimeout       = 10 * time.Second
-	maxTunnels         = 65536
 	maxTunnelTTL       = 86400
 	maxPrincipal       = 512
 )
@@ -193,15 +192,18 @@ func (u *User) tunnelOrNil() *tunnel {
 // admit counts a new connection (or HTTP request) against its identity.
 // Called under r.mu; remove releases it.
 func (r *Router) admit(p *peer) bool {
-	if !r.config.Auth.admits(p.user) {
-		return false
-	}
 	if p.user == nil || p.user.tunnel == nil {
 		if p.user != nil && p.user.tokenID != "" && !p.tokenCounted {
-			r.config.Auth.countConnection(p.user, 1)
+			if !r.config.Auth.admitConnection(p.user) {
+				return false
+			}
 			p.tokenCounted = true
+			return true
 		}
-		return true
+		return r.config.Auth.admits(p.user)
+	}
+	if !r.config.Auth.admits(p.user) {
+		return false
 	}
 	t := p.user.tunnel
 	if t.closed || !time.Now().Before(t.expires) || (t.maxConnections > 0 && t.connections >= t.maxConnections) {
@@ -420,16 +422,18 @@ func (r *Router) openTunnel(p *peer, f frame, request OpenTunnelRequest) {
 		p.send(routerError(f.CallID, "permission_denied", "Instance "+request.InstanceID+" does not accept tunnels", false, "tunnel_rejected", request.InstanceID))
 		return
 	}
-	now := time.Now()
-	activeTunnels := 0
-	for _, existing := range r.tunnels {
-		if !existing.closed && (now.Before(existing.expires) || existing.connections > 0) {
-			activeTunnels++
+	if len(r.tunnels)+len(r.offers) >= r.config.MaxTunnels {
+		now := time.Now()
+		activeTunnels := 0
+		for _, existing := range r.tunnels {
+			if !existing.closed && (now.Before(existing.expires) || existing.connections > 0) {
+				activeTunnels++
+			}
 		}
-	}
-	if activeTunnels+len(r.offers) >= maxTunnels {
-		p.send(routerError(f.CallID, "resource_exhausted", "Router tunnel capacity reached", true, "overloaded", ""))
-		return
+		if activeTunnels+len(r.offers) >= r.config.MaxTunnels {
+			p.send(routerError(f.CallID, "resource_exhausted", "Router tunnel capacity reached", true, "overloaded", ""))
+			return
+		}
 	}
 	secret := make([]byte, 32)
 	if _, err := rand.Read(secret); err != nil {

@@ -10,6 +10,23 @@ matching `meshcall-go/vX.Y.Z` tag.
 
 ## [Unreleased]
 
+### Changed
+
+- **High-scale Router token capacity, O(1) issuance, and configurable limits**:
+  - Replaced O(N) full-table token scans on every `issue_token` call with min-heap
+    expiry indexing, O(1) active-token capacity tracking, on-demand eviction at
+    capacity, and bounded-batch background reaping while preserving exact expiry
+    and live-connection semantics.
+  - Moved cluster leader expired-token/tunnel GC onto a dedicated goroutine with
+    concurrent batched deletions (`1024` per batch, up to `16` concurrent deletes)
+    and no `r.mu` hold during token collection so large backlogs drain rapidly
+    without stalling lease `KeepAlive` or call routing.
+  - Raised default `--max-tokens` (`DefaultMaxTokens`) from `4096` to `65536`.
+  - Added `--max-tunnels` / `MESHCALL_ROUTER_MAX_TUNNELS` (`Config.MaxTunnels`,
+    default `65536`) and `--max-routes` / `MESHCALL_ROUTER_MAX_ROUTES`
+    (`Config.MaxRoutes`, default `65536`) so previously hardcoded global ceilings
+    can be tuned for high-concurrency deployments.
+
 ## [0.5.1] - 2026-12-09
 
 ### Fixed

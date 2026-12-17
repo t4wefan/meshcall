@@ -1,6 +1,7 @@
 package router
 
 import (
+	"container/heap"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -106,6 +107,9 @@ func (c *cluster) tokenDelete(id string) {
 		if u != nil && !time.Now().Before(u.expires) && u.connections > 0 {
 			// Cluster GC removed an expired token from the store; do not kick live peers.
 			u.expiredGC = true
+			if u.expiryPos > 0 {
+				heap.Remove(&c.r.config.Auth.expiryHeap, u.expiryPos-1)
+			}
 			c.r.config.Auth.mu.Unlock()
 			return
 		}

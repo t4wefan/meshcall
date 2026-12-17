@@ -198,8 +198,8 @@ Every peer connection (and cluster link) owns a byte-bounded outbox with per-cal
 | `--max-frame-size` | `64 MiB` (max `64 MiB`, min `1 B`) | Connection closed / HTTP `400` (`http_body`) |
 | `--outbox-size` | `256 MiB` (`>= max-frame-size`, `+512 B`/frame) | Slow peer disconnected; `meshcall_router_outbox_drops_total++` |
 | `--max-calls-per-connection` | `1000` (`0` = unlimited; includes dedup joins) | Retryable `resource_exhausted` (`overloaded`), connection stays open |
-| Global active routes cap | `65536` | Retryable `resource_exhausted` (`overloaded`) |
-| Global tunnels + pending offers cap | `65536` | Retryable `resource_exhausted` (`overloaded`) |
+| `--max-routes` | `65536` (`>= 1`) | Retryable `resource_exhausted` (`overloaded`) |
+| `--max-tunnels` | `65536` (`>= 1`, active tunnels + pending offers) | Retryable `resource_exhausted` (`overloaded`) |
 | Dedup cache capacity / TTL | `4096` entries / `60s` | Oldest settled entry evicted FIFO |
 | WebSocket write timeout | `10s` per frame | Peer disconnected |
 
@@ -258,7 +258,7 @@ Edges maintain a full mesh of one WebSocket connection per node pair over `--clu
 
 ### Tunnel pins, deterministic Leader GC, CAS, and watch-lag fallback
 
-- **Tunnel pins & Leader GC**: the live node with the **lexicographically smallest `NodeID`** acts as the deterministic GC leader on every lease renewal (deleting up to `256` tokens and `256` tunnels per tick). An expired token (with `connections == 0`) or expired tunnel (with `connections == 0` and zero entries under `pins/tunnels/<tid>/`) is deleted from etcd once `gcGrace = LeaseTTL` has elapsed past expiry.
+- **Tunnel pins & Leader GC**: the live node with the **lexicographically smallest `NodeID`** acts as the deterministic GC leader, triggered on every lease renewal on a dedicated GC goroutine so lease `KeepAlive` and call routing (`r.mu`) are never stalled. It deletes expired entries in batches of up to `1024` tokens and `1024` tunnels using up to `16` concurrent store deletes, continuing across consecutive batches whenever a backlog of expired tokens remains. An expired token (with `connections == 0`) or expired tunnel (with `connections == 0` and zero entries under `pins/tunnels/<tid>/`) is deleted from etcd once `gcGrace = LeaseTTL` has elapsed past expiry.
 - **Graceful `expiredGC`**: if another node still holds live connections when Leader GC deletes an expired token or tunnel from etcd, that node sets `expiredGC = true` instead of disconnecting active peers, letting live connections finish and cleaning up locally when the final connection closes.
 - **Tunnel CAS**: host-disconnect updates (`online = false`) use `CompareAndPut` against the last serialized store entry (`rawEntry`) so a stale node cannot overwrite a reconnected host's entry on a new edge.
 - **Watch-lag fallback**: if a forwarded tunnel call arrives on the host edge before its watch stream delivers the newly opened tunnel key, the edge executes a single direct `Store.Get` lookup before failing with `instance_offline`.
@@ -416,7 +416,7 @@ Requires auth mode (returns `unauthenticated` in development mode). Only `users`
 | `list_tokens` | `{}` | Account with `call` ACL; lists own active tokens (plus expired ones still holding connections), never secrets. |
 
 - **Scopes & bounds**: `1..128` unique concrete business services (no wildcards or `meshcall.router.*`). Each scope takes `methods` (`["*"]` or method names), optional `register: true` (Python `RouterScope(register_service=True)`), and optional `instance_ids` (valid on registration scopes only; inherits or narrows the issuer's `instance_ids`). Requested scopes exceeding the issuer fail with `permission_denied`.
-- **Principal & limits**: optional `principal` (`<= 512` UTF-8 bytes) is injected by the Router as `meshcall-token-principal` on every WebSocket and HTTP call. `ttl_seconds` must be `1` .. `--token-max-ttl` (default `720h` / 30 days; SDK default `900s`; excess fails with `invalid_argument`, `ttl_too_long`, `details.max_ttl_seconds`). At most `--max-tokens` (default `4096`, including expired tokens still holding connections; excess fails with retryable `resource_exhausted` / `overloaded`).
+- **Principal & limits**: optional `principal` (`<= 512` UTF-8 bytes) is injected by the Router as `meshcall-token-principal` on every WebSocket and HTTP call. `ttl_seconds` must be `1` .. `--token-max-ttl` (default `720h` / 30 days; SDK default `900s`; excess fails with `invalid_argument`, `ttl_too_long`, `details.max_ttl_seconds`). At most `--max-tokens` (default `65536`, including expired tokens still holding connections; excess fails with retryable `resource_exhausted` / `overloaded`).
 - **Expiry semantics**: expiry blocks **new** connections only; established connections stay up until closed or revoked.
 - **Standalone vs. cluster persistence**: in **standalone mode**, temporary tokens live in process memory only and are lost when the Router restarts. In **cluster mode**, tokens are persisted in etcd as unleased keys (`/meshcall/<cluster>/tokens/<tokenID>`), synchronized across all edges, survive individual node restarts, propagate `revoke_token` cluster-wide, use `PutIfExists` on `renew_token` (never resurrecting revoked tokens), and are removed by Leader GC once expired past `LeaseTTL` with zero active connections (`expiredGC` preserves live peers).
 
@@ -455,7 +455,7 @@ await issuerMesh.auth.revokeToken(issued.token_id);
 
 Issues credentials scoped to a single service instance (full wire details in [protocol: Tunnels](protocol.md#tunnels) and [protocol: End-to-end encryption](protocol.md#end-to-end-encryption)). Issuers must be `users` accounts or `api_keys` (or anyone in dev mode) with `TunnelService/*` and the delegated service methods in their `call` ACL.
 
-- **`open {instance_id, scopes, principal, ttl_seconds, max_connections?, e2e_key?}`**: validates `principal` (`1..512` B), `ttl_seconds` (`1..86400`), `scopes` (`1..128` services served by the instance), and global cap `65536`. The Router sends `meshcall.router.v1.TunnelHost/offer` (`10s` timeout) to the target instance, which must opt in (Python `accept_tunnels=True`, TypeScript `{ acceptTunnels: true }`, Go `meshcall.WithAcceptTunnels(decide)`). Once accepted, returns `tunnel_id` (`tun_<24-hex>`), `credential` (`mtun_...`, or `mtun_e2e....` with `e2e_key`), and metadata.
+- **`open {instance_id, scopes, principal, ttl_seconds, max_connections?, e2e_key?}`**: validates `principal` (`1..512` B), `ttl_seconds` (`1..86400`), `scopes` (`1..128` services served by the instance), and `--max-tunnels` (default `65536`). The Router sends `meshcall.router.v1.TunnelHost/offer` (`10s` timeout) to the target instance, which must opt in (Python `accept_tunnels=True`, TypeScript `{ acceptTunnels: true }`, Go `meshcall.WithAcceptTunnels(decide)`). Once accepted, returns `tunnel_id` (`tun_<24-hex>`), `credential` (`mtun_...`, or `mtun_e2e....` with `e2e_key`), and metadata.
 - **`revoke {tunnel_id}`** and **`list {}`**: operate on the issuer's own tunnels. `revoke` closes every connection on the tunnel with `4401` `tunnel_revoked` and notifies the host via `meshcall.router.v1.TunnelHost/closed`.
 - **Tunnel connection view**: clients see only the target instance's scoped methods, omit `instance_id` on calls, cannot call outside scope (`permission_denied` / `tunnel_scope`), and receive Router-injected `meshcall-tunnel-id` and `meshcall-tunnel-principal` metadata. On host reconnect, the Router re-offers active tunnels (`resumed: true`) only if the reconnecting peer matches the original `hostUser` and `"tunnels"` capability (otherwise closing with `instance_changed`).
 - **End-to-end encryption (`e2e_key`)**: pinning a 32-byte base64url X25519 public key switches the credential to `mtun_e2e.` and adds `credential_digest` (SHA-256 of credential) to the offer. The Router rejects unsealed calls — including all HTTP calls — with `permission_denied` (`tunnel_e2e_required`), answers `AuthService`/`Registry` in clear, routes `meshcall.router.v1.TunnelHost/handshake` to the host, and never deduplicates sealed calls. Refusal with `e2e_key_mismatch` on re-offer closes the tunnel with `4401` `key_changed`. The Router relays client-authentication handshakes (`IK` / `IKpsk2` pairing) opaquely and plays no part in peer admission.
@@ -496,7 +496,7 @@ Enable Prometheus exposition with `--metrics-listen ADDR` (`MESHCALL_ROUTER_METR
 <!-- mc:block id="router.cli-flags-ref" -->
 ## CLI and flags reference
 
-### `meshcall-router` flags (all 40 flags)
+### `meshcall-router` flags (all 42 flags)
 
 Every flag except `--version` maps to an environment variable named `MESHCALL_ROUTER_<FLAG>` (uppercase, `-` replaced with `_`, e.g. `--idle-timeout` → `MESHCALL_ROUTER_IDLE_TIMEOUT`). A flag passed on the command line always overrides its environment variable.
 
@@ -516,6 +516,8 @@ Every flag except `--version` maps to an environment variable named `MESHCALL_RO
 | `--max-frame-size` | `MESHCALL_ROUTER_MAX_FRAME_SIZE` | `67108864` (`64 MiB`) | Maximum frame size in bytes (`1..67108864`). |
 | `--outbox-size` | `MESHCALL_ROUTER_OUTBOX_SIZE` | `268435456` (`256 MiB`) | Byte budget per peer outbox (`>= --max-frame-size`). |
 | `--max-calls-per-connection` | `MESHCALL_ROUTER_MAX_CALLS_PER_CONNECTION` | `1000` | In-flight calls per connection (`0` = no limit). |
+| `--max-routes` | `MESHCALL_ROUTER_MAX_ROUTES` | `65536` | Concurrent calls routed on this node (`>= 1`; excess -> `resource_exhausted`). |
+| `--max-tunnels` | `MESHCALL_ROUTER_MAX_TUNNELS` | `65536` | Active tunnels plus in-flight offers (`>= 1`; excess -> `resource_exhausted`). |
 | `--shutdown-timeout` | `MESHCALL_ROUTER_SHUTDOWN_TIMEOUT` | `10s` | Graceful drain wait on `SIGTERM`/`SIGINT` (`0` = end immediately). |
 | `--deadline-grace` | `MESHCALL_ROUTER_DEADLINE_GRACE` | `500ms` | Added to each call's `timeout_ms` before Router enforcement (`>= 0`). |
 | `--idle-timeout` | `MESHCALL_ROUTER_IDLE_TIMEOUT` | `45s` | Close connections silent for this long (`>= 1s`). |
@@ -532,7 +534,7 @@ Every flag except `--version` maps to an environment variable named `MESHCALL_RO
 | `--max-connections` | `MESHCALL_ROUTER_MAX_CONNECTIONS` | `10000` | Concurrent WebSocket connections (HTTP calls excluded; excess -> `503`). |
 | `--max-anonymous-connections` | `MESHCALL_ROUTER_MAX_ANONYMOUS_CONNECTIONS` | `1000` | Anonymous WebSocket connections within `--max-connections` (excess -> `503`). |
 | `--token-max-ttl` | `MESHCALL_ROUTER_TOKEN_MAX_TTL` | `720h` (30d) | Maximum TTL accepted by `issue_token` / `renew_token` (`>= 1s`). |
-| `--max-tokens` | `MESHCALL_ROUTER_MAX_TOKENS` | `4096` | Maximum outstanding temporary tokens (`>= 1`). |
+| `--max-tokens` | `MESHCALL_ROUTER_MAX_TOKENS` | `65536` | Maximum outstanding temporary tokens (`>= 1`). |
 
 #### HTTP v1 gateway and metrics
 

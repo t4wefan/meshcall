@@ -2,6 +2,8 @@ package router
 
 import (
 	"bytes"
+	"cmp"
+	"container/heap"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -87,22 +89,44 @@ type scopeError struct{ message string }
 
 func (e *scopeError) Error() string { return e.message }
 
+const (
+	issueOpportunisticPrune = 8
+	issueAtCapEvictBatch    = 16
+	tokenReapInterval       = 5 * time.Second
+	tokenReapBatch          = 1024
+)
+
 func (a *Auth) issue(issuer *User, request IssueTokenRequest) (IssueTokenResult, error) {
-	user, result, err := a.prepareIssue(issuer, request)
+	user, result, err := a.buildIssue(issuer, request)
 	if err != nil {
 		return result, err
 	}
+	now := time.Now()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.pruneLocked()
-	if a.activeTokenCountLocked() >= a.maxTokens {
+	if !a.ensureCapacityLocked(now) {
 		return IssueTokenResult{}, capacityError{}
 	}
-	a.upsertTokenLocked(user)
+	a.upsertTokenLocked(user, now)
 	return result, nil
 }
 
 func (a *Auth) prepareIssue(issuer *User, request IssueTokenRequest) (*User, IssueTokenResult, error) {
+	user, result, err := a.buildIssue(issuer, request)
+	if err != nil {
+		return nil, result, err
+	}
+	now := time.Now()
+	a.mu.Lock()
+	ok := a.ensureCapacityLocked(now)
+	a.mu.Unlock()
+	if !ok {
+		return nil, IssueTokenResult{}, capacityError{}
+	}
+	return user, result, nil
+}
+
+func (a *Auth) buildIssue(issuer *User, request IssueTokenRequest) (*User, IssueTokenResult, error) {
 	var result IssueTokenResult
 	if issuer.tokenID != "" {
 		return nil, result, errors.New("temporary tokens cannot issue tokens")
@@ -184,60 +208,233 @@ func (a *Auth) prepareIssue(issuer *User, request IssueTokenRequest) (*User, Iss
 	user.tokenDigest = sha256.Sum256([]byte(token))
 	user.kind = identityToken
 	user.expires = time.Now().Add(time.Duration(request.TTLSeconds) * time.Second)
-	a.mu.Lock()
-	a.pruneLocked()
-	full := a.activeTokenCountLocked() >= a.maxTokens
-	a.mu.Unlock()
-	if full {
-		return nil, result, capacityError{}
-	}
 	return user, IssueTokenResult{Token: token, TokenID: user.tokenID, ExpiresUnixMS: user.expires.UnixMilli(), Scopes: effective, Principal: user.principal}, nil
 }
 
-func (a *Auth) activeTokenCountLocked() int {
-	if !a.clusterManaged {
-		return len(a.tokens)
+func (a *Auth) markExpiredIdleLocked(u *User) {
+	if !u.expiredIdle {
+		u.expiredIdle = true
+		a.expiredIdle++
 	}
-	now := time.Now()
-	count := 0
-	for _, candidate := range a.tokens {
-		if now.Before(candidate.expires) || candidate.connections > 0 {
-			count++
+	if u.gcPos > 0 {
+		heap.Fix(&a.clusterGCHeap, u.gcPos-1)
+	} else {
+		heap.Push(&a.clusterGCHeap, u)
+	}
+}
+
+func (a *Auth) clearExpiredIdleLocked(u *User) {
+	if u.gcPos > 0 {
+		heap.Remove(&a.clusterGCHeap, u.gcPos-1)
+	}
+	if u.expiredIdle {
+		u.expiredIdle = false
+		a.expiredIdle--
+	}
+}
+
+// reindexTokenLocked places u in the right heap (or forgets it in standalone
+// mode when already expired and idle) after insertion, expiry change, or
+// connection count change. Called under a.mu.
+func (a *Auth) reindexTokenLocked(u *User, now time.Time) {
+	if now.Before(u.expires) {
+		a.clearExpiredIdleLocked(u)
+		if u.expiryPos > 0 {
+			heap.Fix(&a.expiryHeap, u.expiryPos-1)
+		} else {
+			heap.Push(&a.expiryHeap, u)
+		}
+		return
+	}
+	if u.expiryPos > 0 {
+		heap.Remove(&a.expiryHeap, u.expiryPos-1)
+	}
+	if u.connections > 0 {
+		a.clearExpiredIdleLocked(u)
+		return
+	}
+	if a.clusterManaged {
+		a.markExpiredIdleLocked(u)
+		return
+	}
+	a.forgetLocked(u.tokenID, u)
+}
+
+// advanceExpiryLocked pops up to maxPops expired entries from expiryHeap
+// (unlimited when maxPops <= 0). Expired idle entries are forgotten in
+// standalone mode or moved to clusterGCHeap in cluster mode. Reports whether
+// additional expired entries remain at the top of expiryHeap. Called under a.mu.
+func (a *Auth) advanceExpiryLocked(now time.Time, maxPops int) bool {
+	popped := 0
+	for len(a.expiryHeap) > 0 && !now.Before(a.expiryHeap[0].expires) {
+		if maxPops > 0 && popped >= maxPops {
+			return true
+		}
+		u := heap.Pop(&a.expiryHeap).(*User)
+		popped++
+		if u.connections > 0 {
+			continue
+		}
+		if a.clusterManaged {
+			a.markExpiredIdleLocked(u)
+		} else {
+			a.forgetLocked(u.tokenID, u)
 		}
 	}
-	return count
+	return false
+}
+
+// ensureCapacityLocked reports whether another temporary token fits under
+// maxTokens. Fast path is O(1) when below cap; at cap it pops expired entries
+// from expiryHeap until capacity opens or no expired entries remain, so an
+// expired idle token never causes a false capacity error. Called under a.mu.
+func (a *Auth) ensureCapacityLocked(now time.Time) bool {
+	if len(a.tokens)-a.expiredIdle < a.maxTokens {
+		a.advanceExpiryLocked(now, issueOpportunisticPrune)
+		return true
+	}
+	freed := 0
+	for len(a.expiryHeap) > 0 && !now.Before(a.expiryHeap[0].expires) {
+		u := heap.Pop(&a.expiryHeap).(*User)
+		if u.connections > 0 {
+			continue
+		}
+		freed++
+		if a.clusterManaged {
+			a.markExpiredIdleLocked(u)
+		} else {
+			a.forgetLocked(u.tokenID, u)
+		}
+		if len(a.tokens)-a.expiredIdle < a.maxTokens && freed >= issueAtCapEvictBatch {
+			break
+		}
+	}
+	return len(a.tokens)-a.expiredIdle < a.maxTokens
+}
+
+// reapExpired advances up to batch expired tokens out of expiryHeap without
+// holding a.mu for long. Reports whether more expired entries remain.
+func (a *Auth) reapExpired(now time.Time, batch int) bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	more := a.advanceExpiryLocked(now, batch)
+	a.mu.Unlock()
+	return more
+}
+
+// tokenReapLoop periodically drains expired idle tokens in bounded batches so
+// memory stays bounded even when no issue_token calls arrive and a.mu is never
+// held for long when many tokens expire together.
+func (r *Router) tokenReapLoop() {
+	defer r.wg.Done()
+	ticker := time.NewTicker(tokenReapInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.ctx.Done():
+			return
+		case now := <-ticker.C:
+			for r.ctx.Err() == nil && r.config.Auth.reapExpired(now, tokenReapBatch) {
+			}
+		}
+	}
+}
+
+// collectClusterGCTokens pops up to limit expired idle token IDs whose expiry
+// is at least gcGrace old, without scanning active tokens. Reports whether
+// additional GC-ready tokens remain.
+func (a *Auth) collectClusterGCTokens(now time.Time, gcGrace time.Duration, limit int) (ids []string, more bool) {
+	if a == nil || limit <= 0 {
+		return nil, false
+	}
+	cutoff := now.Add(-gcGrace)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	advanceBudget := limit * 4
+	popped := 0
+	for len(a.expiryHeap) > 0 && !a.expiryHeap[0].expires.After(cutoff) {
+		if popped >= advanceBudget {
+			more = true
+			break
+		}
+		u := heap.Pop(&a.expiryHeap).(*User)
+		popped++
+		if u.connections == 0 {
+			a.markExpiredIdleLocked(u)
+		}
+	}
+	for len(ids) < limit && len(a.clusterGCHeap) > 0 && !a.clusterGCHeap[0].expires.After(cutoff) {
+		u := heap.Pop(&a.clusterGCHeap).(*User)
+		ids = append(ids, u.tokenID)
+	}
+	if len(a.clusterGCHeap) > 0 && !a.clusterGCHeap[0].expires.After(cutoff) {
+		more = true
+	}
+	return ids, more
+}
+
+// forgetExpiredGC removes a token locally after the cluster GC leader deleted
+// it from the store. If live connections remain, it marks expiredGC instead.
+func (a *Auth) forgetExpiredGC(id string, now time.Time) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	if u := a.tokens[id]; u != nil && !now.Before(u.expires) {
+		if u.connections == 0 {
+			a.forgetLocked(id, u)
+		} else {
+			u.expiredGC = true
+		}
+	}
+	a.mu.Unlock()
+}
+
+// requeueClusterGCTokens returns expired idle tokens whose store deletion did
+// not complete back into clusterGCHeap for a future GC pass.
+func (a *Auth) requeueClusterGCTokens(ids []string) {
+	if a == nil || len(ids) == 0 {
+		return
+	}
+	a.mu.Lock()
+	for _, id := range ids {
+		if u := a.tokens[id]; u != nil && u.expiredIdle && u.connections == 0 && u.gcPos == 0 {
+			heap.Push(&a.clusterGCHeap, u)
+		}
+	}
+	a.mu.Unlock()
 }
 
 func (a *Auth) upsertToken(user *User) {
+	now := time.Now()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.upsertTokenLocked(user)
+	a.upsertTokenLocked(user, now)
 }
 
-func (a *Auth) upsertTokenLocked(user *User) {
+func (a *Auth) upsertTokenLocked(user *User, now time.Time) {
 	if existing := a.tokens[user.tokenID]; existing != nil {
 		existing.expires = user.expires
+		existing.expiredGC = false
 		a.tokenDigests[existing.tokenDigest] = existing.tokenID
+		a.reindexTokenLocked(existing, now)
 		return
 	}
+	user.expiryPos = 0
+	user.gcPos = 0
+	user.expiredIdle = false
 	a.tokens[user.tokenID] = user
 	a.tokenDigests[user.tokenDigest] = user.tokenID
-}
-
-// pruneLocked forgets expired tokens no connection uses any more; one that
-// still has connections stays so revoke_token can end them. Called under a.mu.
-func (a *Auth) pruneLocked() {
-	if a.clusterManaged {
-		return
-	}
-	for id, candidate := range a.tokens {
-		if !time.Now().Before(candidate.expires) && candidate.connections == 0 {
-			a.forgetLocked(id, candidate)
-		}
-	}
+	a.reindexTokenLocked(user, now)
 }
 
 func (a *Auth) forgetLocked(id string, user *User) {
+	if user.expiryPos > 0 {
+		heap.Remove(&a.expiryHeap, user.expiryPos-1)
+	}
+	a.clearExpiredIdleLocked(user)
 	delete(a.tokens, id)
 	delete(a.tokenDigests, user.tokenDigest)
 }
@@ -306,9 +503,11 @@ func (a *Auth) prepareRenew(issuer *User, tokenID string, seconds int) (TokenInf
 }
 
 func (a *Auth) applyRenew(tokenID string, newExpires time.Time) {
+	now := time.Now()
 	a.mu.Lock()
 	if user := a.tokens[tokenID]; user != nil {
 		user.expires = newExpires
+		a.reindexTokenLocked(user, now)
 	}
 	a.mu.Unlock()
 }
@@ -511,8 +710,8 @@ func (r *Router) management(p *peer, f frame) {
 		}
 		a := r.config.Auth
 		a.mu.Lock()
-		a.pruneLocked()
 		now := time.Now()
+		a.advanceExpiryLocked(now, issueAtCapEvictBatch)
 		tokens := []TokenInfo{}
 		for _, user := range a.tokens {
 			if user.Username == p.user.Username && (now.Before(user.expires) || user.connections > 0) {
@@ -520,7 +719,7 @@ func (r *Router) management(p *peer, f frame) {
 			}
 		}
 		a.mu.Unlock()
-		slices.SortFunc(tokens, func(x, y TokenInfo) int { return int(x.ExpiresUnixMS - y.ExpiresUnixMS) })
+		slices.SortFunc(tokens, func(x, y TokenInfo) int { return cmp.Compare(x.ExpiresUnixMS, y.ExpiresUnixMS) })
 		result = struct {
 			Tokens []TokenInfo `json:"tokens"`
 		}{tokens}

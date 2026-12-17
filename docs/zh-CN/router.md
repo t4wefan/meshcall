@@ -198,8 +198,8 @@ Router 在内存中维护四张核心表：
 | `--max-frame-size` | `64 MiB`（上限 `64 MiB`，下限 `1 B`） | 断开连接 / HTTP `400`（`http_body`） |
 | `--outbox-size` | `256 MiB`（`>= max-frame-size`，每帧 `+512 B` 开销） | 断开慢对端；`meshcall_router_outbox_drops_total++` |
 | `--max-calls-per-connection` | `1000`（`0` 不限；含去重等待方） | 可重试 `resource_exhausted`（`overloaded`），连接不断开 |
-| 全局活跃路由上限 | `65536` | 可重试 `resource_exhausted`（`overloaded`） |
-| 全局隧道 + 待决要约上限 | `65536` | 可重试 `resource_exhausted`（`overloaded`） |
+| `--max-routes` | `65536`（`>= 1`） | 可重试 `resource_exhausted`（`overloaded`） |
+| `--max-tunnels` | `65536`（`>= 1`，活跃隧道 + 待决要约） | 可重试 `resource_exhausted`（`overloaded`） |
 | 去重缓存容量 / TTL | `4096` 条 / `60s` | FIFO 淘汰最早的已落定条目 |
 | WebSocket 单帧写超时 | `10s` | 断开对端连接 |
 
@@ -258,7 +258,7 @@ Router 在内存中维护四张核心表：
 
 ### 隧道固定标记、确定性 Leader GC、CAS 与 Watch 滞后兜底
 
-- **隧道固定标记与 Leader GC**：当前存活节点中**字典序最小 `NodeID`** 担任确定性 GC Leader，每次租约续期执行清理（每轮最多删除 `256` 条令牌与 `256` 条隧道）。已过期且超过 `gcGrace = LeaseTTL` 的令牌（`connections == 0`）或隧道（`connections == 0` 且 `pins/tunnels/<tid>/` 下无任何节点固定标记）会从 etcd 删除。
+- **隧道固定标记与 Leader GC**：当前存活节点中**字典序最小 `NodeID`** 担任确定性 GC Leader，每次租约续期时在独立 GC 协程上触发清理，避免阻塞租约续期（`KeepAlive`）与路由转发锁（`r.mu`）。每批最多清理 `1024` 条令牌与 `1024` 条隧道（最多 `16` 个并发删除请求），当存在过期令牌积压时自动连续排空下一批。已过期且超过 `gcGrace = LeaseTTL` 的令牌（`connections == 0`）或隧道（`connections == 0` 且 `pins/tunnels/<tid>/` 下无任何节点固定标记）会从 etcd 删除。
 - **平滑 `expiredGC`**：若 Leader GC 删除某过期令牌或隧道时，其他节点上仍有活跃连接，该节点不会踢掉活跃对端，而是标记 `expiredGC = true`，待最后一条连接关闭后在本地自动清理。
 - **隧道 CAS 更新**：宿主断线将隧道标为 `online = false` 时，使用 `CompareAndPut` 校验上次序列化的存储值（`rawEntry`），防止旧节点覆盖实例已在另一边缘重连后的新宿主记录。
 - **Watch 滞后单次直查兜底**：若转发的隧道调用在 Watch 推送到达前先抵达宿主边缘，宿主边缘会执行一次直接的 `Store.Get` 补查，确认不存在后才返回 `instance_offline`。
@@ -416,7 +416,7 @@ meshcall call demo.v1.Counter.add '{"a": 1, "b": 2}' --http
 | `list_tokens` | `{}` | 具备对应 `call` ACL 的账号；列出本人所有活跃令牌（含已过期但仍有连接的令牌），从不返回密钥。 |
 
 - **Scope 与权限边界**：`1..128` 个唯一且具体的业务服务名（拒绝通配符与 `meshcall.router.*`）。每项支持 `methods`（`["*"]` 或方法名）、可选 `register: true`（Python 为 `RouterScope(register_service=True)`）及可选 `instance_ids`（仅用于注册 scope；继承或收窄签发方的 `instance_ids`）。超出签发账号自身权限的请求返回 `permission_denied`。
-- **身份主体与上限**：可选 `principal`（`<= 512` UTF-8 字节）会由 Router 自动以 `meshcall-token-principal` 注入每次 WebSocket 与 HTTP 调用。`ttl_seconds` 取值 `1` 至 `--token-max-ttl`（默认 `720h` / 30 天；SDK 默认 `900s`；超长返回 `invalid_argument`、`ttl_too_long` 及 `details.max_ttl_seconds`）。全节点/全集群最多同时存在 `--max-tokens` 个令牌（默认 `4096`，含已过期但仍持有连接的令牌；超限返回可重试的 `resource_exhausted` / `overloaded`）。
+- **身份主体与上限**：可选 `principal`（`<= 512` UTF-8 字节）会由 Router 自动以 `meshcall-token-principal` 注入每次 WebSocket 与 HTTP 调用。`ttl_seconds` 取值 `1` 至 `--token-max-ttl`（默认 `720h` / 30 天；SDK 默认 `900s`；超长返回 `invalid_argument`、`ttl_too_long` 及 `details.max_ttl_seconds`）。全节点/全集群最多同时存在 `--max-tokens` 个令牌（默认 `65536`，含已过期但仍持有连接的令牌；超限返回可重试的 `resource_exhausted` / `overloaded`）。
 - **过期语义**：过期仅阻止**新**连接；过期前建立的连接保持在线，直至对端断开或令牌被吊销。
 - **单机 vs. 集群持久化**：在**单机模式**下，临时范围令牌仅驻留进程内存，Router 重启即失效。在**集群模式**下，令牌以无租约键持久化于 etcd（`/meshcall/<cluster>/tokens/<tokenID>`），全集群边缘同步、单节点重启不丢失、`revoke_token` 全局广播、`renew_token` 通过 `PutIfExists` 防止已吊销令牌复活，并由 Leader GC 在过期满 `LeaseTTL` 且无活跃连接后回收（`expiredGC` 保障活跃连接不断开）。
 
@@ -455,7 +455,7 @@ await issuerMesh.auth.revokeToken(issued.token_id);
 
 为单个服务实例签发隔离凭据（线级细节见[协议规范：隧道](protocol.md#隧道)与[协议规范：端到端加密](protocol.md#端到端加密)）。签发方须为 `users` 账号或 `api_keys`（开发模式下不限），其 `call` ACL 需同时覆盖 `TunnelService/*` 与拟委派的服务方法。
 
-- **`open {instance_id, scopes, principal, ttl_seconds, max_connections?, e2e_key?}`**：校验 `principal`（`1..512` B）、`ttl_seconds`（`1..86400`）、`scopes`（`1..128` 个该实例已注册的服务）及全局上限 `65536`。Router 向目标实例发起 `meshcall.router.v1.TunnelHost/offer`（`10s` 超时），实例须主动启用隧道接收（Python `accept_tunnels=True`、TypeScript `{ acceptTunnels: true }`、Go `meshcall.WithAcceptTunnels(decide)`）。同意后返回 `tunnel_id`（`tun_<24-hex>`）、`credential`（`mtun_...`，带 `e2e_key` 时为 `mtun_e2e....`）及隧道元数据。
+- **`open {instance_id, scopes, principal, ttl_seconds, max_connections?, e2e_key?}`**：校验 `principal`（`1..512` B）、`ttl_seconds`（`1..86400`）、`scopes`（`1..128` 个该实例已注册的服务）及 `--max-tunnels` 上限（默认 `65536`）。Router 向目标实例发起 `meshcall.router.v1.TunnelHost/offer`（`10s` 超时），实例须主动启用隧道接收（Python `accept_tunnels=True`、TypeScript `{ acceptTunnels: true }`、Go `meshcall.WithAcceptTunnels(decide)`）。同意后返回 `tunnel_id`（`tun_<24-hex>`）、`credential`（`mtun_...`，带 `e2e_key` 时为 `mtun_e2e....`）及隧道元数据。
 - **`revoke {tunnel_id}`** 与 **`list {}`**：仅操作本人签发的隧道。`revoke` 立即以 `4401` `tunnel_revoked` 关闭该隧道的全部连接，并通过 `meshcall.router.v1.TunnelHost/closed` 通知宿主实例。
 - **隧道视图与重连重提**：隧道客户端仅能看到目标实例在 scope 内的方法，调用时无需传 `instance_id`，越界调用返回 `permission_denied`（`tunnel_scope`），且每次调用均由 Router 注入 `meshcall-tunnel-id` 与 `meshcall-tunnel-principal`。宿主实例重连后，Router 仅在重连连接与原 `hostUser` 一致且仍具备 `"tunnels"` 能力时重新发送 `offer`（`resumed: true`），否则以 `instance_changed` 关闭隧道。
 - **端到端加密（`e2e_key`）**：固定 32 字节 base64url X25519 公钥后，凭据前缀变为 `mtun_e2e.`，且 `offer` 携带 `credential_digest`（凭据 SHA-256）。Router 拒绝该隧道上所有未加密封装的调用（含所有 HTTP 调用，返回 `permission_denied` / `tunnel_e2e_required`），以明文响应自身 `AuthService`/`Registry`，将 `meshcall.router.v1.TunnelHost/handshake` 转发至宿主实例，且从不对加密封装调用去重。重提时若实例因 `e2e_key_mismatch` 拒绝，Router 以 `4401` `key_changed` 关闭隧道。客户端认证（`IK` / `IKpsk2` 配对）握手由 Router 透明中继，Router 无法绕过宿主实例放行未知客户端。
@@ -496,7 +496,7 @@ await issuerMesh.auth.revokeToken(issued.token_id);
 <!-- mc:block id="router.cli-flags-ref" -->
 ## CLI 与标志全量参考
 
-### `meshcall-router` 标志（全部 40 项）
+### `meshcall-router` 标志（全部 42 项）
 
 除 `--version` 外，所有标志均自动对应 `MESHCALL_ROUTER_<FLAG>` 环境变量（全大写并将 `-` 替换为 `_`，例如 `--idle-timeout` → `MESHCALL_ROUTER_IDLE_TIMEOUT`）。命令行标志始终优先于环境变量。
 
@@ -516,6 +516,8 @@ await issuerMesh.auth.revokeToken(issued.token_id);
 | `--max-frame-size` | `MESHCALL_ROUTER_MAX_FRAME_SIZE` | `67108864`（`64 MiB`） | 最大单帧字节数（`1..67108864`）。 |
 | `--outbox-size` | `MESHCALL_ROUTER_OUTBOX_SIZE` | `268435456`（`256 MiB`） | 单对端发送队列字节预算（`>= --max-frame-size`）。 |
 | `--max-calls-per-connection` | `MESHCALL_ROUTER_MAX_CALLS_PER_CONNECTION` | `1000` | 单连接并发调用上限（`0` 表示不限）。 |
+| `--max-routes` | `MESHCALL_ROUTER_MAX_ROUTES` | `65536` | 单节点并发路由调用上限（`>= 1`；超限返回 `resource_exhausted`）。 |
+| `--max-tunnels` | `MESHCALL_ROUTER_MAX_TUNNELS` | `65536` | 活跃隧道与待决要约上限（`>= 1`；超限返回 `resource_exhausted`）。 |
 | `--shutdown-timeout` | `MESHCALL_ROUTER_SHUTDOWN_TIMEOUT` | `10s` | `SIGTERM`/`SIGINT` 优雅排空等待时长（`0` 表示立即结束）。 |
 | `--deadline-grace` | `MESHCALL_ROUTER_DEADLINE_GRACE` | `500ms` | Router 强制截止前在 `timeout_ms` 上叠加的宽限（`>= 0`）。 |
 | `--idle-timeout` | `MESHCALL_ROUTER_IDLE_TIMEOUT` | `45s` | 关闭静默连接的空闲时长阈值（`>= 1s`）。 |
@@ -532,7 +534,7 @@ await issuerMesh.auth.revokeToken(issued.token_id);
 | `--max-connections` | `MESHCALL_ROUTER_MAX_CONNECTIONS` | `10000` | 并发 WebSocket 连接上限（不含 HTTP 调用；超限返回 `503`）。 |
 | `--max-anonymous-connections` | `MESHCALL_ROUTER_MAX_ANONYMOUS_CONNECTIONS` | `1000` | `--max-connections` 内的匿名 WebSocket 上限（超限返回 `503`）。 |
 | `--token-max-ttl` | `MESHCALL_ROUTER_TOKEN_MAX_TTL` | `720h`（30 天） | `issue_token` / `renew_token` 允许的最长 TTL（`>= 1s`）。 |
-| `--max-tokens` | `MESHCALL_ROUTER_MAX_TOKENS` | `4096` | 同时存在的最大临时范围令牌数（`>= 1`）。 |
+| `--max-tokens` | `MESHCALL_ROUTER_MAX_TOKENS` | `65536` | 同时存在的最大临时范围令牌数（`>= 1`）。 |
 
 #### HTTP v1 网关与指标
 

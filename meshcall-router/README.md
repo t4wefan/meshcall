@@ -94,6 +94,8 @@ Every `meshcall-router` flag **except `--version`** can be set via `MESHCALL_ROU
 | `--max-connections` | `MESHCALL_ROUTER_MAX_CONNECTIONS` | `10000` | Max open WebSocket connections; excess upgrades get HTTP `503` + `Retry-After` (HTTP calls not counted) |
 | `--max-anonymous-connections` | `MESHCALL_ROUTER_MAX_ANONYMOUS_CONNECTIONS` | `1000` | Cap on unauthenticated (`anonymous`) WebSocket connections within `--max-connections` |
 | `--max-calls-per-connection` | `MESHCALL_ROUTER_MAX_CALLS_PER_CONNECTION` | `1000` | Max concurrent in-flight calls per connection (`0` = unlimited); excess fails with retryable `resource_exhausted` (`overloaded`) |
+| `--max-routes` | `MESHCALL_ROUTER_MAX_ROUTES` | `65536` | Max concurrent calls routed on this node (`>= 1`); excess fails with retryable `resource_exhausted` (`overloaded`) |
+| `--max-tunnels` | `MESHCALL_ROUTER_MAX_TUNNELS` | `65536` | Max active tunnels plus in-flight offers (`>= 1`); excess fails with retryable `resource_exhausted` (`overloaded`) |
 | `--deadline-grace` | `MESHCALL_ROUTER_DEADLINE_GRACE` | `500ms` | Added to each call's `timeout_ms` before the Router enforces timeout so the service's `deadline_exceeded` arrives first |
 | `--idle-timeout` | `MESHCALL_ROUTER_IDLE_TIMEOUT` | `45s` | Closes connections silent for this long (peers send `ping` every `15s`); also bounds HTTP request body arrival |
 | `--breaker-threshold` | `MESHCALL_ROUTER_BREAKER_THRESHOLD` | `5` | Consecutive instance failures (`internal`, `unavailable`, or Router deadline) that open the circuit breaker |
@@ -115,7 +117,7 @@ The HTTP v1 gateway serves `POST /v1/call/{service}/{method}`, `GET /v1/services
 | `--metrics-listen` | `MESHCALL_ROUTER_METRICS_LISTEN` | `""` | Separate TCP address serving Prometheus `/metrics` (off by default; never on the public port) |
 | `--auth-file` | `MESHCALL_ROUTER_AUTH_FILE` | `""` | Path to JSON account/ACL document; mutually exclusive with inline `MESHCALL_ROUTER_AUTH` |
 | `--token-max-ttl` | `MESHCALL_ROUTER_TOKEN_MAX_TTL` | `720h` (`30d`) | Maximum TTL accepted by `issue_token` and `renew_token` (`>= 1s`; expiry gates new connections only) |
-| `--max-tokens` | `MESHCALL_ROUTER_MAX_TOKENS` | `4096` | Max outstanding temporary tokens (`>= 1`), including expired tokens still holding live connections |
+| `--max-tokens` | `MESHCALL_ROUTER_MAX_TOKENS` | `65536` | Max outstanding temporary tokens (`>= 1`), including expired tokens still holding live connections |
 
 #### Cluster mode (all 16 flags)
 

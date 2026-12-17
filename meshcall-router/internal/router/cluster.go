@@ -66,6 +66,10 @@ const (
 	// clusterDeadlineSlack lets the home node's deadline, which also cancels
 	// the instance, fire before the ingress node's backstop.
 	clusterDeadlineSlack = time.Second
+	// Cluster GC deletes expired tokens and tunnels in bounded concurrent
+	// batches on a dedicated goroutine so lease KeepAlive is never stalled.
+	gcBatchSize         = 1024
+	gcDeleteConcurrency = 16
 )
 
 type cluster struct {
@@ -81,6 +85,7 @@ type cluster struct {
 	wg             sync.WaitGroup
 	lease          atomic.Int64 // 0 while not joined
 	rejoin         chan struct{}
+	gcWake         chan struct{}
 	ops            chan clusterOp
 	storeUp        atomic.Bool
 	storeDownSince atomic.Int64 // UnixNano when store went down; 0 while up
@@ -194,7 +199,7 @@ func startCluster(r *Router, config ClusterConfig) (*cluster, error) {
 	c := &cluster{
 		r: r, config: config, id: config.NodeID, prefix: "/meshcall/" + config.Name + "/",
 		advertise: advertise, listener: listener, ctx: ctx, cancel: cancel,
-		rejoin: make(chan struct{}, 1), ops: make(chan clusterOp, 4096),
+		rejoin: make(chan struct{}, 1), gcWake: make(chan struct{}, 1), ops: make(chan clusterOp, 4096),
 		nodes: make(map[string]*clusterNode), tombstones: make(map[string]time.Time), own: make(map[string]directoryEntry),
 		tunnelPins: make(map[string]map[string]bool), ownTunnelPins: make(map[string]bool),
 	}
@@ -209,7 +214,7 @@ func startCluster(r *Router, config ClusterConfig) (*cluster, error) {
 	}
 	c.server = &http.Server{Handler: http.HandlerFunc(c.serveLink), ReadHeaderTimeout: 5 * time.Second}
 	c.r.config.Auth.setClusterManaged(true)
-	c.wg.Add(4)
+	c.wg.Add(5)
 	go func() {
 		defer c.wg.Done()
 		if err := c.server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) && c.ctx.Err() == nil {
@@ -218,6 +223,7 @@ func startCluster(r *Router, config ClusterConfig) (*cluster, error) {
 	}()
 	go c.writer()
 	go c.leaseLoop()
+	go c.gcLoop()
 	go c.watchLoop()
 	return c, nil
 }
@@ -354,7 +360,7 @@ func (c *cluster) leaseLoop() {
 			} else if err == nil {
 				c.reconcile()
 				c.reconcileTunnelPins()
-				c.gcExpired()
+				c.wakeGC()
 			}
 		}
 		if c.lease.Load() == 0 && c.ctx.Err() == nil {
@@ -474,36 +480,47 @@ func (c *cluster) reconcileTunnelPins() {
 	}
 }
 
-// gcExpired deletes expired temporary tokens and expired tunnels from the
-// cluster store once they have been expired past gcGrace with no active
-// cluster pins. Runs on the deterministic leader node during lease renewals.
-func (c *cluster) gcExpired() {
-	if !c.storeReachable() {
-		return
+func (c *cluster) wakeGC() {
+	select {
+	case c.gcWake <- struct{}{}:
+	default:
 	}
-	const maxDeletesPerTick = 256
+}
+
+func (c *cluster) gcLoop() {
+	defer c.wg.Done()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case <-c.gcWake:
+		}
+		for c.ctx.Err() == nil && c.storeReachable() {
+			if !c.gcExpiredBatch() {
+				break
+			}
+		}
+	}
+}
+
+// gcExpiredBatch deletes up to gcBatchSize expired temporary tokens and
+// expired tunnels from the cluster store once they have been expired past
+// gcGrace with no active cluster pins. Runs on the deterministic leader node
+// in a dedicated goroutine so lease KeepAlive and r.mu are never stalled.
+// Reports whether additional GC-ready tokens remain for an immediate next pass.
+func (c *cluster) gcExpiredBatch() bool {
+	if !c.storeReachable() {
+		return false
+	}
 	gcGrace := c.config.LeaseTTL
 	now := time.Now()
-	var tokenKeys []string
 	var tunnelKeys []string
 
 	c.r.mu.Lock()
 	leader := c.isLeaderLocked()
 	if leader {
-		if c.r.config.Auth != nil {
-			c.r.config.Auth.mu.Lock()
-			for id, u := range c.r.config.Auth.tokens {
-				if len(tokenKeys) >= maxDeletesPerTick {
-					break
-				}
-				if !now.Before(u.expires) && u.connections == 0 && now.Sub(u.expires) >= gcGrace {
-					tokenKeys = append(tokenKeys, c.tokenKey(id))
-				}
-			}
-			c.r.config.Auth.mu.Unlock()
-		}
 		for id, t := range c.r.tunnels {
-			if len(tunnelKeys) >= maxDeletesPerTick {
+			if len(tunnelKeys) >= gcBatchSize {
 				break
 			}
 			if !now.Before(t.expires) && t.connections == 0 && len(c.tunnelPins[id]) == 0 && now.Sub(t.expires) >= gcGrace {
@@ -514,26 +531,120 @@ func (c *cluster) gcExpired() {
 	c.r.mu.Unlock()
 
 	if !leader {
-		return
+		return false
 	}
-	for _, key := range tokenKeys {
+	tokenIDs, moreTokens := c.r.config.Auth.collectClusterGCTokens(now, gcGrace, gcBatchSize)
+	if !c.deleteExpiredTokens(tokenIDs, now) {
+		return false
+	}
+	if !c.deleteExpiredTunnels(tunnelKeys) {
+		return false
+	}
+	return moreTokens
+}
+
+func (c *cluster) deleteExpiredTokens(ids []string, now time.Time) bool {
+	if len(ids) == 0 {
+		return true
+	}
+	workers := min(gcDeleteConcurrency, len(ids))
+	if workers == 1 {
 		ctx, cancel := context.WithTimeout(c.ctx, clusterOpTimeout)
-		err := c.config.Store.DeleteKey(ctx, key)
+		err := c.config.Store.DeleteKey(ctx, c.tokenKey(ids[0]))
 		cancel()
 		c.observe(err)
 		if err != nil {
-			return
+			c.r.config.Auth.requeueClusterGCTokens(ids)
+			return false
 		}
+		c.r.config.Auth.forgetExpiredGC(ids[0], now)
+		return true
 	}
-	for _, key := range tunnelKeys {
+	var nextIdx atomic.Int64
+	var failed atomic.Bool
+	var mu sync.Mutex
+	var failedIDs []string
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				if failed.Load() || c.ctx.Err() != nil {
+					return
+				}
+				i := int(nextIdx.Add(1) - 1)
+				if i >= len(ids) {
+					return
+				}
+				id := ids[i]
+				ctx, cancel := context.WithTimeout(c.ctx, clusterOpTimeout)
+				err := c.config.Store.DeleteKey(ctx, c.tokenKey(id))
+				cancel()
+				c.observe(err)
+				if err != nil {
+					failed.Store(true)
+					mu.Lock()
+					failedIDs = append(failedIDs, id)
+					mu.Unlock()
+					return
+				}
+				c.r.config.Auth.forgetExpiredGC(id, now)
+			}
+		}()
+	}
+	wg.Wait()
+	if failed.Load() || c.ctx.Err() != nil {
+		claimed := int(nextIdx.Load())
+		if claimed < len(ids) {
+			failedIDs = append(failedIDs, ids[claimed:]...)
+		}
+		c.r.config.Auth.requeueClusterGCTokens(failedIDs)
+		return false
+	}
+	return true
+}
+
+func (c *cluster) deleteExpiredTunnels(keys []string) bool {
+	if len(keys) == 0 {
+		return true
+	}
+	workers := min(gcDeleteConcurrency, len(keys))
+	if workers == 1 {
 		ctx, cancel := context.WithTimeout(c.ctx, clusterOpTimeout)
-		err := c.config.Store.DeleteKey(ctx, key)
+		err := c.config.Store.DeleteKey(ctx, keys[0])
 		cancel()
 		c.observe(err)
-		if err != nil {
-			return
-		}
+		return err == nil
 	}
+	var nextIdx atomic.Int64
+	var failed atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				if failed.Load() || c.ctx.Err() != nil {
+					return
+				}
+				i := int(nextIdx.Add(1) - 1)
+				if i >= len(keys) {
+					return
+				}
+				ctx, cancel := context.WithTimeout(c.ctx, clusterOpTimeout)
+				err := c.config.Store.DeleteKey(ctx, keys[i])
+				cancel()
+				c.observe(err)
+				if err != nil {
+					failed.Store(true)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return !failed.Load() && c.ctx.Err() == nil
 }
 
 // unclaimSync removes a local instance's directory entry synchronously before

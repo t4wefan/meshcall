@@ -78,6 +78,10 @@ type Config struct {
 	// expired ones still holding connections included (0: the default).
 	TokenMaxTTL time.Duration
 	MaxTokens   int
+	// MaxTunnels bounds active tunnels plus in-flight offers (0: DefaultMaxTunnels).
+	MaxTunnels int
+	// MaxRoutes bounds concurrent calls routed on this node (0: DefaultMaxRoutes).
+	MaxRoutes int
 	// MetricsListen, when set, serves Prometheus metrics on this TCP address
 	// (never on the public listener: labels name services and methods).
 	MetricsListen string
@@ -102,7 +106,9 @@ const (
 	DefaultOutboxSize   = 256 << 20
 
 	DefaultTokenMaxTTL = 30 * 24 * time.Hour
-	DefaultMaxTokens   = 4096
+	DefaultMaxTokens   = 65536
+	DefaultMaxTunnels  = 65536
+	DefaultMaxRoutes   = 65536
 
 	DefaultMaxCallsPerConnection = 1000
 	DefaultShutdownTimeout       = 10 * time.Second
@@ -414,6 +420,18 @@ func Start(config Config) (*Router, error) {
 	if config.TokenMaxTTL < time.Second || config.MaxTokens < 1 {
 		return nil, errors.New("token-max-ttl must be at least 1s and max-tokens at least 1")
 	}
+	if config.MaxTunnels == 0 {
+		config.MaxTunnels = DefaultMaxTunnels
+	}
+	if config.MaxTunnels < 1 {
+		return nil, errors.New("max-tunnels must be at least 1")
+	}
+	if config.MaxRoutes == 0 {
+		config.MaxRoutes = DefaultMaxRoutes
+	}
+	if config.MaxRoutes < 1 {
+		return nil, errors.New("max-routes must be at least 1")
+	}
 	if config.Auth != nil {
 		config.Auth.setTokenLimits(config.TokenMaxTTL, config.MaxTokens)
 	}
@@ -541,6 +559,10 @@ func Start(config Config) (*Router, error) {
 	}
 	r.wg.Add(1)
 	go r.expireLoop()
+	if config.Auth != nil {
+		r.wg.Add(1)
+		go r.tokenReapLoop()
+	}
 	r.ready = Ready{Kind: "router.ready", Protocol: Protocol, PID: os.Getpid(), UnixPath: config.UnixPath, Pipe: config.Pipe}
 	if tcp, ok := listener.Addr().(*net.TCPAddr); ok {
 		r.ready.Host, r.ready.Port = config.Host, tcp.Port
@@ -1256,7 +1278,7 @@ func (r *Router) forward(p *peer, f frame) {
 			refuse(routerError(f.CallID, "resource_exhausted", "Too many calls in flight on this connection", true, "overloaded", ""))
 			return
 		}
-		if len(r.routes) >= 65536 {
+		if len(r.routes) >= r.config.MaxRoutes {
 			refuse(routerError(f.CallID, "resource_exhausted", "Router call capacity reached", true, "overloaded", ""))
 			return
 		}
