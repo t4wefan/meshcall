@@ -10,6 +10,8 @@ matching `meshcall-go/vX.Y.Z` tag.
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-18
+
 ### Added
 
 - **Stateless Ed25519 JWT authentication and on-demand principal revocation**:
@@ -703,7 +705,8 @@ runtimes, the standalone Go Router, and the unified `meshcall` CLI.
   - `meshcall-conformance` runner in Go with reference fixtures for Python and
     TypeScript.
 
-[Unreleased]: https://github.com/t4wefan/meshcall/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/t4wefan/meshcall/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/t4wefan/meshcall/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/t4wefan/meshcall/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/t4wefan/meshcall/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/t4wefan/meshcall/compare/v0.3.0...v0.4.0
