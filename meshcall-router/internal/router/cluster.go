@@ -537,10 +537,62 @@ func (c *cluster) gcExpiredBatch() bool {
 	if !c.deleteExpiredTokens(tokenIDs, now) {
 		return false
 	}
+	revHashes, moreRevs := c.r.config.Auth.collectExpiredRevocations(now, gcGrace, gcBatchSize)
+	if !c.deleteExpiredRevocations(revHashes, now) {
+		return false
+	}
 	if !c.deleteExpiredTunnels(tunnelKeys) {
 		return false
 	}
-	return moreTokens
+	return moreTokens || moreRevs
+}
+
+func (c *cluster) deleteExpiredRevocations(hashes []string, now time.Time) bool {
+	if len(hashes) == 0 {
+		return true
+	}
+	workers := min(gcDeleteConcurrency, len(hashes))
+	if workers == 1 {
+		ctx, cancel := context.WithTimeout(c.ctx, clusterOpTimeout)
+		err := c.config.Store.DeleteKey(ctx, c.revocationKey(hashes[0]))
+		cancel()
+		c.observe(err)
+		if err != nil {
+			return false
+		}
+		c.r.config.Auth.forgetExpiredRevocation(hashes[0], now)
+		return true
+	}
+	var nextIdx atomic.Int64
+	var failed atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				if failed.Load() || c.ctx.Err() != nil {
+					return
+				}
+				i := int(nextIdx.Add(1) - 1)
+				if i >= len(hashes) {
+					return
+				}
+				h := hashes[i]
+				ctx, cancel := context.WithTimeout(c.ctx, clusterOpTimeout)
+				err := c.config.Store.DeleteKey(ctx, c.revocationKey(h))
+				cancel()
+				c.observe(err)
+				if err != nil {
+					failed.Store(true)
+					return
+				}
+				c.r.config.Auth.forgetExpiredRevocation(h, now)
+			}
+		}()
+	}
+	wg.Wait()
+	return !failed.Load() && c.ctx.Err() == nil
 }
 
 func (c *cluster) deleteExpiredTokens(ids []string, now time.Time) bool {
@@ -810,6 +862,7 @@ func (c *cluster) applySnapshot(kvs []StoreKV) {
 	nodes := make(map[string]bool)
 	instances := make(map[string]bool)
 	tokens := make(map[string]bool)
+	revocations := make(map[string]bool)
 	tunnels := make(map[string]bool)
 	for _, kv := range kvs {
 		if id, ok := strings.CutPrefix(kv.Key, c.prefix+"nodes/"); ok {
@@ -831,6 +884,9 @@ func (c *cluster) applySnapshot(kvs []StoreKV) {
 		} else if id, ok := strings.CutPrefix(kv.Key, c.prefix+"tokens/"); ok {
 			tokens[id] = true
 			c.tokenPut(id, kv.Value)
+		} else if hash, ok := strings.CutPrefix(kv.Key, c.prefix+"revocations/"); ok {
+			revocations[hash] = true
+			c.revocationPut(hash, kv.Value)
 		} else if id, ok := strings.CutPrefix(kv.Key, c.prefix+"tunnels/"); ok {
 			tunnels[id] = true
 			c.tunnelPut(id, kv.Value)
@@ -850,15 +906,24 @@ func (c *cluster) applySnapshot(kvs []StoreKV) {
 	}
 	if r.config.Auth != nil {
 		var removedTokens []string
+		var removedRevs []string
 		r.config.Auth.mu.Lock()
 		for id := range r.config.Auth.tokens {
 			if !tokens[id] {
 				removedTokens = append(removedTokens, id)
 			}
 		}
+		for hash := range r.config.Auth.revocationsByHash {
+			if !revocations[hash] {
+				removedRevs = append(removedRevs, hash)
+			}
+		}
 		r.config.Auth.mu.Unlock()
 		for _, id := range removedTokens {
 			c.tokenDelete(id)
+		}
+		for _, hash := range removedRevs {
+			c.revocationDelete(hash)
 		}
 	}
 	for id := range r.tunnels {
@@ -901,6 +966,12 @@ func (c *cluster) applyEvents(events []StoreEvent) {
 				c.tokenDelete(id)
 			} else {
 				c.tokenPut(id, e.Value)
+			}
+		} else if hash, ok := strings.CutPrefix(e.Key, c.prefix+"revocations/"); ok {
+			if e.Delete {
+				c.revocationDelete(hash)
+			} else {
+				c.revocationPut(hash, e.Value)
 			}
 		} else if id, ok := strings.CutPrefix(e.Key, c.prefix+"tunnels/"); ok {
 			if e.Delete {

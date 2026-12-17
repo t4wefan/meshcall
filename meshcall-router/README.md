@@ -170,7 +170,7 @@ For exhaustive Router operations, Prometheus metric names, cluster HA internals,
 
 Enable authentication with `--auth-file /path/to/router-auth.json`, `MESHCALL_ROUTER_AUTH_FILE`, or inline `MESHCALL_ROUTER_AUTH` (setting both a file and `MESHCALL_ROUTER_AUTH` fails startup). Without an auth config, the Router runs in development mode and `AuthService` cannot issue tokens.
 
-An auth document defines `users`, `api_keys`, or both — **at least one entry across `users` + `api_keys` is required** (an `api_keys`-only document is valid). Unauthenticated connections map to the reserved `anonymous` user (`roles: ["client"]` only, no `password_hash`, no `register`, zero call permissions unless configured), capped by `--max-anonymous-connections`.
+An auth document defines `users`, `api_keys`, `jwt_issuers`, or any combination — **at least one entry across `users` + `api_keys` + `jwt_issuers` is required** (an `api_keys`-only or `jwt_issuers`-only document is valid). Unauthenticated connections map to the reserved `anonymous` user (`roles: ["client"]` only, no `password_hash`, no `register`, zero call permissions unless configured), capped by `--max-anonymous-connections`.
 
 Generate credentials with the Router's helper subcommands:
 
@@ -181,6 +181,9 @@ python3 -c 'import getpass,sys; sys.stdout.write(getpass.getpass("Password: "))'
 
 # Prints the mk_ API key once to stdout and its SHA-256 api_keys entry to stderr
 ./meshcall-router/bin/meshcall-router new-api-key billing-worker
+
+# Prints a 32-byte Ed25519 private key seed (base64url) to stdout and a jwt_issuers entry to stderr
+./meshcall-router/bin/meshcall-router new-jwt-key k1 aa-control
 ```
 
 Send credentials only in the HTTP `Authorization` header (or in the `hello` frame for browser WebSockets), never in URL query strings or CLI arguments. `meshcall-router` itself serves plain WebSocket and HTTP; terminate TLS (`wss://` / `https://`) at a reverse proxy for network deployments and disable proxy response buffering for streaming calls.
@@ -201,7 +204,7 @@ Send credentials only in the HTTP `Authorization` header (or in the `hello` fram
 | Service | Methods | Purpose |
 | --- | --- | --- |
 | `meshcall.router.v1.Registry` | `list`, `describe` | Inspect registered services, live instances, breaker/drain status, and widest retained JSON contract |
-| `meshcall.router.v1.AuthService` | `whoami`, `issue_token`, `renew_token`, `list_tokens`, `revoke_token` | Caller introspection and scoped temporary token lifecycle (`principal` injection) |
+| `meshcall.router.v1.AuthService` | `whoami`, `issue_token`, `renew_token`, `list_tokens`, `revoke_token`, `revoke_principal` | Caller introspection, scoped temporary token lifecycle (`principal` injection), and on-demand JWT principal revocation |
 | `meshcall.router.v1.TunnelService` | `open`, `revoke`, `list` | Open, revoke, and list instance-scoped tunnels (pairs with instance-side `meshcall.router.v1.TunnelHost`) |
 | `meshcall.router.v1.Endpoints` | `list` | Advertise cluster edge URLs (`--cluster-public-url`) for automatic client/server failover |
 

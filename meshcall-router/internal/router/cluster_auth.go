@@ -23,7 +23,8 @@ type tokenEntry struct {
 	Revoked           bool                `json:"revoked,omitempty"`
 }
 
-func (c *cluster) tokenKey(id string) string { return c.prefix + "tokens/" + id }
+func (c *cluster) tokenKey(id string) string        { return c.prefix + "tokens/" + id }
+func (c *cluster) revocationKey(hash string) string { return c.prefix + "revocations/" + hash }
 
 func tokenEntryFromUser(u *User) tokenEntry {
 	return tokenEntry{
@@ -137,4 +138,52 @@ func (r *Router) revokeTokenLocal(tokenID string) {
 			}
 		}
 	}
+}
+
+// applyRevocationLocal records a JWT principal revocation and immediately
+// closes all matching live JWT peers issued at or before notBeforeSec with
+// 4401 token_revoked. Called under r.mu.
+func (r *Router) applyRevocationLocal(issuer, principal string, notBeforeSec int64, expires time.Time) int {
+	if r.config.Auth == nil || principal == "" {
+		return 0
+	}
+	r.config.Auth.upsertRevocation(issuer, principal, notBeforeSec, expires)
+	if !time.Now().Before(expires) {
+		return 0
+	}
+	disconnected := 0
+	for candidate := range r.peers {
+		u := candidate.user
+		if u == nil || u.kind != identityJWT || u.principal != principal {
+			continue
+		}
+		if issuer != "" && u.jwtIssuer != issuer {
+			continue
+		}
+		if u.jwtIssuedAt <= notBeforeSec {
+			candidate.refuse("token_revoked")
+			disconnected++
+		}
+	}
+	return disconnected
+}
+
+// Called under r.mu.
+func (c *cluster) revocationPut(_ string, value []byte) {
+	if c.r.config.Auth == nil {
+		return
+	}
+	var entry revocationEntry
+	if json.Unmarshal(value, &entry) != nil || entry.Principal == "" {
+		return
+	}
+	c.r.applyRevocationLocal(entry.Issuer, entry.Principal, entry.NotBeforeSec, time.UnixMilli(entry.ExpiresMS))
+}
+
+// Called under r.mu.
+func (c *cluster) revocationDelete(hash string) {
+	if c.r.config.Auth == nil {
+		return
+	}
+	c.r.config.Auth.deleteRevocationByHash(hash)
 }

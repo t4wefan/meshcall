@@ -416,13 +416,22 @@ WebSocket 可运行在 TCP（`ws://host:port`、`wss://host:port`）或各平台
 | `renew_token` | `token_id`、`ttl_seconds` | `token_id`、`expires_at_unix_ms` |
 | `revoke_token` | `token_id` | `revoked` |
 | `list_tokens` | `{}` | `tokens[{token_id, issuer, principal?, instance_ids?, expires_at_unix_ms, expired, connections}]` |
+| `revoke_principal` | `principal`、`ttl_seconds?`、`issuer?` | `revoked`、`disconnected`、`expires_at_unix_ms` |
 
 ### 上限、权限范围与 `principal`
 
-- **调用方限制**：仅账号（且 `call` ACL 包含对应方法）可调用上述四个方法；`renew_token`、`revoke_token` 与 `list_tokens` 仅作用于调用方自己签发的令牌。
+- **调用方限制**：仅账号（且 `call` ACL 包含对应方法）可调用上述五个方法；`renew_token`、`revoke_token` 与 `list_tokens` 仅作用于调用方自己签发的令牌。
 - **TTL 与容量**：`ttl_seconds` 取值范围为 `1` 至 `--token-max-ttl`（默认 `720h` / 30 天；SDK 默认 `900s`）。小于 `1` 返回 `invalid_argument`（`ttl_invalid`）；超过上限返回 `invalid_argument`（`ttl_too_long`，并附 `details.max_ttl_seconds`）。`Router` 最多同时持有 `--max-tokens`（默认 `65536`）个活跃令牌（含仍持有连接的过期令牌）；超出返回可重试的 `resource_exhausted`（`overloaded`）。
 - **权限范围（`scopes`）**：`1..128` 个唯一的具体业务服务名（禁止 `*`、`/` 与 `meshcall.router.*`），每项至少授予 `methods`（`*` 或具体方法名）或 `register: true` 之一。`instance_ids` 仅允许用于注册范围，省略时继承签发方的 `instance_ids` 约束。
 - **身份主体（`principal`）**：可选的签发方自定义字符串（`<= 512` UTF-8 字节，超出返回 `invalid_argument`）。会在 `issue_token`、`list_tokens` 与 `whoami` 中返回；`Router` 会在该令牌的每条 WebSocket 与 HTTP `call.open` 上剥离客户端 `meshcall-token-*` 后注入 `meshcall-token-principal`；将一元调用幂等去重隔离在 `p:<principal>` 作用域内；服务端运行时仅在 `Router` 连接上将其暴露为调用上下文（`ctx.token_principal` / `ctx.tokenPrincipal` / `ctx.TokenPrincipal`）。
+
+### 无状态 Ed25519 JWT 与 `revoke_principal`
+
+上游控制面可使用 `Router` 鉴权文件中配置的 `jwt_issuers` 离线签发无状态 **Ed25519（`EdDSA`）JWT**，由 `Router` 本地验签——不占用 `--max-tokens` 槽位，也不写入集群存储：
+
+- **识别与 Header**：`Authorization: Bearer <token>` 中不以 `mk_`、`mt_`、`mtun_` 开头且恰好包含两个 `.` 的三段式紧凑 JWS 走 JWT 验签（要求 `alg: "EdDSA"`、可选 `typ: "JWT"`、必填 `kid`）；其他 `alg` 一律返回 `401`。
+- **Claims 与权限天花板**：`iss` 与 `kid` 须命中已配置的签发方及 Ed25519 公钥；`iat` 与 `exp` 必填（满足 `now < exp`、`exp > iat`、`exp - iat <= min(issuer.max_ttl_seconds, --token-max-ttl)`，`iat` 及可选 `nbf` 允许 `60s` 时钟漂移）；若配置了 `issuer.audience` 则 `aud`（字符串或字符串数组）须包含该值；`sub`（`<= 512` B）映射为 `principal`（注入 `meshcall-token-principal`，幂等去重作用域 `p:<principal>`，`whoami` 返回 `username: "jwt:<issuer>"`）；`scopes` 遵循与 `issue_token` 完全一致的校验规则和签发方权限天花板。
+- **按需吊销（`revoke_principal`）**：账号可调用 `revoke_principal {principal, ttl_seconds?, issuer?}`（`ttl_seconds` 默认取 `max(3600, 已配置 JWT 最大 TTL)` 并受 `--token-max-ttl` 限制；`issuer` 为空表示对该 `principal` 的全部 JWT 签发方生效）。`Router` 记录 `not_before = now` 与 `expires = now + ttl_seconds`（集群模式下同步至 `etcd` 的 `revocations/` 并在过期后自动清理），立即以 `4401` `token_revoked` 断开所有匹配的且 `iat <= not_before` 的在线 JWT 连接，并拒绝后续 `iat <= not_before` 的握手直至条目过期。单纯过期不踢断已建立的 JWT 连接。
 
 ### 生命周期、续期与集群持久化
 

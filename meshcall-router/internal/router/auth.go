@@ -2,6 +2,7 @@ package router
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
@@ -47,6 +48,10 @@ type User struct {
 	expiryPos   int
 	gcPos       int
 	expiredIdle bool // expired with connections == 0 in cluster mode; excluded from active capacity
+	// Stateless JWT fields (set when kind == identityJWT).
+	jwtIssuer   string
+	jwtID       string
+	jwtIssuedAt int64 // iat in integer Unix seconds
 	kind        identityKind
 	// registerInstances restricts a token's registration per service.
 	registerInstances map[string][]string
@@ -60,6 +65,7 @@ type identityKind int
 const (
 	identityAccount identityKind = iota
 	identityToken
+	identityJWT
 	identityAPIKey
 	identityAnonymous
 	identityTunnel
@@ -89,9 +95,10 @@ const (
 // mayIssueTokens: tokens, API keys and anonymous callers cannot delegate.
 func (u *User) mayIssueTokens() bool { return u != nil && u.kind == identityAccount }
 
-// tokenPrincipal returns the issuer-chosen principal of a temporary token, or "".
+// tokenPrincipal returns the issuer-chosen principal of a temporary token or
+// stateless JWT (sub), or "".
 func (u *User) tokenPrincipal() string {
-	if u == nil || u.kind != identityToken {
+	if u == nil || (u.kind != identityToken && u.kind != identityJWT) {
 		return ""
 	}
 	return u.principal
@@ -99,13 +106,14 @@ func (u *User) tokenPrincipal() string {
 
 // Accounts are immutable after startup; temporary tokens are synchronized separately.
 type Auth struct {
-	users     map[string]*User
-	apiKeys   map[string]apiKeyEntry
-	anonymous *User
-	slots     chan struct{}
-	dummy     *User
-	mu        sync.Mutex
-	tokens    map[string]*User // by token id
+	users      map[string]*User
+	apiKeys    map[string]apiKeyEntry
+	jwtIssuers map[string]*jwtIssuerEntry
+	anonymous  *User
+	slots      chan struct{}
+	dummy      *User
+	mu         sync.Mutex
+	tokens     map[string]*User // by token id
 	// tokenDigests finds a token's id from its secret's digest.
 	tokenDigests map[[32]byte]string
 	// expiryHeap orders potentially unexpired tokens by earliest expiry so
@@ -116,8 +124,11 @@ type Auth struct {
 	clusterGCHeap tokenGCHeap
 	// expiredIdle counts tokens in tokens currently marked expiredIdle (excluded
 	// from maxTokens capacity even while cluster GC deletes them from the store).
-	expiredIdle int
-	verified    map[[32]byte]verifiedBasic // successful Basic checks, a cache
+	expiredIdle       int
+	verified          map[[32]byte]verifiedBasic // successful Basic checks, a cache
+	verifiedJWT       map[[32]byte]verifiedJWT   // successful Ed25519 JWT checks, a bounded cache
+	revocations       map[revocationKey]*revocationState
+	revocationsByHash map[string]revocationKey
 	// Token limits, set by the Router (Config.TokenMaxTTL, MaxTokens).
 	tokenMaxTTL    time.Duration
 	maxTokens      int
@@ -247,20 +258,29 @@ func LoadAuth(path string) (*Auth, error) {
 // deployments that pass it inline, e.g. through MESHCALL_ROUTER_AUTH.
 func ParseAuth(data []byte) (*Auth, error) {
 	var config struct {
-		Users   []User   `json:"users"`
-		APIKeys []APIKey `json:"api_keys"`
+		Users      []User      `json:"users"`
+		APIKeys    []APIKey    `json:"api_keys"`
+		JWTIssuers []JWTIssuer `json:"jwt_issuers"`
 	}
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.DisallowUnknownFields()
 	if err := d.Decode(&config); err != nil {
 		return nil, errors.New("invalid auth file")
 	}
-	if d.Decode(new(any)) != io.EOF || len(config.Users)+len(config.APIKeys) == 0 {
-		return nil, errors.New("auth file must contain at least one user or API key")
+	if d.Decode(new(any)) != io.EOF || len(config.Users)+len(config.APIKeys)+len(config.JWTIssuers) == 0 {
+		return nil, errors.New("auth file must contain at least one user, API key, or JWT issuer")
 	}
 	auth := &Auth{
-		users: make(map[string]*User), apiKeys: make(map[string]apiKeyEntry), slots: make(chan struct{}, 8),
-		tokens: make(map[string]*User), tokenDigests: make(map[[32]byte]string), verified: make(map[[32]byte]verifiedBasic),
+		users:             make(map[string]*User),
+		apiKeys:           make(map[string]apiKeyEntry),
+		jwtIssuers:        make(map[string]*jwtIssuerEntry),
+		slots:             make(chan struct{}, 8),
+		tokens:            make(map[string]*User),
+		tokenDigests:      make(map[[32]byte]string),
+		verified:          make(map[[32]byte]verifiedBasic),
+		verifiedJWT:       make(map[[32]byte]verifiedJWT),
+		revocations:       make(map[revocationKey]*revocationState),
+		revocationsByHash: make(map[string]revocationKey),
 		// Without an "anonymous" entry, callers without credentials may connect but call nothing.
 		anonymous: &User{Username: AnonymousUser, Roles: []string{"client"}, kind: identityAnonymous},
 	}
@@ -332,6 +352,60 @@ func ParseAuth(data []byte) (*Auth, error) {
 		entry := apiKeyEntry{user: &User{Username: "api-key:" + k.ID, Roles: k.Roles, Register: k.Register, Call: k.Call, InstanceIDs: k.InstanceIDs, kind: identityAPIKey}}
 		copy(entry.digest[:], digest)
 		auth.apiKeys[k.ID] = entry
+	}
+	for _, ji := range config.JWTIssuers {
+		if ji.Issuer == "" || strings.ContainsAny(ji.Issuer, ":\r\n") {
+			return nil, errors.New("JWT issuer name must be non-empty without ':', CR, or LF")
+		}
+		if _, exists := auth.jwtIssuers[ji.Issuer]; exists {
+			return nil, errors.New("duplicate JWT issuer")
+		}
+		if len(ji.Roles) == 0 {
+			return nil, errors.New("JWT issuer requires roles")
+		}
+		if err := validatePermissions(ji.Roles, ji.Register, ji.Call); err != nil {
+			return nil, err
+		}
+		if err := validateInstanceIDs(ji.InstanceIDs); err != nil {
+			return nil, err
+		}
+		maxTTLSec := defaultJWTMaxTTLSeconds
+		if ji.MaxTTLSeconds != nil {
+			if *ji.MaxTTLSeconds < 1 {
+				return nil, errors.New("JWT issuer max_ttl_seconds must be at least 1")
+			}
+			maxTTLSec = *ji.MaxTTLSeconds
+		}
+		if len(ji.Keys) == 0 {
+			return nil, errors.New("JWT issuer requires at least one key")
+		}
+		keys := make(map[string]ed25519.PublicKey, len(ji.Keys))
+		for _, k := range ji.Keys {
+			if k.KID == "" || strings.ContainsAny(k.KID, "\r\n") {
+				return nil, errors.New("JWT key requires a non-empty kid")
+			}
+			if _, dup := keys[k.KID]; dup {
+				return nil, errors.New("duplicate JWT key id")
+			}
+			pub, err := parseEd25519PublicKey(k.PublicKey)
+			if err != nil {
+				return nil, err
+			}
+			keys[k.KID] = pub
+		}
+		auth.jwtIssuers[ji.Issuer] = &jwtIssuerEntry{
+			issuer:   ji.Issuer,
+			audience: ji.Audience,
+			maxTTL:   time.Duration(maxTTLSec) * time.Second,
+			ceiling: &User{
+				Username:    "jwt:" + ji.Issuer,
+				Roles:       slices.Clone(ji.Roles),
+				Register:    slices.Clone(ji.Register),
+				Call:        slices.Clone(ji.Call),
+				InstanceIDs: slices.Clone(ji.InstanceIDs),
+			},
+			keys: keys,
+		}
 	}
 	return auth, nil
 }
@@ -430,6 +504,9 @@ func (a *Auth) checkHeader(header string) (*User, *authFailure) {
 		return nil, &authFailure{status: http.StatusUnauthorized, message: "authentication failed"}
 	}
 	if scheme, token, ok := strings.Cut(header, " "); ok && strings.EqualFold(scheme, "Bearer") {
+		if isJWTString(token) {
+			return a.checkJWT(token)
+		}
 		a.mu.Lock()
 		user := a.tokens[a.tokenDigests[sha256.Sum256([]byte(token))]]
 		valid := user != nil && time.Now().Before(user.expires)
@@ -490,9 +567,22 @@ func authenticate(w http.ResponseWriter, user *User, failure *authFailure) (*Use
 }
 
 // admits: a new connection or HTTP request may use this identity. An
-// expired token admits nothing new.
+// expired token or revoked JWT admits nothing new.
 func (a *Auth) admits(user *User) bool {
-	if a == nil || user == nil || user.tokenID == "" {
+	if a == nil || user == nil {
+		return true
+	}
+	if user.kind == identityJWT {
+		now := time.Now()
+		if !now.Before(user.expires) {
+			return false
+		}
+		a.mu.Lock()
+		revoked := a.isJWTRevokedLocked(user.jwtIssuer, user.principal, user.jwtIssuedAt, now)
+		a.mu.Unlock()
+		return !revoked
+	}
+	if user.tokenID == "" {
 		return true
 	}
 	a.mu.Lock()
@@ -519,7 +609,16 @@ func (a *Auth) admitConnection(user *User) bool {
 // live: a connection already admitted may go on. Only revocation ends it;
 // expiry does not (docs/protocol.md → Temporary tokens).
 func (a *Auth) live(user *User) bool {
-	if a == nil || user == nil || user.tokenID == "" {
+	if a == nil || user == nil {
+		return true
+	}
+	if user.kind == identityJWT {
+		a.mu.Lock()
+		revoked := a.isJWTRevokedLocked(user.jwtIssuer, user.principal, user.jwtIssuedAt, time.Now())
+		a.mu.Unlock()
+		return !revoked
+	}
+	if user.tokenID == "" {
 		return true
 	}
 	a.mu.Lock()

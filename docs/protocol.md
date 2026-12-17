@@ -416,13 +416,22 @@ A client with its own static X25519 key pair authenticates itself to the instanc
 | `renew_token` | `token_id`, `ttl_seconds` | `token_id`, `expires_at_unix_ms` |
 | `revoke_token` | `token_id` | `revoked` |
 | `list_tokens` | `{}` | `tokens[{token_id, issuer, principal?, instance_ids?, expires_at_unix_ms, expired, connections}]` |
+| `revoke_principal` | `principal`, `ttl_seconds?`, `issuer?` | `revoked`, `disconnected`, `expires_at_unix_ms` |
 
 ### Limits, scopes, and `principal`
 
-- **Caller restriction**: Only accounts (with the method in their `call` ACL) may call these four methods; `renew_token`, `revoke_token`, and `list_tokens` operate strictly on the caller's own tokens.
+- **Caller restriction**: Only accounts (with the method in their `call` ACL) may call these five methods; `renew_token`, `revoke_token`, and `list_tokens` operate strictly on the caller's own tokens.
 - **TTL and capacity**: `ttl_seconds` must be `1` up to `--token-max-ttl` (default `720h` / 30 days; SDK default `900s`). Below `1` fails with `invalid_argument` (`ttl_invalid`); above maximum fails with `invalid_argument` (`ttl_too_long`, including `details.max_ttl_seconds`). At most `--max-tokens` (default `65536`) active tokens (including expired tokens still holding connections) may exist; beyond fails with retryable `resource_exhausted` (`overloaded`).
 - **Scopes**: `1..128` unique concrete business service names (no `*`, `/`, or `meshcall.router.*`), each granting `methods` (`*` or concrete method names) and/or `register: true`. `instance_ids` is allowed on registration scopes only and inherits the issuer's `instance_ids` when omitted.
 - **Principal**: Optional issuer-chosen string (`<= 512` UTF-8 bytes; longer fails with `invalid_argument`). Reported by `issue_token`, `list_tokens`, and `whoami`; injected by the Router as `meshcall-token-principal` on every WebSocket and HTTP `call.open` after stripping client `meshcall-token-*`; scopes unary idempotency deduplication (`p:<principal>`); exposed on server context (`ctx.token_principal` / `ctx.tokenPrincipal` / `ctx.TokenPrincipal`) on Router connections only.
+
+### Stateless Ed25519 JWTs and `revoke_principal`
+
+Upstream control planes may issue offline, stateless **Ed25519 (`EdDSA`) JWTs** verified locally against `jwt_issuers` configured in the Router auth file — consuming zero `--max-tokens` slots and zero cluster store writes:
+
+- **Detection & header**: Any `Authorization: Bearer <token>` not prefixed with `mk_`, `mt_`, or `mtun_` containing exactly two `.` separators is verified as a compact JWS (`alg: "EdDSA"`, optional `typ: "JWT"`, required `kid`). Any other `alg` is rejected with `401`.
+- **Claims & ceilings**: `iss` and `kid` must match a configured issuer and Ed25519 public key; `iat` and `exp` are required (`now < exp`, `exp > iat`, `exp - iat <= min(issuer.max_ttl_seconds, --token-max-ttl)`, `60s` clock-skew tolerance on `iat` and optional `nbf`); `aud` (string or string array) must contain `issuer.audience` when configured; `sub` (`<= 512` B) maps to `principal` (`meshcall-token-principal`, dedup scope `p:<principal>`, `whoami` reports `username: "jwt:<issuer>"`); `scopes` follow the exact same rules and issuer permission ceiling as `issue_token`.
+- **On-demand revocation (`revoke_principal`)**: Accounts may call `revoke_principal {principal, ttl_seconds?, issuer?}` (`ttl_seconds` defaults to `max(3600, max configured JWT TTL)` clamped to `--token-max-ttl`; empty `issuer` matches all JWT issuers). The Router records `not_before = now` and `expires = now + ttl_seconds` (replicated to `etcd` under `revocations/` in cluster mode and cleaned up after expiry), immediately closes matching live JWT connections issued at `iat <= not_before` with `4401` `token_revoked`, and rejects subsequent handshakes with `iat <= not_before` until the entry expires. Expiry alone never closes established JWT connections.
 
 ### Lifetime, renewal, and cluster persistence
 

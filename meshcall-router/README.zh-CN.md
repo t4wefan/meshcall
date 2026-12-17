@@ -170,7 +170,7 @@ HTTP v1 网关暴露 `POST /v1/call/{service}/{method}`、`GET /v1/services`、`
 
 通过 `--auth-file /path/to/router-auth.json`、`MESHCALL_ROUTER_AUTH_FILE` 或内联 `MESHCALL_ROUTER_AUTH` 启用鉴权（同时设置文件与 `MESHCALL_ROUTER_AUTH` 会导致启动失败）。未提供鉴权配置时，Router 运行在开发模式，`AuthService` 无法签发令牌。
 
-鉴权文档可配置 `users`、`api_keys` 或两者兼有——**要求 `users` + `api_keys` 合计至少有 1 条记录**（仅配置 `api_keys` 合法）。未携带凭据的连接对应保留用户 `anonymous`（仅允许 `roles: ["client"]`，不可设置 `password_hash` 或 `register`，默认无任何调用权限），受 `--max-anonymous-connections` 限制。
+鉴权文档可配置 `users`、`api_keys`、`jwt_issuers` 或任意组合——**要求 `users` + `api_keys` + `jwt_issuers` 合计至少有 1 条记录**（仅配置 `api_keys` 或仅配置 `jwt_issuers` 均合法）。未携带凭据的连接对应保留用户 `anonymous`（仅允许 `roles: ["client"]`，不可设置 `password_hash` 或 `register`，默认无任何调用权限），受 `--max-anonymous-connections` 限制。
 
 使用内置辅助子命令生成凭据：
 
@@ -181,6 +181,9 @@ python3 -c 'import getpass,sys; sys.stdout.write(getpass.getpass("Password: "))'
 
 # 向 stdout 打印一次 mk_ API Key，向 stderr 打印对应的 SHA-256 api_keys 配置条目
 ./meshcall-router/bin/meshcall-router new-api-key billing-worker
+
+# 向 stdout 打印 32 字节 Ed25519 私钥种子（base64url），向 stderr 打印对应的 jwt_issuers 配置条目
+./meshcall-router/bin/meshcall-router new-jwt-key k1 aa-control
 ```
 
 凭据必须通过 HTTP `Authorization` 请求头（或浏览器 WebSocket 的 `hello` 帧）传输，严禁出现在 URL 查询字符串或命令行参数中。`meshcall-router` 自身仅提供明文 WebSocket 与 HTTP；公网或跨机部署请前置 TLS 反向代理提供 `wss://` / `https://`，并为流式调用关闭代理响应缓冲。
@@ -201,7 +204,7 @@ python3 -c 'import getpass,sys; sys.stdout.write(getpass.getpass("Password: "))'
 | 服务名 | 方法 | 用途 |
 | --- | --- | --- |
 | `meshcall.router.v1.Registry` | `list`、`describe` | 查询已注册服务、在线实例、熔断/排空状态及保留的最宽 JSON 契约 |
-| `meshcall.router.v1.AuthService` | `whoami`、`issue_token`、`renew_token`、`list_tokens`、`revoke_token` | 调用方身份自检与临时范围令牌生命周期管理（含 `principal` 注入） |
+| `meshcall.router.v1.AuthService` | `whoami`、`issue_token`、`renew_token`、`list_tokens`、`revoke_token`、`revoke_principal` | 调用方身份自检、临时范围令牌生命周期管理（含 `principal` 注入）与按需 JWT 主体吊销 |
 | `meshcall.router.v1.TunnelService` | `open`、`revoke`、`list` | 开启、撤销与列出实例级隧道（配合实例侧 `meshcall.router.v1.TunnelHost`） |
 | `meshcall.router.v1.Endpoints` | `list` | 通告集群边缘节点地址（`--cluster-public-url`），驱动客户端与服务端自动故障转移 |
 

@@ -164,7 +164,7 @@ func (r *Router) checkTunnel(header string) (*User, *authFailure) {
 
 func isTemporaryTokenHeader(header string) bool {
 	scheme, token, ok := strings.Cut(header, " ")
-	return ok && strings.EqualFold(scheme, "Bearer") && !strings.HasPrefix(token, apiKeyPrefix) && !strings.HasPrefix(token, tunnelPrefix)
+	return ok && strings.EqualFold(scheme, "Bearer") && strings.HasPrefix(token, tokenPrefix)
 }
 
 // authenticateRequest is Auth.check that also accepts tunnel credentials,

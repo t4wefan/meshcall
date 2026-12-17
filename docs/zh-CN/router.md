@@ -220,6 +220,7 @@ Router 在内存中维护四张核心表：
 | `/meshcall/<cluster>/nodes/<nodeID>` | **绑定租约**（`--cluster-lease-ttl`，默认 `10s`，每 `LeaseTTL/3` 续期） | 节点成员记录：`address`、`public_urls`、`started`。若 `NodeID` 已被存活节点占用，启动直接失败。 |
 | `/meshcall/<cluster>/instances/<instanceID>` | **绑定租约**（同一节点租约） | 实例目录：`node`、`owner`、`peer_id`、`services`（含契约）、`max_inflight`、`capabilities`、`draining`。单实例 JSON 序列化硬上限 `1 MiB`（低于 etcd 默认 `1.5 MiB` 请求限制）。 |
 | `/meshcall/<cluster>/tokens/<tokenID>` | **无租约（持久化）** | 共享临时范围令牌（SHA-256 摘要、签发方、身份主体、ACL、过期时间、`revoked`）。单个边缘节点重启不丢失。 |
+| `/meshcall/<cluster>/revocations/<sha256>` | **无租约（持久化）** | 按需 JWT 主体吊销条目（`issuer`、`principal`、`not_before_unix_s`、`expires_at_unix_ms`），全集群边缘同步并在过期满 `LeaseTTL` 后由 Leader GC 清理。 |
 | `/meshcall/<cluster>/tunnels/<tunnelID>` | **无租约（持久化）** | 共享隧道（摘要、所有者、目标 `instance_id`、身份主体、scopes、过期时间、`max_connections`、`e2e_key`、`host_user`、`host_node`、`host_peer_id`、`online`、`closed_reason`）。跨边缘重启与宿主切换不丢失。 |
 | `/meshcall/<cluster>/pins/tunnels/<tunnelID>/<nodeID>` | **绑定租约**（同一节点租约） | 隧道固定标记：节点在隧道临近过期（`<= 2 * LeaseTTL`）或已过期但仍有活跃连接时写入，保护该隧道不被 Leader GC 删除。 |
 
@@ -272,7 +273,7 @@ Router 在内存中维护四张核心表：
 
 ### JSON Schema 与校验规则
 
-JSON 解码启用 `DisallowUnknownFields` 并拒绝尾随多余内容。**只要满足 `len(users) + len(api_keys) > 0` 即为合法配置**——仅包含 `api_keys`（不含 `users`）的文件完全合法（Router 会自动生成内部占位哈希以保持 Basic 拒绝的恒定耗时）。
+JSON 解码启用 `DisallowUnknownFields` 并拒绝尾随多余内容。**只要满足 `len(users) + len(api_keys) + len(jwt_issuers) > 0` 即为合法配置**——仅包含 `api_keys` 或仅包含 `jwt_issuers`（不含 `users`）的文件完全合法（Router 会自动生成内部占位哈希以保持 Basic 拒绝的恒定耗时）。
 
 ```json
 {
@@ -308,6 +309,22 @@ JSON 解码启用 `DisallowUnknownFields` 并拒绝尾随多余内容。**只要
       "roles": ["client"],
       "call": ["build.v1.Jobs/*"]
     }
+  ],
+  "jwt_issuers": [
+    {
+      "issuer": "aa-control",
+      "audience": "meshcall",
+      "max_ttl_seconds": 3600,
+      "roles": ["client", "server"],
+      "register": ["*"],
+      "call": ["*"],
+      "keys": [
+        {
+          "kid": "k1",
+          "public_key": "<32-byte-ed25519-pubkey-base64url-or-pem>"
+        }
+      ]
+    }
   ]
 }
 ```
@@ -318,15 +335,20 @@ JSON 解码启用 `DisallowUnknownFields` 并拒绝尾随多余内容。**只要
 | `users[].password_hash` | 由 `meshcall-router hash-password` 生成：`pbkdf2-sha256$600000$<32-hex-salt>$<64-hex-key>`（PBKDF2-HMAC-SHA256、`600,000` 次迭代、16 字节随机盐；密码长度 `1..1024` UTF-8 字节）。 |
 | `api_keys[].id` | 非空且唯一，不能包含 `_`、`:`、空格、`\r` 或 `\n`。身份名称记为 `api-key:<id>`。 |
 | `api_keys[].key_hash` | 由 `meshcall-router new-api-key ID` 生成的 `mk_<id>_<64-hex>` 密钥的 64 位十六进制 SHA-256 摘要。单次恒定时间哈希比对；不可签发临时范围令牌（若 `call` 允许则可开启隧道）。 |
+| `jwt_issuers[].issuer` | 非空且唯一，不能包含 `:`、`\r` 或 `\n`。验签通过的 JWT 身份记为 `jwt:<issuer>`，`sub` 映射为 `principal`（`<= 512` B）。 |
+| `jwt_issuers[].audience` | 可选；非空时要求 JWT `aud`（字符串或字符串数组）包含该值。 |
+| `jwt_issuers[].max_ttl_seconds` | 可选（`>= 1`，默认 `3600`）；JWT 须满足 `exp - iat <= min(max_ttl_seconds, --token-max-ttl)`。 |
+| `jwt_issuers[].keys[]` | 至少包含 1 把 Ed25519 公钥 `{kid, public_key}`（同签发方内 `kid` 唯一；`public_key` 支持 32 字节原始 base64url、标准 base64 或 PKIX PEM `PUBLIC KEY`）。仅允许 `alg: "EdDSA"`；无状态 JWT 不占用 `--max-tokens` 槽位，内置 4096 条 / `30s` 验签缓存并实时复核过期与吊销状态。 |
 | `roles` | 非空数组，元素仅允许 `"client"`、`"server"` 或两者。 |
 | `register` | 精确服务名或 `"*"`（不允许局部通配符或 `/`）。省略不授予任何权限，与 `call` 完全独立。 |
 | `call` | `"service/method"`、`"service/*"` 或 `"*"`。省略不授予任何权限，与 `register` 完全独立。 |
-| `instance_ids` | `users` 与 `api_keys` 均可选。一旦填写**必须非空**，元素为精确非空 ID（不含 `*`、`\r`、`\n`）；省略则不限制。以未授权 ID 注册将以 `1008` 关闭。请务必为隧道目标实例绑定此项，防止离线冒充。 |
+| `instance_ids` | `users`、`api_keys` 与 `jwt_issuers` 均可选。一旦填写**必须非空**，元素为精确非空 ID（不含 `*`、`\r`、`\n`）；省略则不限制。以未授权 ID 注册将以 `1008` 关闭。请务必为隧道目标实例绑定此项，防止离线冒充。 |
 | 保留用户 `anonymous` | `users` 中的可选条目（`username: "anonymous"`）：必须省略 `password_hash`、省略 `register`、`roles` 只能是 `["client"]`，且不可签发令牌或隧道（违反任意项均启动失败）。未配置该条目时，匿名调用方可建立连接但一切调用均返回 `permission_denied`。 |
 
 使用内置子命令生成凭据：
 - `meshcall-router hash-password`：从标准输入读取密码（去除末尾 `\r\n`，最长 `1024` UTF-8 字节），向 stdout 打印 `password_hash`。
 - `meshcall-router new-api-key ID`：向 stdout 一次性打印 `mk_<id>_<64-hex>`，向 stderr 打印可直接粘贴进 `api_keys` 的 JSON 条目。
+- `meshcall-router new-jwt-key [KID [ISSUER]]`：向 stdout 打印 32 字节 Ed25519 私钥种子（base64url），向 stderr 打印对应公钥与 `jwt_issuers` 示例 JSON。
 
 ### 认证通道、PBKDF2 限流与错误码
 
@@ -414,6 +436,7 @@ meshcall call demo.v1.Counter.add '{"a": 1, "b": 2}' --http
 | `renew_token` | `token_id`、`ttl_seconds` | 具备对应 `call` ACL 的账号；仅限本人签发的未过期令牌。不换密钥不断连即后移过期时间；未知/已吊销/已过期返回 `invalid_argument`（`token_expired`）。 |
 | `revoke_token` | `token_id` | 具备对应 `call` ACL 的账号；仅限本人令牌。返回 `{revoked}`，立即以 `4401` `token_revoked` 关闭该令牌上的所有连接（包括已过期但仍持有连接的令牌）。 |
 | `list_tokens` | `{}` | 具备对应 `call` ACL 的账号；列出本人所有活跃令牌（含已过期但仍有连接的令牌），从不返回密钥。 |
+| `revoke_principal` | `principal`、`ttl_seconds?`、`issuer?` | 具备对应 `call` ACL 的账号。记录轻量 JWT 吊销条目（`not_before = now`、`expires = now + ttl_seconds`，默认取 `max(3600, 已配置最大 JWT TTL)` 并受 `--token-max-ttl` 限制；`issuer` 为空匹配全部签发方），立即以 `4401` `token_revoked` 断开匹配的在线 JWT 连接（`iat <= not_before`），返回 `{revoked, disconnected, expires_at_unix_ms}`。集群模式下经 etcd 全节点同步。 |
 
 - **Scope 与权限边界**：`1..128` 个唯一且具体的业务服务名（拒绝通配符与 `meshcall.router.*`）。每项支持 `methods`（`["*"]` 或方法名）、可选 `register: true`（Python 为 `RouterScope(register_service=True)`）及可选 `instance_ids`（仅用于注册 scope；继承或收窄签发方的 `instance_ids`）。超出签发账号自身权限的请求返回 `permission_denied`。
 - **身份主体与上限**：可选 `principal`（`<= 512` UTF-8 字节）会由 Router 自动以 `meshcall-token-principal` 注入每次 WebSocket 与 HTTP 调用。`ttl_seconds` 取值 `1` 至 `--token-max-ttl`（默认 `720h` / 30 天；SDK 默认 `900s`；超长返回 `invalid_argument`、`ttl_too_long` 及 `details.max_ttl_seconds`）。全节点/全集群最多同时存在 `--max-tokens` 个令牌（默认 `65536`，含已过期但仍持有连接的令牌；超限返回可重试的 `resource_exhausted` / `overloaded`）。

@@ -10,6 +10,28 @@ matching `meshcall-go/vX.Y.Z` tag.
 
 ## [Unreleased]
 
+### Added
+
+- **Stateless Ed25519 JWT authentication and on-demand principal revocation**:
+  - Added optional `jwt_issuers` configuration to the Router auth document
+    (`--auth-file` / `MESHCALL_ROUTER_AUTH`), supporting `EdDSA` (Ed25519)
+    offline-signed compact JWTs with multiple `kid` keys (raw base64url,
+    standard base64, or PKIX PEM `PUBLIC KEY`), optional `audience`,
+    per-issuer `max_ttl_seconds` (default `3600`), and full `roles` / `call` /
+    `register` / `instance_ids` permission ceilings without consuming
+    `--max-tokens` slots or writing to etcd.
+  - Verified JWTs map `sub` to `meshcall-token-principal` (`username:
+    "jwt:<issuer>"` in `whoami`), use a bounded verification cache (`4096`
+    entries / `30s`) with live expiry and revocation checks, and preserve
+    established WebSocket connections past expiry.
+  - Added `meshcall.router.v1.AuthService/revoke_principal` (`{principal,
+    ttl_seconds?, issuer?}`) for accounts to record lightweight revocations
+    (replicated via etcd `revocations/` and Leader-GC'd in cluster mode),
+    immediately closing matching live JWT peers with `4401 token_revoked` and
+    blocking handshakes with `iat <= not_before`.
+  - Added `meshcall-router new-jwt-key [KID [ISSUER]]` helper subcommand to
+    generate Ed25519 key pairs and `jwt_issuers` config snippets.
+
 ### Changed
 
 - **High-scale Router token capacity, O(1) issuance, and configurable limits**:

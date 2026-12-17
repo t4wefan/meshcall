@@ -45,6 +45,41 @@ func run() error {
 		fmt.Fprintln(os.Stderr, string(entry))
 		return nil
 	}
+	if len(os.Args) > 1 && os.Args[1] == "new-jwt-key" {
+		if len(os.Args) > 4 {
+			return fmt.Errorf("usage: meshcall-router new-jwt-key [KID [ISSUER]]")
+		}
+		kid := "k1"
+		if len(os.Args) >= 3 && os.Args[2] != "" {
+			kid = os.Args[2]
+		}
+		issuer := "app"
+		if len(os.Args) >= 4 && os.Args[3] != "" {
+			issuer = os.Args[3]
+		}
+		privSeed, pubKey, err := router.NewJWTKey()
+		if err != nil {
+			return err
+		}
+		entry, _ := json.MarshalIndent(map[string]any{
+			"issuer":          issuer,
+			"audience":        "meshcall",
+			"max_ttl_seconds": 3600,
+			"roles":           []string{"client", "server"},
+			"register":        []string{"*"},
+			"call":            []string{"*"},
+			"keys": []map[string]string{{
+				"kid":        kid,
+				"public_key": pubKey,
+			}},
+		}, "", "  ")
+		fmt.Fprintln(os.Stderr, "Ed25519 private key seed (32 bytes, base64url; give it to the JWT issuer; it is not stored anywhere):")
+		fmt.Println(privSeed)
+		fmt.Fprintln(os.Stderr, "Ed25519 public key (32 bytes, base64url):", pubKey)
+		fmt.Fprintln(os.Stderr, "Add to \"jwt_issuers\" in the auth file:")
+		fmt.Fprintln(os.Stderr, string(entry))
+		return nil
+	}
 	if len(os.Args) > 1 && os.Args[1] == "hash-password" {
 		password, err := io.ReadAll(io.LimitReader(os.Stdin, 1027))
 		if err != nil {

@@ -134,68 +134,13 @@ func (a *Auth) buildIssue(issuer *User, request IssueTokenRequest) (*User, Issue
 	if err := a.checkTTL(request.TTLSeconds); err != nil {
 		return nil, result, err
 	}
-	if len(request.Scopes) == 0 || len(request.Scopes) > 128 {
-		return nil, result, errors.New("scopes must contain 1..128 services")
-	}
 	if len(request.Principal) > maxPrincipal {
 		return nil, result, errors.New("principal must be at most 512 bytes")
 	}
 	user := &User{Username: issuer.Username, principal: request.Principal}
-	seen := make(map[string]bool)
-	// The result reports the effective scopes: inherited instance_ids included.
-	effective := slices.Clone(request.Scopes)
-	for i, scope := range request.Scopes {
-		// Require concrete services. A token cannot grant a namespace wildcard
-		// that might later include new services or the router's management API.
-		if scope.Service == "" || strings.ContainsAny(scope.Service, "*/") || strings.HasPrefix(scope.Service, reservedPrefix) || seen[scope.Service] {
-			return nil, result, errors.New("scopes require unique, concrete business service names")
-		}
-		seen[scope.Service] = true
-		if len(scope.Methods) == 0 && !scope.Register {
-			return nil, result, errors.New("scope grants no permissions")
-		}
-		for _, method := range scope.Methods {
-			if method == "" || strings.Contains(method, "/") || (strings.Contains(method, "*") && method != "*") {
-				return nil, result, errors.New("invalid method scope")
-			}
-			if !issuer.allowsRole("client") || !issuer.allowsCall(scope.Service, method) {
-				return nil, result, &scopeError{"requested call scope exceeds issuer permissions"}
-			}
-			user.Call = append(user.Call, scope.Service+"/"+method)
-		}
-		if scope.Register {
-			if !issuer.allowsRole("server") || !issuer.allowsRegistration(scope.Service) {
-				return nil, result, &scopeError{"requested registration scope exceeds issuer permissions"}
-			}
-			user.Register = append(user.Register, scope.Service)
-			ids := scope.InstanceIDs
-			if err := validateInstanceIDs(ids); err != nil {
-				return nil, result, err
-			}
-			if ids == nil {
-				ids = issuer.InstanceIDs
-				effective[i].InstanceIDs = slices.Clone(ids)
-			}
-			for _, id := range ids {
-				if !issuer.allowsInstance(scope.Service, id) {
-					return nil, result, &scopeError{"requested instance_ids exceed issuer permissions"}
-				}
-			}
-			if ids != nil {
-				if user.registerInstances == nil {
-					user.registerInstances = map[string][]string{}
-				}
-				user.registerInstances[scope.Service] = slices.Clone(ids)
-			}
-		} else if scope.InstanceIDs != nil {
-			return nil, result, errors.New("instance_ids applies to registration scopes only")
-		}
-	}
-	if len(user.Call) > 0 {
-		user.Roles = append(user.Roles, "client")
-	}
-	if len(user.Register) > 0 {
-		user.Roles = append(user.Roles, "server")
+	effective, err := applyDelegatedScopes(issuer, request.Scopes, user)
+	if err != nil {
+		return nil, result, err
 	}
 	secret := make([]byte, 32)
 	if _, err := rand.Read(secret); err != nil {
@@ -209,6 +154,72 @@ func (a *Auth) buildIssue(issuer *User, request IssueTokenRequest) (*User, Issue
 	user.kind = identityToken
 	user.expires = time.Now().Add(time.Duration(request.TTLSeconds) * time.Second)
 	return user, IssueTokenResult{Token: token, TokenID: user.tokenID, ExpiresUnixMS: user.expires.UnixMilli(), Scopes: effective, Principal: user.principal}, nil
+}
+
+// applyDelegatedScopes validates delegated scopes (used by both issue_token and
+// stateless Ed25519 JWTs) against issuer's permission ceiling and populates
+// target's Call, Register, registerInstances, and Roles.
+func applyDelegatedScopes(issuer *User, scopes []Scope, target *User) ([]Scope, error) {
+	if len(scopes) == 0 || len(scopes) > 128 {
+		return nil, errors.New("scopes must contain 1..128 services")
+	}
+	seen := make(map[string]bool, len(scopes))
+	// The result reports the effective scopes: inherited instance_ids included.
+	effective := slices.Clone(scopes)
+	for i, scope := range scopes {
+		// Require concrete services. A token cannot grant a namespace wildcard
+		// that might later include new services or the router's management API.
+		if scope.Service == "" || strings.ContainsAny(scope.Service, "*/") || strings.HasPrefix(scope.Service, reservedPrefix) || seen[scope.Service] {
+			return nil, errors.New("scopes require unique, concrete business service names")
+		}
+		seen[scope.Service] = true
+		if len(scope.Methods) == 0 && !scope.Register {
+			return nil, errors.New("scope grants no permissions")
+		}
+		for _, method := range scope.Methods {
+			if method == "" || strings.Contains(method, "/") || (strings.Contains(method, "*") && method != "*") {
+				return nil, errors.New("invalid method scope")
+			}
+			if !issuer.allowsRole("client") || !issuer.allowsCall(scope.Service, method) {
+				return nil, &scopeError{"requested call scope exceeds issuer permissions"}
+			}
+			target.Call = append(target.Call, scope.Service+"/"+method)
+		}
+		if scope.Register {
+			if !issuer.allowsRole("server") || !issuer.allowsRegistration(scope.Service) {
+				return nil, &scopeError{"requested registration scope exceeds issuer permissions"}
+			}
+			target.Register = append(target.Register, scope.Service)
+			ids := scope.InstanceIDs
+			if err := validateInstanceIDs(ids); err != nil {
+				return nil, err
+			}
+			if ids == nil {
+				ids = issuer.InstanceIDs
+				effective[i].InstanceIDs = slices.Clone(ids)
+			}
+			for _, id := range ids {
+				if !issuer.allowsInstance(scope.Service, id) {
+					return nil, &scopeError{"requested instance_ids exceed issuer permissions"}
+				}
+			}
+			if ids != nil {
+				if target.registerInstances == nil {
+					target.registerInstances = map[string][]string{}
+				}
+				target.registerInstances[scope.Service] = slices.Clone(ids)
+			}
+		} else if scope.InstanceIDs != nil {
+			return nil, errors.New("instance_ids applies to registration scopes only")
+		}
+	}
+	if len(target.Call) > 0 {
+		target.Roles = append(target.Roles, "client")
+	}
+	if len(target.Register) > 0 {
+		target.Roles = append(target.Roles, "server")
+	}
+	return effective, nil
 }
 
 func (a *Auth) markExpiredIdleLocked(u *User) {
@@ -338,6 +349,7 @@ func (r *Router) tokenReapLoop() {
 		case now := <-ticker.C:
 			for r.ctx.Err() == nil && r.config.Auth.reapExpired(now, tokenReapBatch) {
 			}
+			r.config.Auth.reapExpiredRevocations(now)
 		}
 	}
 }
@@ -792,6 +804,60 @@ func (r *Router) management(p *peer, f frame) {
 		result = struct {
 			Revoked bool `json:"revoked"`
 		}{revoked}
+	case "revoke_principal":
+		if !p.user.mayIssueTokens() {
+			fail("permission_denied", "Only accounts may revoke principals")
+			return
+		}
+		var request struct {
+			Principal  string `json:"principal"`
+			TTLSeconds *int   `json:"ttl_seconds,omitempty"`
+			Issuer     string `json:"issuer,omitempty"`
+		}
+		if !readRequest(f.Payload, &request) || request.Principal == "" {
+			fail("invalid_argument", "principal is required")
+			return
+		}
+		entry, err := r.config.Auth.prepareRevocation(request.Issuer, request.Principal, request.TTLSeconds)
+		if err != nil {
+			p.send(tokenRefusal(f.CallID, err))
+			return
+		}
+		expires := time.UnixMilli(entry.ExpiresMS)
+		if r.cluster != nil {
+			if !r.cluster.storeReachable() {
+				p.send(routerError(f.CallID, "unavailable", "Cluster store is unavailable", true, "cluster_store_unavailable", ""))
+				return
+			}
+			data, _ := json.Marshal(entry)
+			key := r.cluster.revocationKey(revocationHash(entry.Issuer, entry.Principal))
+			go func() {
+				ctx, cancel := context.WithTimeout(r.cluster.ctx, clusterOpTimeout)
+				err := r.cluster.config.Store.Put(ctx, key, data)
+				cancel()
+				r.cluster.observe(err)
+				if err != nil {
+					p.send(routerError(f.CallID, "unavailable", "Cluster store is unavailable", true, "cluster_store_unavailable", ""))
+					return
+				}
+				r.mu.Lock()
+				disconnected := r.applyRevocationLocal(entry.Issuer, entry.Principal, entry.NotBeforeSec, expires)
+				r.mu.Unlock()
+				payload, _ := json.Marshal(struct {
+					Revoked       bool  `json:"revoked"`
+					Disconnected  int   `json:"disconnected"`
+					ExpiresUnixMS int64 `json:"expires_at_unix_ms"`
+				}{true, disconnected, entry.ExpiresMS})
+				p.send(frame{Kind: "call.result", CallID: f.CallID, Payload: payload})
+			}()
+			return
+		}
+		disconnected := r.applyRevocationLocal(entry.Issuer, entry.Principal, entry.NotBeforeSec, expires)
+		result = struct {
+			Revoked       bool  `json:"revoked"`
+			Disconnected  int   `json:"disconnected"`
+			ExpiresUnixMS int64 `json:"expires_at_unix_ms"`
+		}{true, disconnected, entry.ExpiresMS}
 	default:
 		fail("method_not_found", "Unknown router method")
 		return
