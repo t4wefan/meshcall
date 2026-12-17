@@ -173,20 +173,33 @@ Tests: `meshcall-py/tests/test_*.py` (one topic per file; `test_timing.py`,
 
 ## Documentation & block proofreading
 
-All developer- and AI-facing docs are bilingual (`en` + `zh-CN`, except
-`skills/meshcall/SKILL.md` which is embedded into the Go CLI) and partitioned
-into globally indexed `<!-- mc:block id="..." -->` blocks tracked by
-`docs/blocks.config.json` and `docs/blocks.lock.json`. Follow
-`.agents/skills/dev-tech-writing/SKILL.md` (and its glossary) when writing or
-proofreading docs:
+Use [writing](.agents/skills/writing/SKILL.md) for announcements and release
+notes, [ux-writing](.agents/skills/ux-writing/SKILL.md) for end-user prompts
+and help, and [tech-writing](.agents/skills/tech-writing/SKILL.md) plus the
+[MeshCall glossary](.agents/writing/glossary.md) for technical docs.
 
-- Find impacted blocks after code changes:
-  `node scripts/docs-blocks.mjs affected origin/main`
-- Review stale blocks side-by-side (with upstream SSOT context):
-  `node scripts/docs-blocks.mjs review --stale --with-upstream`
-- Lock proofread blocks and verify:
-  `node scripts/docs-blocks.mjs lock [block-id ...]` and
-  `scripts/check.sh docs` (also run by CI in the `drift` job).
+Managed documents are listed in `docs/blocks.config.json`. Each uses globally
+indexed `<!-- mc:block id="..." -->` blocks. Keep `en` and `zh-CN` complete
+and equivalent even when the order or file changes. Use GitHub heading
+anchors. Keep identifiers verbatim, including case. Write durations as
+`15s`, sizes as `64 MiB` and Chinese counts as `3 次`.
+
+- Update the authoritative block first. Wire rules and errors belong in
+  `docs/protocol.md`, Router operations in `docs/router.md`, runtime design
+  in `docs/architecture.md`, new clients in `docs/client-runtimes.md`,
+  recipes in `docs/guide.md` and language-specific APIs in SDK READMEs.
+  Check Python, TypeScript (Node and web), Go, Swift and JVM differences.
+  Verify examples against actual exports with `MESHCALL_STRICT=1`.
+- Declare downstream dependencies in `blocks.<id>.derivedFrom` in
+  `docs/blocks.config.json`. Keep summaries concise and link to the rule.
+  The standalone English `skills/meshcall/SKILL.md` ships outside this repo.
+  Keep it self-contained and run `scripts/regenerate.sh skill` if it changes.
+- Find impacted blocks with `node scripts/docs-blocks.mjs affected origin/main`.
+  Review both languages and upstream context with
+  `node scripts/docs-blocks.mjs review --stale --with-upstream`.
+- Lock only proofread blocks with `node scripts/docs-blocks.mjs lock <id ...>`.
+  Run `scripts/check.sh docs` for strict symbol, link, anchor and mirror checks.
+  Also run `scripts/check.sh drift` when generated outputs change.
 
 ## Roadmap
 

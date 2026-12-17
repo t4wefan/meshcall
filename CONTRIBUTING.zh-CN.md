@@ -95,7 +95,7 @@ node scripts/docs-blocks.mjs check --strict-symbols
 
 ### 文档分块校对
 
-- 遵循 [`.agents/skills/dev-tech-writing/SKILL.md`](.agents/skills/dev-tech-writing/SKILL.md) 与 [`.agents/skills/dev-tech-writing/references/glossary.md`](.agents/skills/dev-tech-writing/references/glossary.md) 的 SSOT 边界、双语术语表与排版规范。
+- 编写或审校技术文档时，遵循 [tech-writing](.agents/skills/tech-writing/SKILL.md)、[MeshCall 双语词表](.agents/writing/glossary.md)和[分块校对流程](AGENTS.md#documentation--block-proofreading)。
 - 确保每个 `en` 与 `zh-CN` 块保持 1:1 技术信息对等，且通过 `--strict-symbols` 零符号漂移检查。
 <!-- /mc:block -->
 

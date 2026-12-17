@@ -95,7 +95,7 @@ node scripts/docs-blocks.mjs check --strict-symbols
 
 ### Documentation Block Proofreading
 
-- Follow [`.agents/skills/dev-tech-writing/SKILL.md`](.agents/skills/dev-tech-writing/SKILL.md) and [`.agents/skills/dev-tech-writing/references/glossary.md`](.agents/skills/dev-tech-writing/references/glossary.md) for SSOT boundaries, bilingual terminology, and typography.
+- Follow [tech-writing](.agents/skills/tech-writing/SKILL.md), the [MeshCall glossary](.agents/writing/glossary.md) and the [block workflow](AGENTS.md#documentation--block-proofreading) when editing or reviewing technical documents.
 - Keep `en` and `zh-CN` blocks at 1:1 technical parity with zero symbol drift (`--strict-symbols`).
 <!-- /mc:block -->
 

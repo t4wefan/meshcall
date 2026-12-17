@@ -311,22 +311,22 @@
     },
     "contrib.branch-commit-codegen": {
       "en": {
-        "sha256": "7c6c632c0517a69d",
+        "sha256": "84a21de30c3266fb",
         "parts": [
           {
             "file": "CONTRIBUTING.md",
             "line": 77,
-            "sha256": "7c6c632c0517a69d"
+            "sha256": "84a21de30c3266fb"
           }
         ]
       },
       "zh-CN": {
-        "sha256": "46afc16a2c1c3eb2",
+        "sha256": "208586feced6bc1c",
         "parts": [
           {
             "file": "CONTRIBUTING.zh-CN.md",
             "line": 77,
-            "sha256": "46afc16a2c1c3eb2"
+            "sha256": "208586feced6bc1c"
           }
         ]
       }
