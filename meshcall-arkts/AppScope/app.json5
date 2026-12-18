@@ -1,0 +1,10 @@
+{
+  "app": {
+    "bundleName": "io.github.t4wefan.meshcall",
+    "vendor": "meshcall",
+    "versionCode": 50200,
+    "versionName": "0.5.2",
+    "icon": "$media:app_icon",
+    "label": "$string:app_name"
+  }
+}
