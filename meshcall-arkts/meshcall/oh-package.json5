@@ -1,0 +1,9 @@
+{
+  "name": "meshcall",
+  "version": "0.5.2",
+  "description": "Typed, streaming RPC client runtime for HarmonyOS (ArkTS): WebSocket transport, flow control, failover, tunnels, and end-to-end Noise encryption.",
+  "main": "Index.ets",
+  "author": "meshcall",
+  "license": "MIT",
+  "dependencies": {}
+}

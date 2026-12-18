@@ -2,7 +2,7 @@
 # The one command that verifies the whole repository. CI runs the same steps.
 #
 #   scripts/check.sh                  everything
-#   scripts/check.sh py demos drift   some parts: go | py | ts | swift | jvm | demos | drift | docs | conformance
+#   scripts/check.sh py demos drift   some parts: go | py | ts | swift | jvm | arkts | demos | drift | docs | conformance
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export MESHCALL_ROUTER_BINARY="$PWD/meshcall-router/bin/meshcall-router"
@@ -69,6 +69,35 @@ jvm_checks() {
   if ! "${JAVA_HOME:+$JAVA_HOME/bin/}java" -version >/dev/null 2>&1; then echo "needs a JDK (17): skipped"; return 0; fi
   (cd meshcall-jvm && ./gradlew --no-daemon --quiet build)
 }
+arkts_checks() {
+  step "arkts (meshcall-arkts): strict ArkTS rules, golden client.ets compilation, Noise vectors, 42 conformance scenarios, and HAR build"
+  if [ ! -d meshcall-ts/node_modules/typescript ] || [ ! -d meshcall-ts/node_modules/ws ]; then
+    if command -v yarn >/dev/null 2>&1; then
+      (cd meshcall-ts && yarn -s install --frozen-lockfile)
+    else
+      (cd meshcall-ts && corepack yarn -s install --frozen-lockfile)
+    fi
+  fi
+  (cd meshcall-router && go build -o bin/meshcall-conformance ./cmd/meshcall-conformance)
+  (cd meshcall-go && go build -o bin/conformance-fixture ./conformance/fixture)
+  MESHCALL_CONFORMANCE_BINARY="$PWD/meshcall-router/bin/meshcall-conformance" \
+    MESHCALL_FIXTURE_BINARY="$PWD/meshcall-go/bin/conformance-fixture" \
+    node meshcall-arkts/tests/run-tests.mjs
+  local hvigor_bin=""
+  if command -v hvigorw >/dev/null 2>&1; then
+    hvigor_bin="hvigorw"
+  elif [ -x /Applications/DevEco-Studio.app/Contents/tools/hvigor/bin/hvigorw ]; then
+    export DEVECO_HOME="/Applications/DevEco-Studio.app/Contents"
+    export DEVECO_SDK_HOME="$DEVECO_HOME/sdk"
+    export PATH="$DEVECO_HOME/tools/node/bin:$DEVECO_HOME/tools/ohpm/bin:$DEVECO_HOME/tools/hvigor/bin:$PATH"
+    hvigor_bin="hvigorw"
+  fi
+  if [ -n "$hvigor_bin" ]; then
+    (cd meshcall-arkts && ohpm install --all && hvigorw assembleHar --mode module -p module=meshcall@default -p product=default -p buildMode=release --no-daemon)
+  else
+    echo "no hvigorw (DevEco Studio / HarmonyOS CLI tools): HAR build skipped"
+  fi
+}
 demos() {
   step "demos end to end (MESHCALL_STRICT=1: contract warnings fail)"
   export MESHCALL_STRICT=1
@@ -131,17 +160,18 @@ done
 if [ "$need_router" = 1 ]; then router; fi
 for part in $parts; do
   case $part in
-    all)   go_checks; py_checks; ts_checks; swift_checks; jvm_checks; demos; drift; docs_checks; conformance ;;
+    all)   go_checks; py_checks; ts_checks; swift_checks; jvm_checks; arkts_checks; demos; drift; docs_checks; conformance ;;
     go)    go_checks ;;
     py)    py_checks ;;
     ts)    ts_checks ;;
     swift) swift_checks ;;
     jvm)   jvm_checks ;;
+    arkts) arkts_checks ;;
     demos) demos ;;
     drift) drift ;;
     docs)  docs_checks ;;
     conformance) conformance ;;
-    *) echo "usage: scripts/check.sh [go|py|ts|swift|jvm|demos|drift|docs|conformance]..." >&2; exit 2 ;;
+    *) echo "usage: scripts/check.sh [go|py|ts|swift|jvm|arkts|demos|drift|docs|conformance]..." >&2; exit 2 ;;
   esac
 done
 printf '\nall checks passed\n'

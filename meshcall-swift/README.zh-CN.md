@@ -288,7 +288,7 @@ do {
 | **载荷校验** | 仅执行 `Codable` 级校验（类型、必填键、`null`；开放枚举） | TS 支持完整 JSON Schema 校验；Python 使用 Pydantic；Go 执行 Schema 校验 |
 | **运行平台** | 仅限 Apple 平台（iOS `16+`、macOS `13+`）；不支持 Linux | 跨平台（Linux、macOS、Windows） |
 
-完整 6 运行时能力对比见 [`docs/zh-CN/architecture.md#6-运行时能力矩阵`](../docs/zh-CN/architecture.md#6-运行时能力矩阵)。
+完整 7 运行时能力对比见 [`docs/zh-CN/architecture.md#7-运行时能力矩阵`](../docs/zh-CN/architecture.md#7-运行时能力矩阵)。
 <!-- /mc:block -->
 
 <!-- mc:block id="pkg.swift.verify-links" -->

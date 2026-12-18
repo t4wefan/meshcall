@@ -16,6 +16,7 @@
       "meshcall-ts/README.md",
       "meshcall-swift/README.md",
       "meshcall-jvm/README.md",
+      "meshcall-arkts/README.md",
       "skills/meshcall/SKILL.md"
     ],
     "zh-CN": [
@@ -31,7 +32,8 @@
       "meshcall-py/README.zh-CN.md",
       "meshcall-ts/README.zh-CN.md",
       "meshcall-swift/README.zh-CN.md",
-      "meshcall-jvm/README.zh-CN.md"
+      "meshcall-jvm/README.zh-CN.md",
+      "meshcall-arkts/README.zh-CN.md"
     ]
   },
   "exactMirrors": [
@@ -377,7 +379,8 @@
         "meshcall-ts/src/web.ts",
         "meshcall-ts/src/web-server.ts",
         "meshcall-swift/",
-        "meshcall-jvm/"
+        "meshcall-jvm/",
+        "meshcall-arkts/"
       ]
     },
     "arch.four-layer-api": {
@@ -389,7 +392,8 @@
         "meshcall-ts/src/web.ts",
         "meshcall-go/router.go",
         "meshcall-swift/Sources/MeshCall/Mesh.swift",
-        "meshcall-jvm/meshcall/src/main/kotlin/io/github/t4wefan/meshcall/Mesh.kt"
+        "meshcall-jvm/meshcall/src/main/kotlin/io/github/t4wefan/meshcall/Mesh.kt",
+        "meshcall-arkts/meshcall/src/main/ets/Mesh.ets"
       ]
     },
     "arch.di-and-binding": {
@@ -417,7 +421,8 @@
         "meshcall-go/server.go",
         "meshcall-swift/Sources/MeshCall/ClientCore.swift",
         "meshcall-jvm/meshcall/src/main/kotlin/io/github/t4wefan/meshcall/Client.kt",
-        "meshcall-jvm/meshcall/src/main/kotlin/io/github/t4wefan/meshcall/JavaApi.kt"
+        "meshcall-jvm/meshcall/src/main/kotlin/io/github/t4wefan/meshcall/JavaApi.kt",
+        "meshcall-arkts/meshcall/src/main/ets/ClientCore.ets"
       ]
     },
     "arch.flow-and-ownership": {
@@ -492,8 +497,10 @@
       "sources": [
         "meshcall-swift/",
         "meshcall-jvm/",
+        "meshcall-arkts/",
         "meshcall-router/internal/codegen/swift.go",
-        "meshcall-router/internal/codegen/kotlin.go"
+        "meshcall-router/internal/codegen/kotlin.go",
+        "meshcall-router/internal/codegen/arkts.go"
       ]
     },
     "clientrt.runtime-contract": {
@@ -514,6 +521,7 @@
         "meshcall-router/internal/codegen/naming.go",
         "meshcall-router/internal/codegen/swift.go",
         "meshcall-router/internal/codegen/kotlin.go",
+        "meshcall-router/internal/codegen/arkts.go",
         "meshcall-router/internal/codegen/codegen_test.go"
       ]
     },
@@ -525,6 +533,7 @@
         "meshcall-router/conformance/clients.go",
         "meshcall-router/conformance/clients_swift.go",
         "meshcall-router/conformance/clients_jvm.go",
+        "meshcall-router/conformance/clients_arkts.go",
         "meshcall-router/conformance/clients_test.go",
         "meshcall-router/conformance/env.go"
       ]
@@ -558,7 +567,8 @@
         "meshcall-ts/package.json",
         "meshcall-go/go.mod",
         "meshcall-swift/Package.swift",
-        "meshcall-jvm/meshcall/build.gradle.kts"
+        "meshcall-jvm/meshcall/build.gradle.kts",
+        "meshcall-arkts/meshcall/oh-package.json5"
       ]
     },
     "readme.quickstart": {
@@ -598,7 +608,8 @@
         "meshcall-py/pyproject.toml",
         "meshcall-ts/package.json",
         "meshcall-swift/Package.swift",
-        "meshcall-jvm/meshcall/build.gradle.kts"
+        "meshcall-jvm/meshcall/build.gradle.kts",
+        "meshcall-arkts/meshcall/oh-package.json5"
       ]
     },
     "contrib.protocol-first": {
@@ -986,6 +997,51 @@
       "derivedFrom": ["arch.four-layer-api"]
     },
     "pkg.jvm.verify-links": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "sources": ["scripts/check.sh"]
+    },
+    "pkg.arkts.overview": {
+      "kind": "derived",
+      "audience": ["developer"],
+      "derivedFrom": ["arch.four-layer-api"],
+      "sources": ["meshcall-arkts/meshcall/oh-package.json5", "meshcall-arkts/build-profile.json5"]
+    },
+    "pkg.arkts.install": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "sources": ["meshcall-arkts/meshcall/oh-package.json5", "meshcall-arkts/build-profile.json5"]
+    },
+    "pkg.arkts.client-codegen": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["clientrt.codegen-target"],
+      "sources": ["meshcall-arkts/meshcall/src/main/ets/Mesh.ets", "meshcall-router/internal/codegen/arkts.go"]
+    },
+    "pkg.arkts.tunnels-e2e": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["proto.tunnels", "proto.e2e", "proto.e2e-auth"],
+      "sources": ["meshcall-arkts/meshcall/src/main/ets/E2E.ets", "meshcall-arkts/meshcall/src/main/ets/Tunnels.ets", "meshcall-arkts/meshcall/src/main/ets/platform/HarmonyCrypto.ets"]
+    },
+    "pkg.arkts.errors-policies": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["proto.errors", "arch.interceptors-otel"],
+      "sources": ["meshcall-arkts/meshcall/src/main/ets/Errors.ets", "meshcall-arkts/meshcall/src/main/ets/Options.ets", "meshcall-arkts/meshcall/src/main/ets/Transport.ets"]
+    },
+    "pkg.arkts.lifecycle-failover": {
+      "kind": "ssot",
+      "audience": ["developer"],
+      "derivedFrom": ["proto.discovery", "proto.liveness"],
+      "sources": ["meshcall-arkts/meshcall/src/main/ets/ClientCore.ets", "meshcall-arkts/meshcall/src/main/ets/Endpoints.ets", "meshcall-arkts/meshcall/src/main/ets/platform/HarmonyWebSocket.ets"]
+    },
+    "pkg.arkts.differences": {
+      "kind": "derived",
+      "audience": ["developer"],
+      "derivedFrom": ["arch.four-layer-api"]
+    },
+    "pkg.arkts.verify-links": {
       "kind": "ssot",
       "audience": ["developer"],
       "sources": ["scripts/check.sh"]

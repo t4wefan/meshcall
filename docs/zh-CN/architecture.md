@@ -15,14 +15,16 @@
                                                                 +--> go         (Go 客户端文件)
                                                                 +--> swift      (Swift 6 客户端文件)
                                                                 +--> kotlin     (Kotlin + Java *Async 文件)
+                                                                +--> arkts      (HarmonyOS ArkTS 文件)
 
-共享逻辑帧协议（meshcall/1）之上的 6 套运行时：
+共享逻辑帧协议（meshcall/1）之上的 7 套运行时：
   全栈运行时：   Python (meshcall-py：默认 InlineLoop；isolate_handlers=True 时桥接至 WorkerLoop 工作线程)
                 TypeScript Node (meshcall：MeshCallServer / MeshCallClient)
                 TypeScript Web  (meshcall/web：WebSocketTransport / HttpTransport + WebMeshCallServer)
                 Go              (meshcall-go：每次调用独立 goroutine)
   纯客户端运行时：Swift           (meshcall-swift：actor ClientCore)
                 JVM             (meshcall-jvm：Kotlin 协程 + Java *Async，OkHttp WebSocket)
+                ArkTS           (meshcall-arkts：严格 ArkTS Stage HAR，@kit.NetworkKit + @kit.CryptoArchitectureKit)
         |
         v
 逻辑帧连接、双向条目信用额度（Credit）与按调用 FIFO 公平调度器（Fair Scheduler）
@@ -40,16 +42,16 @@
 <!-- /mc:block -->
 
 <!-- mc:block id="arch.four-layer-api" -->
-## 四层公开 API 与 6 运行时能力矩阵
+## 四层公开 API 与 7 运行时能力矩阵
 
 MeshCall 将每套运行时按严格职责边界划分为四层：
 
-| 层级 | 职责 | Python（`meshcall-py`） | TS Node（`meshcall`） | TS Web（`meshcall/web`） | Go（`meshcall-go`） | Swift（`meshcall-swift`） | JVM（`meshcall-jvm`） |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| **第 1 层** | 服务与契约定义 + 底层线级原语 | `@service`、`@query`、`@mutates`、`@stream`、`@dependency`、`meta`（`RpcServer`、`ClientBase`） | `@service`、`@query`、`@mutates`、`@stream`、`dependency`、`meta`（`MeshCallServer`、`MeshCallClient`） | `@service`、`@query`、`@mutates`、`@stream`、`dependency`、`meta`（`WebMeshCallServer`、`WebSocketTransport`、`HttpTransport`） | `ServiceMeta`、`NewService`、`Handle*`、`Dependency`、`Meta[T]`（`Server`、`Client`） | 客户端线级核心（`ClientCore`、`MeshCallRPC`） | 客户端线级核心（`MeshCallClient`、`MeshCallRpc`） |
-| **第 2 层** | 端点拓扑与本地子进程 Router | `Router`、`LocalRouter` | `Router`、`LocalRouter` | `Router`（无 `LocalRouter`） | `NewRouter`、`NewLocalRouter`、`StartLocalRouter` | `Router`（无 `LocalRouter`） | `Router`（无 `LocalRouter`） |
-| **第 3 层** | 网格运行时（复用连接、内置服务、挂载与生命周期） | `Mesh`（`mount`、`run`、`serve`、`drain`、`registry`、`auth`、`tunnels`） | `Mesh`（`mount`、`serve`、`startServing`、`drain`、`registry`、`auth`、`tunnels`） | `Mesh`（`mount`、`serve`、`startServing`、`drain`、`registry`、`auth`、`tunnels`） | `Mesh`（`Mount`、`Run`、`Serve`、`StartServing`、`Drain`、`Registry()`、`Auth()`、`Tunnels()`） | `Mesh`（`connect`、`checkConnection`、`close`、`auth`、`tunnels`） | `Mesh`（`connect`、`checkConnection`、`close`、`registry`、`auth`、`tunnels`） |
-| **第 4 层** | 生成的强类型服务客户端 | `<Service>Client(mesh)` | `new <Service>Client(mesh)` | `new <Service>Client(mesh)` | `New<Service>Client(mesh)` | `<Service>Client(mesh)` | `<Service>Client(mesh)` |
+| 层级 | 职责 | Python（`meshcall-py`） | TS Node（`meshcall`） | TS Web（`meshcall/web`） | Go（`meshcall-go`） | Swift（`meshcall-swift`） | JVM（`meshcall-jvm`） | ArkTS（`meshcall-arkts`） |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **第 1 层** | 服务与契约定义 + 底层线级原语 | `@service`、`@query`、`@mutates`、`@stream`、`@dependency`、`meta`（`RpcServer`、`ClientBase`） | `@service`、`@query`、`@mutates`、`@stream`、`dependency`、`meta`（`MeshCallServer`、`MeshCallClient`） | `@service`、`@query`、`@mutates`、`@stream`、`dependency`、`meta`（`WebMeshCallServer`、`WebSocketTransport`、`HttpTransport`） | `ServiceMeta`、`NewService`、`Handle*`、`Dependency`、`Meta[T]`（`Server`、`Client`） | 客户端线级核心（`ClientCore`、`MeshCallRPC`） | 客户端线级核心（`MeshCallClient`、`MeshCallRpc`） | 客户端线级核心（`ClientCore`、`MeshCallRpc`） |
+| **第 2 层** | 端点拓扑与本地子进程 Router | `Router`、`LocalRouter` | `Router`、`LocalRouter` | `Router`（无 `LocalRouter`） | `NewRouter`、`NewLocalRouter`、`StartLocalRouter` | `Router`（无 `LocalRouter`） | `Router`（无 `LocalRouter`） | `Router`（无 `LocalRouter`） |
+| **第 3 层** | 网格运行时（复用连接、内置服务、挂载与生命周期） | `Mesh`（`mount`、`run`、`serve`、`drain`、`registry`、`auth`、`tunnels`） | `Mesh`（`mount`、`serve`、`startServing`、`drain`、`registry`、`auth`、`tunnels`） | `Mesh`（`mount`、`serve`、`startServing`、`drain`、`registry`、`auth`、`tunnels`） | `Mesh`（`Mount`、`Run`、`Serve`、`StartServing`、`Drain`、`Registry()`、`Auth()`、`Tunnels()`） | `Mesh`（`connect`、`checkConnection`、`close`、`auth`、`tunnels`） | `Mesh`（`connect`、`checkConnection`、`close`、`registry`、`auth`、`tunnels`） | `Mesh`（`connect`、`checkConnection`、`close`、`registry`、`auth`、`tunnels`） |
+| **第 4 层** | 生成的强类型服务客户端 | `<Service>Client(mesh)` | `new <Service>Client(mesh)` | `new <Service>Client(mesh)` | `New<Service>Client(mesh)` | `<Service>Client(mesh)` | `<Service>Client(mesh)` | `new <Service>Client(mesh)` |
 
 ### 各层职责说明
 
@@ -61,36 +63,37 @@ MeshCall 将每套运行时按严格职责边界划分为四层：
    - **自动传输选择**：`Mesh` 根据 `Router` 的 URL Scheme 自动选择 WebSocket（`ws(s)://`、`unix://`、`pipe://`）或 HTTP v1（`http(s)://`）。
    - **连接复用与内置 Router 服务**：任意数量的生成客户端共享同一 `Mesh` 的底层连接。内置 Router 服务以子命名空间挂在 `Mesh` 上：
      - `.registry`：`list()`、`describe(service)`（`meshcall.router.v1.Registry`；Swift 未提供）。
-     - `.auth`：`meshcall.router.v1.AuthService` 的全部 5 个方法——`whoami`、`issue_token` / `issueToken` / `IssueToken`、`revoke_token` / `revokeToken` / `RevokeToken`、`renew_token` / `renewToken` / `RenewToken` 以及 `list_tokens` / `listTokens` / `ListTokens`。**注意**：Swift 仅提供 `auth.whoami()`；JVM 的内置客户端仅提供 Kotlin `suspend` 方法（无 Java `*Async` 包装）。
+     - `.auth`：`meshcall.router.v1.AuthService` 的全部 5 个方法——`whoami`、`issue_token` / `issueToken` / `IssueToken`、`revoke_token` / `revokeToken` / `RevokeToken`、`renew_token` / `renewToken` / `RenewToken` 以及 `list_tokens` / `listTokens` / `ListTokens`。**注意**：Swift 与 ArkTS 仅提供 `auth.whoami()`；JVM 的内置客户端仅提供 Kotlin `suspend` 方法（无 Java `*Async` 包装）。
      - `.tunnels`：`open`、`revoke`、`list`（`meshcall.router.v1.TunnelService`）。
    - **服务挂载与生命周期**：`mesh.mount(*services, ...)` / `mesh.Mount(...)` 将本地服务挂载到 WebSocket `Mesh`。`mesh.run()` / `mesh.Run()` 阻塞运行直到收到 `SIGINT` / `SIGTERM` 并优雅排空进行中的调用；`mesh.serve()` / `mesh.startServing()` / `mesh.StartServing(ctx)` 异步启动并在退出时排空；`mesh.drain()` / `mesh.Drain(ctx)` 显式触发排空。
 4. **第 4 层（生成客户端与构造期绑定定向实例）**：
    - 生成客户端包装一个 `Mesh`，方法签名只包含业务参数。单次调用控制选项（`timeout` / `timeoutMs`、`idle_timeout`、`metadata`、`idempotency_key` / `idempotencyKey`、`instance`）不进入业务参数列表，而是通过 `with_options` / `withOptions` / `WithOptions`（或 TypeScript、Go、Swift、Kotlin 生成方法末尾的可选 options 参数）附加。
-   - **全部 5 个代码生成目标统一采用构造期绑定定向实例**：标记了 `targeted: true` 的定向服务在构造客户端时绑定唯一目标实例，由编译器一次强制校验，单次调用选项不能改写目标实例：
+   - **全部 6 个代码生成目标统一采用构造期绑定定向实例**：标记了 `targeted: true` 的定向服务在构造客户端时绑定唯一目标实例，由编译器一次强制校验，单次调用选项不能改写目标实例：
      - Python：`ActorClient(mesh, instance="a")`
      - TypeScript：`new ActorClient(mesh, "a")`
      - Go：`NewActorClient(mesh, "a")`
      - Swift：`ActorClient(mesh, instance: "a")`
      - Kotlin：`ActorClient(mesh, "a")`
+     - ArkTS：`new ActorClient(mesh, "a")`
 
-### 6 运行时能力矩阵
+### 7 运行时能力矩阵
 
-下表每一项均按当前 6 套运行时源码核实，并显式标出跨运行时边界差异：
+下表每一项均按当前 7 套运行时源码核实，并显式标出跨运行时边界差异：
 
-| 能力维度 | Python（`meshcall-py`） | TS Node（`meshcall`） | TS Web（`meshcall/web`） | Go（`meshcall-go`） | Swift（`meshcall-swift`） | JVM（`meshcall-jvm`） |
-| --- | --- | --- | --- | --- | --- | --- |
-| **最低运行时** | Python `>=3.11` | Node `>=20`（ESM；`await using` 需 Node `24+`） | 现代浏览器 / Edge（`WebSocket` + `fetch`） | Go `1.26.0` | Swift `6.0`（iOS `16+` / macOS `13+`） | JVM `11` / Android `minSdk 24` / Kotlin `2.1+` |
-| **角色** | Client + Server + `LocalRouter` | Client + Server + `LocalRouter` | Client + Server（`WebMeshCallServer`） | Client + Server + `LocalRouter` | 纯客户端 | 纯客户端（Kotlin + Java `*Async`） |
-| **传输协议与帧上限** | `ws(s)` / `http(s)` / `unix` / `pipe` / Direct（默认 `64 MiB`） | `ws(s)` / `http(s)` / `unix` / `pipe` / Direct（默认 `64 MiB`） | `ws(s)`（Client + Server）/ `http(s)`（Client）（默认 `64 MiB`） | `ws(s)` / `http(s)` / `unix` / `pipe` / Direct（默认 `64 MiB`） | 仅 `ws(s)`（默认 `64 MiB`） | 仅 `ws(s)`（**出站帧上限 `16 MiB`**，受 OkHttp `OKHTTP_MAX_MESSAGE` 限制，尽管默认 `maxFrameSize` 为 `64 MiB`） |
-| **集群 `Endpoints/list` 发现** | Client + Server | Client + Server | **仅 `WebMeshCallServer` 支持**（`WebSocketTransport` 客户端不做边缘发现） | Client + Server | Client | Client |
-| **动态凭据源（`CredentialSource`）** | WS + HTTP + Server | WS + HTTP + Server | WS + HTTP + Server | WS + HTTP + Server | 仅静态凭据 | 仅静态凭据 |
-| **内置 Router 客户端** | `registry`、`auth`（全 5 个）、`tunnels` | `registry`、`auth`（全 5 个）、`tunnels` | `registry`、`auth`（全 5 个）、`tunnels` | `Registry`、`Auth`（全 5 个）、`Tunnels` | `auth`（**仅 `whoami`**）、`tunnels`（**无 `registry`**） | `registry`、`auth`（全 5 个）、`tunnels`（**仅 Kotlin `suspend`**，无 Java `*Async`） |
-| **客户端拦截器** | **仅 WS**（HTTP 静默忽略） | **仅 WS**（HTTP 静默忽略） | **无**（仅 `WebMeshCallServer` 支持服务端拦截器） | **仅 WS**（HTTP 静默忽略） | 支持（返回 `Void`；含 `interceptor_skipped_next` 保护） | 支持（`ClientInterceptor`） |
-| **OpenTelemetry** | `meshcall[otel]` | `meshcall/otel` | 无 | 无内置包 | 无 | 无 |
-| **依赖注入（DI）** | 完整（`@dependency`、`meta`、退出栈） | 完整（`dependency`、`meta`、`DependencyScope`） | 完整（`dependency`、`meta`、`DependencyScope`） | 完整（`WithDependencies`、`Dependency`、`Meta[T]`） | 不适用 | 不适用 |
-| **`meta()` 键名查找** | 不区分大小写（非保留键） | **区分大小写**（精确匹配） | **区分大小写**（精确匹配） | 不区分大小写（非保留键） | 不适用 | 不适用 |
-| **可选非空字段传入 `null`** | **拒绝**（Pydantic 校验） | **视同未传**（`normalizeNullOptionals`） | **视同未传**（`normalizeNullOptionals`） | **拒绝**（Schema 校验） | 不适用 | 不适用 |
-| **默认排空超时 `drain_timeout`** | `30s` | `30s` | `30s` | **`10s`**（`WithDrainTimeout`） | 不适用 | 不适用 |
+| 能力维度 | Python（`meshcall-py`） | TS Node（`meshcall`） | TS Web（`meshcall/web`） | Go（`meshcall-go`） | Swift（`meshcall-swift`） | JVM（`meshcall-jvm`） | ArkTS（`meshcall-arkts`） |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **最低运行时** | Python `>=3.11` | Node `>=20`（ESM；`await using` 需 Node `24+`） | 现代浏览器 / Edge（`WebSocket` + `fetch`） | Go `1.26.0` | Swift `6.0`（iOS `16+` / macOS `13+`） | JVM `11` / Android `minSdk 24` / Kotlin `2.1+` | HarmonyOS `5.0.0(12)`+（Stage ArkTS） |
+| **角色** | Client + Server + `LocalRouter` | Client + Server + `LocalRouter` | Client + Server（`WebMeshCallServer`） | Client + Server + `LocalRouter` | 纯客户端 | 纯客户端（Kotlin + Java `*Async`） | 纯客户端 |
+| **传输协议与帧上限** | `ws(s)` / `http(s)` / `unix` / `pipe` / Direct（默认 `64 MiB`） | `ws(s)` / `http(s)` / `unix` / `pipe` / Direct（默认 `64 MiB`） | `ws(s)`（Client + Server）/ `http(s)`（Client）（默认 `64 MiB`） | `ws(s)` / `http(s)` / `unix` / `pipe` / Direct（默认 `64 MiB`） | 仅 `ws(s)`（默认 `64 MiB`） | 仅 `ws(s)`（**出站帧上限 `16 MiB`**，受 OkHttp `OKHTTP_MAX_MESSAGE` 限制，尽管默认 `maxFrameSize` 为 `64 MiB`） | 仅 `ws(s)`（默认 `64 MiB`，基于 `@kit.NetworkKit`） |
+| **集群 `Endpoints/list` 发现** | Client + Server | Client + Server | **仅 `WebMeshCallServer` 支持**（`WebSocketTransport` 客户端不做边缘发现） | Client + Server | Client | Client | Client |
+| **动态凭据源（`CredentialSource`）** | WS + HTTP + Server | WS + HTTP + Server | WS + HTTP + Server | WS + HTTP + Server | 仅静态凭据 | 仅静态凭据 | WS 客户端（`CredentialSource`） |
+| **内置 Router 客户端** | `registry`、`auth`（全 5 个）、`tunnels` | `registry`、`auth`（全 5 个）、`tunnels` | `registry`、`auth`（全 5 个）、`tunnels` | `Registry`、`Auth`（全 5 个）、`Tunnels` | `auth`（**仅 `whoami`**）、`tunnels`（**无 `registry`**） | `registry`、`auth`（全 5 个）、`tunnels`（**仅 Kotlin `suspend`**，无 Java `*Async`） | `registry`、`auth`（**仅 `whoami`**）、`tunnels` |
+| **客户端拦截器** | **仅 WS**（HTTP 静默忽略） | **仅 WS**（HTTP 静默忽略） | **无**（仅 `WebMeshCallServer` 支持服务端拦截器） | **仅 WS**（HTTP 静默忽略） | 支持（返回 `Void`；含 `interceptor_skipped_next` 保护） | 支持（`ClientInterceptor`） | 支持（`ClientInterceptor`；含 `interceptor_skipped_next` 保护） |
+| **OpenTelemetry** | `meshcall[otel]` | `meshcall/otel` | 无 | 无内置包 | 无 | 无 | 无 |
+| **依赖注入（DI）** | 完整（`@dependency`、`meta`、退出栈） | 完整（`dependency`、`meta`、`DependencyScope`） | 完整（`dependency`、`meta`、`DependencyScope`） | 完整（`WithDependencies`、`Dependency`、`Meta[T]`） | 不适用 | 不适用 | 不适用 |
+| **`meta()` 键名查找** | 不区分大小写（非保留键） | **区分大小写**（精确匹配） | **区分大小写**（精确匹配） | 不区分大小写（非保留键） | 不适用 | 不适用 | 不适用 |
+| **可选非空字段传入 `null`** | **拒绝**（Pydantic 校验） | **视同未传**（`normalizeNullOptionals`） | **视同未传**（`normalizeNullOptionals`） | **拒绝**（Schema 校验） | 不适用 | 不适用 | 不适用 |
+| **默认排空超时 `drain_timeout`** | `30s` | `30s` | `30s` | **`10s`**（`WithDrainTimeout`） | 不适用 | 不适用 | 不适用 |
 
 线级规则见[可选字段 vs. 可空字段](protocol.md#可选字段-vs-可空字段)、[集群端点发现](protocol.md#集群端点发现)与[凭据源](protocol.md#凭据源)。
 <!-- /mc:block -->
@@ -125,13 +128,13 @@ MeshCall 将每套运行时按严格职责边界划分为四层：
 | `positional` | `input: { a: z.string(), b: z.int() }`（无参时 `input: {}`） | 按声明顺序接收位置参数 `a, b` | 按签名顺序提取的非注入参数 |
 | `single_schema` | `input: SomeSchema` | 作为单个 `SomeSchema` 值接收，不拆包 | 单个模型类型参数保持完整 |
 
-Go 反射服务使用 `ctx` 之后、剔除已注册依赖类型后的导出方法参数构建请求 Schema，指针与 `omitempty` 字段视为可选。代码生成器（`meshcall generate`）读取 Schema 的属性顺序与参数名，并在全部 5 个目标语言（`python`、`typescript`、`go`、`swift`、`kotlin`）中 1:1 镜像。客户端流方法将入站流迭代器追加在最后；单次调用控制选项（`with_options` / 尾部 options）绝不混入业务参数列表。
+Go 反射服务使用 `ctx` 之后、剔除已注册依赖类型后的导出方法参数构建请求 Schema，指针与 `omitempty` 字段视为可选。代码生成器（`meshcall generate`）读取 Schema 的属性顺序与参数名，并在全部 6 个目标语言（`python`、`typescript`、`go`、`swift`、`kotlin`、`arkts`）中 1:1 镜像。客户端流方法将入站流迭代器追加在最后；单次调用控制选项（`with_options` / 尾部 options）绝不混入业务参数列表。
 <!-- /mc:block -->
 
 <!-- mc:block id="arch.execution-loops" -->
 ## 执行模型与访问日志仲裁
 
-### 6 运行时执行模型
+### 7 运行时执行模型
 
 - **Python（`meshcall-py`）**：
   - **默认内联执行（`InlineLoop`）**：`RpcServer` 在调用 `await server.start()`、`mesh.serve()` 或 `mesh.run()` 的同一事件循环上运行 Handler——该循环同时负责 WebSocket 帧收发、调用状态机、截止时间、取消传播、条目信用额度以及终止帧仲裁。因此 Handler 可以直接使用绑定在该循环上的应用级异步客户端、连接池和锁（`asyncpg`、`redis.asyncio`、`httpx`、另一个 `Mesh`）。切勿同步阻塞该循环，阻塞操作请使用 `asyncio.to_thread` 移出。
@@ -144,8 +147,9 @@ Go 反射服务使用 `ctx` 之后、剔除已注册依赖类型后的导出方�
 - **Go（`meshcall-go`）**：每次调用在独立的 goroutine 中执行，Handler 接收内嵌 `context.Context` 的 `*meshcall.Context`，在超时、`call.cancel` 或断链时自动取消。端点支持 `ws(s)://`、`http(s)://`、`unix:///path` 与 `pipe://NAME`。
 - **Swift（`meshcall-swift`）**：基于 Swift 6 `actor ClientCore`，在严格的 `Sendable` 并发隔离下串行管理连接状态、活跃调用表、流控信用、心跳定时器、E2E 会话与重连调度，底层使用 `URLSessionWebSocketTask`。
 - **JVM（`meshcall-jvm`）**：基于 Kotlin 协程结构化并发与共享 OkHttp WebSocket 传输，同时为 Java 调用方生成返回 `CompletableFuture` 的 `*Async` 包装方法。
+- **ArkTS（`meshcall-arkts`）**：严格 ArkTS 单线程事件循环 `ClientCore`，通过串行异步加密链（`sealChain`）保证 E2E 帧序，底层使用 `@kit.NetworkKit` WebSocket 与原生 `@kit.CryptoArchitectureKit` 密码学库。
 
-6 套运行时共用同一个 Go `meshcall-router`；`LocalRouter` 在 Python、TypeScript Node 与 Go 中将其作为本地子进程拉起。详见 [Router 架构与运维参考](router.md)。
+7 套运行时共用同一个 Go `meshcall-router`；`LocalRouter` 在 Python、TypeScript Node 与 Go 中将其作为本地子进程拉起。详见 [Router 架构与运维参考](router.md)。
 
 ### 单一仲裁点访问日志（Access Log）
 
@@ -306,7 +310,7 @@ MeshCall 通过两条可执行一致性测试轨道外加跨语言生成客户�
    - 在进程内启动真实的 Go Router，拉起被测语言的服务端 Fixture（`meshcall-py/conformance/fixture.py`、`meshcall-ts/conformance/fixture.ts` 或 `meshcall-go/conformance/fixture`），以脚本化原始协议帧验证：注册格式、一元往返、错误透传、双向条目信用窗口（含耗尽时 1 条目预取）、服务端 `timeout_ms` 与 `idle_timeout_ms`、取消传播、元数据与尾部元数据、心跳保活、Router 重启后自动重注册、优雅排空、隧道与 E2E 加密。
    - 通过 `meshcall-conformance --fixture "<fixture 命令>"` 在 TCP 与本地传输（`--transport tcp` 与 `--transport local`）上分别运行。`scripts/check.sh conformance` 会在两种传输上运行全部三个 Fixture（CI 同样执行）。
 2. **客户端一致性测试（[`meshcall-router/conformance/CLIENTS.md`](../../meshcall-router/conformance/CLIENTS.md)）**：
-   - 面向纯客户端运行时（`meshcall-swift`、`meshcall-jvm` 及所有注册在 `ClientRuntimes` 中的运行时），通过 `meshcall-conformance env --fixture "<fixture 命令>"` 启动共享测试环境（默认使用 Go Fixture，前置可编程 TCP 代理，支持通过 stdin 发送 `restart_router`、`pause_router`、`resume_router`、`restart_fixture`、`stop_fixture`、`start_fixture` 与 `stop` 命令制造网络与进程故障）。
+   - 面向纯客户端运行时（`meshcall-swift`、`meshcall-jvm`、`meshcall-arkts` 及所有注册在 `ClientRuntimes` 中的运行时），通过 `meshcall-conformance env --fixture "<fixture 命令>"` 启动共享测试环境（默认使用 Go Fixture，前置可编程 TCP 代理，支持通过 stdin 发送 `restart_router`、`pause_router`、`resume_router`、`restart_fixture`、`stop_fixture`、`start_fixture` 与 `stop` 命令制造网络与进程故障）。
    - `meshcall-router/conformance/clients.go` 定义了全部 **42 项 `ClientScenarios`**，覆盖一元调用、契约校验、重试、定向调用、流控信用、取消、截止时间、心跳探活、重连、集群端点发现、隧道以及 E2E `NK`/`IK`/`IKpsk2` 配对与恢复。
    - 各运行时在对应测试上标注 `// conformance-scenario: <id>`；`go test ./conformance`（及 CI）中的 `TestClientRuntimesCoverEveryScenario` 会校验每个已注册运行时均已覆盖或显式说明跳过原因，且不允许出现未知场景 ID。详见[新增一个客户端运行时](client-runtimes.md)。
 3. **跨语言生成客户端互操作（`meshcall-py/tests/test_multilang_interop.py`）**：

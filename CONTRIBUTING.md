@@ -7,12 +7,13 @@
 
 | Directory | Contents | Minimum Toolchain & Checks |
 | --- | --- | --- |
-| `meshcall-router/` | Standalone Go Router, `meshcall` CLI, 5-target codegen, conformance runner | Go `1.26.0`, `gofmt`, `go vet`, `go test -race` |
+| `meshcall-router/` | Standalone Go Router, `meshcall` CLI, 6-target codegen, conformance runner | Go `1.26.0`, `gofmt`, `go vet`, `go test -race` |
 | `meshcall-go/` | Go full-stack runtime (services, clients, DI, conformance fixture) | Go `1.26.0`, `gofmt`, `go vet`, `go test -race` |
 | `meshcall-py/` | Python full-stack runtime, contract exporter, `meshcall` CLI launcher | Python `>=3.11`, `uv`, `ruff`, `pyright`, `pytest` |
 | `meshcall-ts/` | TypeScript Node (`meshcall`) & browser/edge (`meshcall/web`) runtime, launcher | Node `>=20`, Yarn 1, `tsc`, `node --test` |
 | `meshcall-swift/` | Swift client-only runtime (iOS `16+` / macOS `13+`, SwiftPM) | Swift `6.0`, Xcode on macOS (`swift test`, iOS simulator build) |
 | `meshcall-jvm/` | Kotlin/Java/Android client-only runtime (JVM `11` bytecode, Kotlin `2.1+`, `minSdk 24`) | JDK `17`, Gradle (`./gradlew build`) |
+| `meshcall-arkts/` | HarmonyOS ArkTS client-only runtime (API `12+`, Stage HAR) | Node `>=20`, Go `1.26.0` (optional DevEco Studio `ohpm`/`hvigorw` for HAR & `ohosTest`) |
 | `skills/meshcall/` | Source `SKILL.md` installed by `meshcall init` (mirrored into `meshcall-router/internal/skill/SKILL.md`) | `scripts/regenerate.sh skill` |
 | `docs/` | Bilingual SSOT specs and guides (`docs/*.md` and `docs/zh-CN/*.md`) | Node `>=20`, `scripts/docs-blocks.mjs` |
 | `demo/`, `best-practice/` | Runnable end-to-end examples (independent `uv`, Yarn, Go, and Swift projects) | `scripts/check.sh demos` (`MESHCALL_STRICT=1`) |
@@ -24,7 +25,7 @@
 All runtimes and the Router must share identical wire frames, error codes, `details` keys, close codes, timeouts, and reconnect rules. Follow this order for any behavior or protocol change:
 
 1. **Protocol spec first**: update [`docs/protocol.md`](docs/protocol.md) and [`docs/zh-CN/protocol.md`](docs/zh-CN/protocol.md) before writing implementation code. Do not invent error codes, `details.reason` values, or frame fields in a single runtime.
-2. **Implement across runtimes**: land full-stack features together in `meshcall-router/`, `meshcall-go/`, `meshcall-py/`, and `meshcall-ts/`, and update client-only runtimes (`meshcall-swift/`, `meshcall-jvm/`) whenever client behavior changes. See [Adding a Client Runtime](docs/client-runtimes.md) when adding a new client SDK.
+2. **Implement across runtimes**: land full-stack features together in `meshcall-router/`, `meshcall-go/`, `meshcall-py/`, and `meshcall-ts/`, and update client-only runtimes (`meshcall-swift/`, `meshcall-jvm/`, `meshcall-arkts/`) whenever client behavior changes. See [Adding a Client Runtime](docs/client-runtimes.md) when adding a new client SDK.
 3. **Add conformance coverage**:
    - Server and protocol scenarios live in `meshcall-router/conformance/scenarios.go` (fixture contract in [`meshcall-router/conformance/FIXTURE.md`](meshcall-router/conformance/FIXTURE.md)), run over both `tcp` and `local` (Unix socket / named pipe) transports.
    - Client-only runtime scenarios live in `meshcall-router/conformance/clients.go` (harness protocol in [`meshcall-router/conformance/CLIENTS.md`](meshcall-router/conformance/CLIENTS.md)).
@@ -45,11 +46,11 @@ node scripts/docs-blocks.mjs lock
 `scripts/check.sh` runs the exact same checks as CI. It automatically builds `meshcall-router` and `meshcall`, sets `MESHCALL_ROUTER_BINARY` and `MESHCALL_RUN_INTEROP=1`, and runs demos with `MESHCALL_STRICT=1`:
 
 ```bash
-scripts/check.sh                  # all 9 parts below
+scripts/check.sh                  # all 10 parts below
 scripts/check.sh py demos drift   # run selected parts only
 ```
 
-The 9 selectable parts are:
+The 10 selectable parts are:
 
 | Part | What it runs |
 | --- | --- |
@@ -58,6 +59,7 @@ The 9 selectable parts are:
 | `ts` | `yarn check` (`tsc --noEmit`) and `yarn test` in `meshcall-ts/` |
 | `swift` | `swift build`, `swift test` against the Go fixture, iOS simulator build, golden Swift typecheck, and `demo/ts2swift` (skipped off macOS or without Xcode) |
 | `jvm` | `./gradlew --no-daemon --quiet build` in `meshcall-jvm/` including tests and golden Kotlin compilation (skipped without JDK `17`) |
+| `arkts` | Static ArkTS rule checks, strict compilation of core + golden `client.ets`, Noise vectors, 42 live conformance scenarios, and `hvigorw assembleHar` when DevEco CLI tools are installed |
 | `demos` | All `demo/*` and `best-practice/` runners under `MESHCALL_STRICT=1` (contract warnings fail) |
 | `drift` | `scripts/regenerate.sh --check` to verify checked-in generated clients and `SKILL.md` mirror have zero drift |
 | `docs` | `node --test scripts/docs-blocks.test.mjs` and `node scripts/docs-blocks.mjs check --strict-symbols` |
@@ -81,7 +83,7 @@ node scripts/docs-blocks.mjs check --strict-symbols
 
 - Create branches from the latest `main` using `<type>/<domain>/<topic>`:
   - `type`: `feat`, `fix`, `docs`, `test`, `build`, `refactor`, or `chore`.
-  - `domain`: `go` (`meshcall-router/`), `py` (`meshcall-py/`), `ts` (`meshcall-ts/`), `gort` (`meshcall-go/`), `swift` (`meshcall-swift/`), `jvm` (`meshcall-jvm/`), `docs`, `ci`, `demo`, or `skill`; join multiple domains with `+` (for example, `feat/go+py+ts/windows-pipes`, `fix/ts/reconnect-race`, `docs/docs/http-calls`).
+  - `domain`: `go` (`meshcall-router/`), `py` (`meshcall-py/`), `ts` (`meshcall-ts/`), `gort` (`meshcall-go/`), `swift` (`meshcall-swift/`), `jvm` (`meshcall-jvm/`), `arkts` (`meshcall-arkts/`), `docs`, `ci`, `demo`, or `skill`; join multiple domains with `+` (for example, `feat/go+py+ts/windows-pipes`, `fix/ts/reconnect-race`, `docs/docs/http-calls`).
 - Use scoped Conventional Commits: `type(scope): summary` (for example, `fix(ts): ...`, `feat(router): ...`, `docs(protocol): ...`). Keep one logical change per commit and reference issues with `Closes #N`.
 - Keep one concern per pull request and delete the branch after merging. Never commit credentials, tokens, `.env` files, or unrelated local artifacts.
 

@@ -3,17 +3,17 @@
 
 [English](../client-runtimes.md) | **简体中文**
 
-**纯客户端运行时**让另一种语言编写的应用能够*调用* MeshCall 网格上的服务，而无需实现服务端托管、服务注册或 `LocalRouter` 生命周期管理。它适用于通过 `ws://` 或 `wss://` 接入现有 `Router` 的移动端、桌面端或嵌入式客户端（iOS、macOS、Android、JVM 桌面应用）。
+**纯客户端运行时**让另一种语言编写的应用能够*调用* MeshCall 网格上的服务，而无需实现服务端托管、服务注册或 `LocalRouter` 生命周期管理。它适用于通过 `ws://` 或 `wss://` 接入现有 `Router` 的移动端、桌面端或嵌入式客户端（iOS、macOS、Android、HarmonyOS、JVM 桌面应用）。
 
-MeshCall 仓库目前已内置**两套完整的纯客户端参考运行时**。在实现第三套纯客户端运行时之前，请结合 [`docs/zh-CN/protocol.md`](protocol.md) 与 [`meshcall-ts/src/client.ts`](../../meshcall-ts/src/client.ts) 一并对照阅读：
+MeshCall 仓库目前已内置**三套完整的纯客户端参考运行时**。在实现新的纯客户端运行时之前，请结合 [`docs/zh-CN/protocol.md`](protocol.md) 与 [`meshcall-ts/src/client.ts`](../../meshcall-ts/src/client.ts) 一并对照阅读：
 
-| 对比维度 | `meshcall-swift/`（Apple 平台） | `meshcall-jvm/`（JVM 与 Android） |
-| --- | --- | --- |
-| **目标平台与工具链** | Swift `6.0`，iOS `16+` / macOS `13+`（`Package.swift`） | JVM `11` 字节码（JDK `17` 构建），Kotlin `2.1+`，Java 调用方（`*Async`），Android `minSdk 24` |
-| **WebSocket 与并发模型** | `URLSessionWebSocketTask`，单 actor 核心（`ClientCore.swift`），`async`/`await` + `AsyncSequence` | OkHttp `WebSocket`（共享 `OkHttpClient` 连接池），Kotlin 协程（`suspend` / `Flow`）+ Java `CompletableFuture` / `StreamObserver` |
-| **端到端加密实现** | Apple `CryptoKit`（X25519 + AES-256-GCM + SHA-256） | BouncyCastle 纯 Java X25519（兼容 Android API 24+）+ JCA AES-256-GCM / SHA-256 / HMAC |
-| **代码生成目标** | `--language swift`（`internal/codegen/swift.go`） | `--language kotlin`（`internal/codegen/kotlin.go`，含 Java `*Async` 包装） |
-| **一致性测试注册** | `conformance/clients_swift.go`（`meshcall-swift/Tests`） | `conformance/clients_jvm.go`（`meshcall-jvm/meshcall/src/test`） |
+| 对比维度 | `meshcall-swift/`（Apple 平台） | `meshcall-jvm/`（JVM 与 Android） | `meshcall-arkts/`（HarmonyOS ArkTS） |
+| --- | --- | --- | --- |
+| **目标平台与工具链** | Swift `6.0`，iOS `16+` / macOS `13+`（`Package.swift`） | JVM `11` 字节码（JDK `17` 构建），Kotlin `2.1+`，Java 调用方（`*Async`），Android `minSdk 24` | HarmonyOS `5.0.0(12)`+ Stage HAR（`ohpm` / `hvigorw`），无头 Node + 严格 TS 测试套件 |
+| **WebSocket 与并发模型** | `URLSessionWebSocketTask`，单 actor 核心（`ClientCore.swift`），`async`/`await` + `AsyncSequence` | OkHttp `WebSocket`（共享 `OkHttpClient` 连接池），Kotlin 协程（`suspend` / `Flow`）+ Java `CompletableFuture` / `StreamObserver` | `@kit.NetworkKit` `WebSocket`，单线程事件循环 `ClientCore.ets` 与拉取式流（`ServerStream.next()`） |
+| **端到端加密实现** | Apple `CryptoKit`（X25519 + AES-256-GCM + SHA-256） | BouncyCastle 纯 Java X25519（兼容 Android API 24+）+ JCA AES-256-GCM / SHA-256 / HMAC | 原生 `@kit.CryptoArchitectureKit`（X25519 + AES-256-GCM + SHA-256 / HMAC，含空明文 GHASH 兼容层） |
+| **代码生成目标** | `--language swift`（`internal/codegen/swift.go`） | `--language kotlin`（`internal/codegen/kotlin.go`，含 Java `*Async` 包装） | `--language arkts`（`internal/codegen/arkts.go`，严格 ArkTS `JsonCodec<T>` 模型） |
+| **一致性测试注册** | `conformance/clients_swift.go`（`meshcall-swift/Tests`） | `conformance/clients_jvm.go`（`meshcall-jvm/meshcall/src/test`） | `conformance/clients_arkts.go`（`meshcall-arkts/tests`，42/42 全覆盖，0 跳过） |
 
 新增一套纯客户端运行时需要交付**四个组成部分**：
 

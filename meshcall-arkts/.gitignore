@@ -1,0 +1,13 @@
+oh_modules/
+meshcall/oh_modules/
+oh-package-lock.json5
+meshcall/oh-package-lock.json5
+build/
+meshcall/build/
+.hvigor/
+.test/
+meshcall/.test/
+BuildProfile.ets
+meshcall/BuildProfile.ets
+tests/.build/
+local.properties

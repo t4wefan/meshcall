@@ -234,7 +234,7 @@ meshcall --router unix:///tmp/mesh.sock router inspect     # Windows：pipe://me
 - **TypeScript**：`new Router({ unixPath: "/tmp/mesh.sock" })` 或 `new Router({ pipe: "mesh" })`（以及 `LocalRouter.start({ unixPath: ... })`）。
 - **Go**：`meshcall.NewRouter("unix:///tmp/mesh.sock")` / `meshcall.NewRouter("pipe://mesh")`，或 `meshcall.NewRouter(meshcall.WithUnixSocket(path))` / `meshcall.WithPipe(name)`。
 
-完整能力边界见[四层公开 API 与 6 运行时能力矩阵](architecture.md#四层公开-api-与-6-运行时能力矩阵)与[Router 传输协议](router.md#传输协议)。
+完整能力边界见[四层公开 API 与 7 运行时能力矩阵](architecture.md#四层公开-api-与-7-运行时能力矩阵)与[Router 传输协议](router.md#传输协议)。
 <!-- /mc:block -->
 
 <!-- mc:block id="guide.contracts-strict-di" -->

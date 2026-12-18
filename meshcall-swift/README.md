@@ -288,7 +288,7 @@ See [`docs/protocol.md#cluster-endpoint-discovery`](../docs/protocol.md#cluster-
 | **Payload validation** | `Codable` validation only (types, required keys, `null`; open enums) | Full JSON Schema validation in TS; Pydantic in Python; schema validation in Go |
 | **Platforms** | Apple platforms only (iOS `16+`, macOS `13+`); no Linux | Cross-platform (Linux, macOS, Windows) |
 
-See [`docs/architecture.md#6-runtime-feature-matrix`](../docs/architecture.md#6-runtime-feature-matrix) for the complete 6-runtime comparison.
+See [`docs/architecture.md#7-runtime-feature-matrix`](../docs/architecture.md#7-runtime-feature-matrix) for the complete 7-runtime comparison.
 <!-- /mc:block -->
 
 <!-- mc:block id="pkg.swift.verify-links" -->

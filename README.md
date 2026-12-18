@@ -22,7 +22,7 @@ MeshCall connects services and clients across **Python**, **TypeScript** (Node.j
 <!-- /mc:block -->
 
 <!-- mc:block id="readme.runtime-matrix" -->
-## 6-Runtime Capability Matrix
+## 7-Runtime Capability Matrix
 
 | Runtime | Min version | Role | Transports | Tunnels & E2E | Cluster `meshcall.router.v1.Endpoints/list` failover | Codegen target |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -32,8 +32,9 @@ MeshCall connects services and clients across **Python**, **TypeScript** (Node.j
 | Go (`meshcall-go`) | Go `1.26+` (`1.26.0`) | Client + Server + `LocalRouter` | `ws(s)`, `http(s)`, `unix`, `pipe`, Direct | Yes (built-in) | Client + Server | `--language go` |
 | Swift (`meshcall-swift`) | Swift `6.0` (iOS `16+` / macOS `13+`) | Client only | `ws(s)` | Yes (CryptoKit) | Client | `--language swift` |
 | JVM (`meshcall-jvm`) | JVM `11` / Kotlin `2.1+` / Android `minSdk 24` | Client only (Kotlin + Java `*Async`) | `ws(s)` (`16 MiB` outbound frame cap) | Yes (BouncyCastle X25519) | Client | `--language kotlin` |
+| ArkTS (`meshcall-arkts`) | HarmonyOS `5.0.0(12)`+ (Stage ArkTS) | Client only | `ws(s)` (`@kit.NetworkKit`) | Yes (`@kit.CryptoArchitectureKit`) | Client | `--language arkts` |
 
-See [Runtime Architecture — 6-runtime feature matrix](docs/architecture.md#6-runtime-feature-matrix) for the full comparison, including `CredentialSource`, interceptor scope, OpenTelemetry packages, `meta()` key casing, optional `null` handling, and default drain timeouts.
+See [Runtime Architecture — 7-runtime feature matrix](docs/architecture.md#7-runtime-feature-matrix) for the full comparison, including `CredentialSource`, interceptor scope, OpenTelemetry packages, `meta()` key casing, optional `null` handling, and default drain timeouts.
 <!-- /mc:block -->
 
 <!-- mc:block id="readme.install-ai" -->
@@ -65,6 +66,15 @@ includeBuild("path/to/meshcall/meshcall-jvm")
 // build.gradle.kts
 plugins { kotlin("plugin.serialization") }
 dependencies { implementation("io.github.t4wefan:meshcall:0.5.1") }
+```
+
+```json5
+// HarmonyOS 5.0.0(12)+ (ArkTS Stage HAR) — oh-package.json5
+{
+  "dependencies": {
+    "meshcall": "file:../meshcall/meshcall-arkts/meshcall"
+  }
+}
 ```
 
 The Python and TypeScript packages bundle platform `meshcall-router` and `meshcall` CLI binaries so `LocalRouter` and `meshcall` commands work immediately without separate downloads.
@@ -238,6 +248,7 @@ Per-call options use `client.withOptions({ timeoutMs: 5000, metadata: { tenant: 
 - **Go** ([`meshcall-go`](meshcall-go/README.md)): full client + server runtime with `LocalRouter`. Generate Go clients with `--language go --output internal/greeterclient`, and export Go service contracts with `meshcall.WriteContract`.
 - **Swift** ([`meshcall-swift`](meshcall-swift/README.md)): iOS `16+` / macOS `13+` client runtime with `Codable` models, `async` streams, `TunnelGrant`, and Noise E2E. Generate with `--language swift --output Sources/App/Generated`.
 - **Kotlin, Java & Android** ([`meshcall-jvm`](meshcall-jvm/README.md)): JVM `11` / Android `minSdk 24` client runtime with Kotlin coroutines/`Flow` and Java `CompletableFuture` (`*Async`) wrappers. Generate with `--language kotlin --package-name com.example.greeter --output app/src/main/kotlin/greeter`.
+- **HarmonyOS (ArkTS)** ([`meshcall-arkts`](meshcall-arkts/README.md)): HarmonyOS `5.0.0(12)`+ Stage HAR client runtime using native `@kit.CryptoArchitectureKit` and `@kit.NetworkKit`, with dynamic `CredentialSource` and strict-ArkTS models. Generate with `--language arkts --output entry/src/main/ets/generated`.
 <!-- /mc:block -->
 
 <!-- mc:block id="readme.cli-http-web" -->
@@ -296,7 +307,7 @@ const greeter = new GreeterClient(wsMesh);
 const httpMesh = new Mesh(new Router("https://router.example"), { token: "mk_…" });
 ```
 
-Accounts (`credentials`) stay server-side: `meshcall/web` accepts only `{ token }` or `{ tunnel }` (or a `CredentialSource` function). See [TypeScript SDK](meshcall-ts/README.md) and [Runtime Architecture — 6-runtime feature matrix](docs/architecture.md#6-runtime-feature-matrix).
+Accounts (`credentials`) stay server-side: `meshcall/web` accepts only `{ token }` or `{ tunnel }` (or a `CredentialSource` function). See [TypeScript SDK](meshcall-ts/README.md) and [Runtime Architecture — 7-runtime feature matrix](docs/architecture.md#7-runtime-feature-matrix).
 <!-- /mc:block -->
 
 <!-- mc:block id="readme.production-index" -->
@@ -345,6 +356,7 @@ uv run --project best-practice demo     # DI, TypeScript CLI, and Go client
 | **[Go SDK](meshcall-go/README.md)** | Go services, clients, DI, and contract export | [Go SDK 指南](meshcall-go/README.zh-CN.md) |
 | **[Swift SDK](meshcall-swift/README.md)** | iOS and macOS client runtime and Swift codegen | [Swift SDK 指南](meshcall-swift/README.zh-CN.md) |
 | **[JVM SDK](meshcall-jvm/README.md)** | Kotlin, Java, and Android client runtime and Kotlin codegen | [JVM SDK 指南](meshcall-jvm/README.zh-CN.md) |
+| **[HarmonyOS ArkTS SDK](meshcall-arkts/README.md)** | HarmonyOS Stage ArkTS client runtime and ArkTS codegen | [HarmonyOS ArkTS SDK 指南](meshcall-arkts/README.zh-CN.md) |
 | **[Contributing](CONTRIBUTING.md)** | Local checks, protocol-first workflow, conformance, docs blocks, and releases | [贡献指南](CONTRIBUTING.zh-CN.md) |
 
 ## Design Philosophy

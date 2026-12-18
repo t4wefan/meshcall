@@ -3,17 +3,17 @@
 
 **English** | [简体中文](zh-CN/client-runtimes.md)
 
-A **client-only runtime** lets applications written in another language *call* services on a MeshCall mesh without implementing service hosting, server registration, or `LocalRouter` management. It is the right shape for mobile, desktop, and embedded clients (iOS, macOS, Android, JVM desktop) that connect to an existing `Router` over `ws://` or `wss://`.
+A **client-only runtime** lets applications written in another language *call* services on a MeshCall mesh without implementing service hosting, server registration, or `LocalRouter` management. It is the right shape for mobile, desktop, and embedded clients (iOS, macOS, Android, HarmonyOS, JVM desktop) that connect to an existing `Router` over `ws://` or `wss://`.
 
-MeshCall already ships **two complete client-only reference runtimes** in this repository. Use both alongside [`docs/protocol.md`](protocol.md) and [`meshcall-ts/src/client.ts`](../meshcall-ts/src/client.ts) when building a third:
+MeshCall already ships **three complete client-only reference runtimes** in this repository. Use them alongside [`docs/protocol.md`](protocol.md) and [`meshcall-ts/src/client.ts`](../meshcall-ts/src/client.ts) when building another:
 
-| Dimension | `meshcall-swift/` (Apple platforms) | `meshcall-jvm/` (JVM & Android) |
-| --- | --- | --- |
-| **Target platforms & toolchain** | Swift `6.0`, iOS `16+` / macOS `13+` (`Package.swift`) | JVM `11` bytecode (built on JDK `17`), Kotlin `2.1+`, Java callers (`*Async`), Android `minSdk 24` |
-| **WebSocket & concurrency** | `URLSessionWebSocketTask`, single-actor core (`ClientCore.swift`), `async`/`await` + `AsyncSequence` | OkHttp `WebSocket` (shared `OkHttpClient` pool), Kotlin coroutines (`suspend` / `Flow`) + Java `CompletableFuture` / `StreamObserver` |
-| **E2E cryptography** | Apple `CryptoKit` (X25519 + AES-256-GCM + SHA-256) | BouncyCastle pure-Java X25519 (Android API 24+ compatible) + JCA AES-256-GCM / SHA-256 / HMAC |
-| **Codegen target** | `--language swift` (`internal/codegen/swift.go`) | `--language kotlin` (`internal/codegen/kotlin.go`, includes Java `*Async` wrappers) |
-| **Conformance registration** | `conformance/clients_swift.go` (`meshcall-swift/Tests`) | `conformance/clients_jvm.go` (`meshcall-jvm/meshcall/src/test`) |
+| Dimension | `meshcall-swift/` (Apple platforms) | `meshcall-jvm/` (JVM & Android) | `meshcall-arkts/` (HarmonyOS ArkTS) |
+| --- | --- | --- | --- |
+| **Target platforms & toolchain** | Swift `6.0`, iOS `16+` / macOS `13+` (`Package.swift`) | JVM `11` bytecode (built on JDK `17`), Kotlin `2.1+`, Java callers (`*Async`), Android `minSdk 24` | HarmonyOS `5.0.0(12)`+ Stage HAR (`ohpm` / `hvigorw`), headless Node + strict TS test harness |
+| **WebSocket & concurrency** | `URLSessionWebSocketTask`, single-actor core (`ClientCore.swift`), `async`/`await` + `AsyncSequence` | OkHttp `WebSocket` (shared `OkHttpClient` pool), Kotlin coroutines (`suspend` / `Flow`) + Java `CompletableFuture` / `StreamObserver` | `@kit.NetworkKit` `WebSocket`, single-threaded event-loop `ClientCore.ets` with pull streams (`ServerStream.next()`) |
+| **E2E cryptography** | Apple `CryptoKit` (X25519 + AES-256-GCM + SHA-256) | BouncyCastle pure-Java X25519 (Android API 24+ compatible) + JCA AES-256-GCM / SHA-256 / HMAC | Native `@kit.CryptoArchitectureKit` (X25519 + AES-256-GCM + SHA-256 / HMAC + empty-plaintext GHASH fallback) |
+| **Codegen target** | `--language swift` (`internal/codegen/swift.go`) | `--language kotlin` (`internal/codegen/kotlin.go`, includes Java `*Async` wrappers) | `--language arkts` (`internal/codegen/arkts.go`, strict-ArkTS `JsonCodec<T>` models) |
+| **Conformance registration** | `conformance/clients_swift.go` (`meshcall-swift/Tests`) | `conformance/clients_jvm.go` (`meshcall-jvm/meshcall/src/test`) | `conformance/clients_arkts.go` (`meshcall-arkts/tests`, 42/42 scenarios, 0 skipped) |
 
 Adding a new client-only runtime requires **four deliverables**:
 
