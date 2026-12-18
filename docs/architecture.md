@@ -15,14 +15,16 @@ Full-stack service definitions (no networking dependency):
                                                                  +--> go         (Go client file)
                                                                  +--> swift      (Swift 6 client file)
                                                                  +--> kotlin     (Kotlin + Java *Async file)
+                                                                 +--> arkts      (HarmonyOS ArkTS file)
 
-Six runtimes over the shared logical-frame protocol (meshcall/1):
+Seven runtimes over the shared logical-frame protocol (meshcall/1):
   Full-stack:   Python (meshcall-py: InlineLoop default; isolate_handlers=True -> WorkerLoop thread)
                 TypeScript Node (meshcall: MeshCallServer / MeshCallClient)
                 TypeScript Web  (meshcall/web: WebSocketTransport / HttpTransport + WebMeshCallServer)
                 Go              (meshcall-go: goroutine per call)
   Client-only:  Swift           (meshcall-swift: actor ClientCore)
                 JVM             (meshcall-jvm: Kotlin coroutines + Java *Async, OkHttp WebSocket)
+                ArkTS           (meshcall-arkts: strict ArkTS Stage HAR, @kit.NetworkKit + @kit.CryptoArchitectureKit)
         |
         v
 Logical-frame connection, bidirectional item credit, and per-call FIFO fair scheduler
@@ -40,16 +42,16 @@ Logical-frame connection, bidirectional item credit, and per-call FIFO fair sche
 <!-- /mc:block -->
 
 <!-- mc:block id="arch.four-layer-api" -->
-## The 4-layer API and 6-runtime capability matrix
+## The 4-layer API and 7-runtime capability matrix
 
 MeshCall organizes every runtime into four layers with strict separation of concerns:
 
-| Layer | Role | Python (`meshcall-py`) | TS Node (`meshcall`) | TS Web (`meshcall/web`) | Go (`meshcall-go`) | Swift (`meshcall-swift`) | JVM (`meshcall-jvm`) |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| **Layer 1** | Service & contract definition + low-level wire primitives | `@service`, `@query`, `@mutates`, `@stream`, `@dependency`, `meta` (`RpcServer`, `ClientBase`) | `@service`, `@query`, `@mutates`, `@stream`, `dependency`, `meta` (`MeshCallServer`, `MeshCallClient`) | `@service`, `@query`, `@mutates`, `@stream`, `dependency`, `meta` (`WebMeshCallServer`, `WebSocketTransport`, `HttpTransport`) | `ServiceMeta`, `NewService`, `Handle*`, `Dependency`, `Meta[T]` (`Server`, `Client`) | Client wire core (`ClientCore`, `MeshCallRPC`) | Client wire core (`MeshCallClient`, `MeshCallRpc`) |
-| **Layer 2** | Endpoint topology & local Router subprocess | `Router`, `LocalRouter` | `Router`, `LocalRouter` | `Router` (no `LocalRouter`) | `NewRouter`, `NewLocalRouter`, `StartLocalRouter` | `Router` (no `LocalRouter`) | `Router` (no `LocalRouter`) |
-| **Layer 3** | Peer runtime (shared connection, built-in services, mounting & lifecycle) | `Mesh` (`mount`, `run`, `serve`, `drain`, `registry`, `auth`, `tunnels`) | `Mesh` (`mount`, `serve`, `startServing`, `drain`, `registry`, `auth`, `tunnels`) | `Mesh` (`mount`, `serve`, `startServing`, `drain`, `registry`, `auth`, `tunnels`) | `Mesh` (`Mount`, `Run`, `Serve`, `StartServing`, `Drain`, `Registry()`, `Auth()`, `Tunnels()`) | `Mesh` (`connect`, `checkConnection`, `close`, `auth`, `tunnels`) | `Mesh` (`connect`, `checkConnection`, `close`, `registry`, `auth`, `tunnels`) |
-| **Layer 4** | Generated typed service clients | `<Service>Client(mesh)` | `new <Service>Client(mesh)` | `new <Service>Client(mesh)` | `New<Service>Client(mesh)` | `<Service>Client(mesh)` | `<Service>Client(mesh)` |
+| Layer | Role | Python (`meshcall-py`) | TS Node (`meshcall`) | TS Web (`meshcall/web`) | Go (`meshcall-go`) | Swift (`meshcall-swift`) | JVM (`meshcall-jvm`) | ArkTS (`meshcall-arkts`) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **Layer 1** | Service & contract definition + low-level wire primitives | `@service`, `@query`, `@mutates`, `@stream`, `@dependency`, `meta` (`RpcServer`, `ClientBase`) | `@service`, `@query`, `@mutates`, `@stream`, `dependency`, `meta` (`MeshCallServer`, `MeshCallClient`) | `@service`, `@query`, `@mutates`, `@stream`, `dependency`, `meta` (`WebMeshCallServer`, `WebSocketTransport`, `HttpTransport`) | `ServiceMeta`, `NewService`, `Handle*`, `Dependency`, `Meta[T]` (`Server`, `Client`) | Client wire core (`ClientCore`, `MeshCallRPC`) | Client wire core (`MeshCallClient`, `MeshCallRpc`) | Client wire core (`ClientCore`, `MeshCallRpc`) |
+| **Layer 2** | Endpoint topology & local Router subprocess | `Router`, `LocalRouter` | `Router`, `LocalRouter` | `Router` (no `LocalRouter`) | `NewRouter`, `NewLocalRouter`, `StartLocalRouter` | `Router` (no `LocalRouter`) | `Router` (no `LocalRouter`) | `Router` (no `LocalRouter`) |
+| **Layer 3** | Peer runtime (shared connection, built-in services, mounting & lifecycle) | `Mesh` (`mount`, `run`, `serve`, `drain`, `registry`, `auth`, `tunnels`) | `Mesh` (`mount`, `serve`, `startServing`, `drain`, `registry`, `auth`, `tunnels`) | `Mesh` (`mount`, `serve`, `startServing`, `drain`, `registry`, `auth`, `tunnels`) | `Mesh` (`Mount`, `Run`, `Serve`, `StartServing`, `Drain`, `Registry()`, `Auth()`, `Tunnels()`) | `Mesh` (`connect`, `checkConnection`, `close`, `auth`, `tunnels`) | `Mesh` (`connect`, `checkConnection`, `close`, `registry`, `auth`, `tunnels`) | `Mesh` (`connect`, `checkConnection`, `close`, `registry`, `auth`, `tunnels`) |
+| **Layer 4** | Generated typed service clients | `<Service>Client(mesh)` | `new <Service>Client(mesh)` | `new <Service>Client(mesh)` | `New<Service>Client(mesh)` | `<Service>Client(mesh)` | `<Service>Client(mesh)` | `new <Service>Client(mesh)` |
 
 ### Layer responsibilities
 
@@ -61,36 +63,37 @@ MeshCall organizes every runtime into four layers with strict separation of conc
    - **Automatic transport selection**: `Mesh` inspects the `Router` URL scheme and selects WebSocket (`ws(s)://`, `unix://`, `pipe://`) or HTTP v1 (`http(s)://`) automatically.
    - **Multiplexed clients & built-in Router services**: Any number of generated clients share one `Mesh` connection. Built-in services are exposed on `Mesh`:
      - `.registry`: `list()`, `describe(service)` (`meshcall.router.v1.Registry`; omitted in Swift).
-     - `.auth`: all 5 methods of `meshcall.router.v1.AuthService` — `whoami`, `issue_token` / `issueToken` / `IssueToken`, `revoke_token` / `revokeToken` / `RevokeToken`, `renew_token` / `renewToken` / `RenewToken`, and `list_tokens` / `listTokens` / `ListTokens`. **Caveat**: Swift exposes `auth.whoami()` only; JVM built-in clients are Kotlin `suspend` functions only (no Java `*Async` wrappers).
+     - `.auth`: all 5 methods of `meshcall.router.v1.AuthService` — `whoami`, `issue_token` / `issueToken` / `IssueToken`, `revoke_token` / `revokeToken` / `RevokeToken`, `renew_token` / `renewToken` / `RenewToken`, and `list_tokens` / `listTokens` / `ListTokens`. **Caveat**: Swift and ArkTS expose `auth.whoami()` only; JVM built-in clients are Kotlin `suspend` functions only (no Java `*Async` wrappers).
      - `.tunnels`: `open`, `revoke`, `list` (`meshcall.router.v1.TunnelService`).
    - **Service mounting & lifecycle**: `mesh.mount(*services, ...)` / `mesh.Mount(...)` attaches services to a WebSocket `Mesh`. `mesh.run()` / `mesh.Run()` blocks until `SIGINT` / `SIGTERM` and drains in-flight calls; `mesh.serve()` / `mesh.startServing()` / `mesh.StartServing(ctx)` starts serving asynchronously and drains on exit; `mesh.drain()` / `mesh.Drain(ctx)` drains explicitly.
 4. **Layer 4 (Generated Typed Clients & Constructor-Bound Targeting)**:
    - Generated clients wrap a `Mesh` and expose business parameters cleanly. Per-call control options (`timeout` / `timeoutMs`, `idle_timeout`, `metadata`, `idempotency_key` / `idempotencyKey`, `instance`) stay out of business parameter lists and are attached via `with_options` / `withOptions` / `WithOptions` (or optional trailing options arguments in TypeScript, Go, Swift, and Kotlin).
-   - **Constructor-bound targeted clients across all 5 targets**: A `targeted: true` service binds its target instance once in the generated client constructor, so the compiler enforces the target and no per-call option can override it:
+   - **Constructor-bound targeted clients across all 6 targets**: A `targeted: true` service binds its target instance once in the generated client constructor, so the compiler enforces the target and no per-call option can override it:
      - Python: `ActorClient(mesh, instance="a")`
      - TypeScript: `new ActorClient(mesh, "a")`
      - Go: `NewActorClient(mesh, "a")`
      - Swift: `ActorClient(mesh, instance: "a")`
      - Kotlin: `ActorClient(mesh, "a")`
+     - ArkTS: `new ActorClient(mesh, "a")`
 
-### 6-runtime feature matrix
+### 7-runtime feature matrix
 
-Every cell reflects verified source behavior across all six runtimes; cross-runtime differences and sharp edges are stated explicitly:
+Every cell reflects verified source behavior across all seven runtimes; cross-runtime differences and sharp edges are stated explicitly:
 
-| Capability | Python (`meshcall-py`) | TS Node (`meshcall`) | TS Web (`meshcall/web`) | Go (`meshcall-go`) | Swift (`meshcall-swift`) | JVM (`meshcall-jvm`) |
-| --- | --- | --- | --- | --- | --- | --- |
-| **Minimum runtime** | Python `>=3.11` | Node `>=20` (ESM; `await using` needs Node `24+`) | Modern browser / Edge (`WebSocket` + `fetch`) | Go `1.26.0` | Swift `6.0` (iOS `16+` / macOS `13+`) | JVM `11` / Android `minSdk 24` / Kotlin `2.1+` |
-| **Role** | Client + Server + `LocalRouter` | Client + Server + `LocalRouter` | Client + Server (`WebMeshCallServer`) | Client + Server + `LocalRouter` | Client only | Client only (Kotlin + Java `*Async`) |
-| **Transports & frame cap** | `ws(s)` / `http(s)` / `unix` / `pipe` / Direct (`64 MiB` default) | `ws(s)` / `http(s)` / `unix` / `pipe` / Direct (`64 MiB` default) | `ws(s)` (Client + Server) / `http(s)` (Client) (`64 MiB` default) | `ws(s)` / `http(s)` / `unix` / `pipe` / Direct (`64 MiB` default) | `ws(s)` only (`64 MiB` default) | `ws(s)` only (**outbound cap `16 MiB`** via OkHttp `OKHTTP_MAX_MESSAGE`, despite `64 MiB` default `maxFrameSize`) |
-| **Cluster `Endpoints/list` discovery** | Client + Server | Client + Server | **`WebMeshCallServer` only** (`WebSocketTransport` client does not discover edges) | Client + Server | Client | Client |
-| **Dynamic `CredentialSource`** | WS + HTTP + Server | WS + HTTP + Server | WS + HTTP + Server | WS + HTTP + Server | Static credentials only | Static credentials only |
-| **Built-in Router clients** | `registry`, `auth` (all 5), `tunnels` | `registry`, `auth` (all 5), `tunnels` | `registry`, `auth` (all 5), `tunnels` | `Registry`, `Auth` (all 5), `Tunnels` | `auth` (**`whoami` only**), `tunnels` (**no `registry`**) | `registry`, `auth` (all 5), `tunnels` (**Kotlin `suspend` only**, no Java `*Async`) |
-| **Client interceptors** | **WS only** (HTTP silently ignores) | **WS only** (HTTP silently ignores) | **None** (server interceptors on `WebMeshCallServer` only) | **WS only** (HTTP silently ignores) | Supported (`Void` return; `interceptor_skipped_next` guard) | Supported (`ClientInterceptor`) |
-| **OpenTelemetry** | `meshcall[otel]` | `meshcall/otel` | None | None built-in | None | None |
-| **Dependency injection (DI)** | Full (`@dependency`, `meta`, exit stack) | Full (`dependency`, `meta`, `DependencyScope`) | Full (`dependency`, `meta`, `DependencyScope`) | Full (`WithDependencies`, `Dependency`, `Meta[T]`) | N/A | N/A |
-| **`meta()` key lookup** | Case-insensitive (non-reserved) | **Case-sensitive** (exact match) | **Case-sensitive** (exact match) | Case-insensitive (non-reserved) | N/A | N/A |
-| **Optional non-nullable field given `null`** | **Rejected** (Pydantic) | **Treated as omitted** (`normalizeNullOptionals`) | **Treated as omitted** (`normalizeNullOptionals`) | **Rejected** (schema validator) | N/A | N/A |
-| **Default `drain_timeout`** | `30s` | `30s` | `30s` | **`10s`** (`WithDrainTimeout`) | N/A | N/A |
+| Capability | Python (`meshcall-py`) | TS Node (`meshcall`) | TS Web (`meshcall/web`) | Go (`meshcall-go`) | Swift (`meshcall-swift`) | JVM (`meshcall-jvm`) | ArkTS (`meshcall-arkts`) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **Minimum runtime** | Python `>=3.11` | Node `>=20` (ESM; `await using` needs Node `24+`) | Modern browser / Edge (`WebSocket` + `fetch`) | Go `1.26.0` | Swift `6.0` (iOS `16+` / macOS `13+`) | JVM `11` / Android `minSdk 24` / Kotlin `2.1+` | HarmonyOS `5.0.0(12)`+ (Stage ArkTS) |
+| **Role** | Client + Server + `LocalRouter` | Client + Server + `LocalRouter` | Client + Server (`WebMeshCallServer`) | Client + Server + `LocalRouter` | Client only | Client only (Kotlin + Java `*Async`) | Client only |
+| **Transports & frame cap** | `ws(s)` / `http(s)` / `unix` / `pipe` / Direct (`64 MiB` default) | `ws(s)` / `http(s)` / `unix` / `pipe` / Direct (`64 MiB` default) | `ws(s)` (Client + Server) / `http(s)` (Client) (`64 MiB` default) | `ws(s)` / `http(s)` / `unix` / `pipe` / Direct (`64 MiB` default) | `ws(s)` only (`64 MiB` default) | `ws(s)` only (**outbound cap `16 MiB`** via OkHttp `OKHTTP_MAX_MESSAGE`, despite `64 MiB` default `maxFrameSize`) | `ws(s)` only (`64 MiB` default via `@kit.NetworkKit`) |
+| **Cluster `Endpoints/list` discovery** | Client + Server | Client + Server | **`WebMeshCallServer` only** (`WebSocketTransport` client does not discover edges) | Client + Server | Client | Client | Client |
+| **Dynamic `CredentialSource`** | WS + HTTP + Server | WS + HTTP + Server | WS + HTTP + Server | WS + HTTP + Server | Static credentials only | Static credentials only | WS client (`CredentialSource`) |
+| **Built-in Router clients** | `registry`, `auth` (all 5), `tunnels` | `registry`, `auth` (all 5), `tunnels` | `registry`, `auth` (all 5), `tunnels` | `Registry`, `Auth` (all 5), `Tunnels` | `auth` (**`whoami` only**), `tunnels` (**no `registry`**) | `registry`, `auth` (all 5), `tunnels` (**Kotlin `suspend` only**, no Java `*Async`) | `registry`, `auth` (**`whoami` only**), `tunnels` |
+| **Client interceptors** | **WS only** (HTTP silently ignores) | **WS only** (HTTP silently ignores) | **None** (server interceptors on `WebMeshCallServer` only) | **WS only** (HTTP silently ignores) | Supported (`Void` return; `interceptor_skipped_next` guard) | Supported (`ClientInterceptor`) | Supported (`ClientInterceptor`; `interceptor_skipped_next` guard) |
+| **OpenTelemetry** | `meshcall[otel]` | `meshcall/otel` | None | None built-in | None | None | None |
+| **Dependency injection (DI)** | Full (`@dependency`, `meta`, exit stack) | Full (`dependency`, `meta`, `DependencyScope`) | Full (`dependency`, `meta`, `DependencyScope`) | Full (`WithDependencies`, `Dependency`, `Meta[T]`) | N/A | N/A | N/A |
+| **`meta()` key lookup** | Case-insensitive (non-reserved) | **Case-sensitive** (exact match) | **Case-sensitive** (exact match) | Case-insensitive (non-reserved) | N/A | N/A | N/A |
+| **Optional non-nullable field given `null`** | **Rejected** (Pydantic) | **Treated as omitted** (`normalizeNullOptionals`) | **Treated as omitted** (`normalizeNullOptionals`) | **Rejected** (schema validator) | N/A | N/A | N/A |
+| **Default `drain_timeout`** | `30s` | `30s` | `30s` | **`10s`** (`WithDrainTimeout`) | N/A | N/A | N/A |
 
 See [Optional vs. nullable fields](protocol.md#optional-vs-nullable-fields), [Cluster endpoint discovery](protocol.md#cluster-endpoint-discovery), and [Credential sources](protocol.md#credential-sources) for wire-level rules.
 <!-- /mc:block -->
@@ -125,13 +128,13 @@ Every method contract stores one request JSON Schema. TypeScript method decorato
 | `positional` | `input: { a: z.string(), b: z.int() }` (or `input: {}`) | `a, b` positionally in declared order | Non-injected parameters in signature order |
 | `single_schema` | `input: SomeSchema` | One value of `SomeSchema` without unpacking | Single model-typed parameter stays whole |
 
-In Go reflected services, exported method parameters after `ctx` and after removing registered dependency types form the request schema, with pointers and `omitempty` struct fields marked optional. The code generator (`meshcall generate`) reads the schema's property order and parameter names and mirrors them 1:1 across all five targets (`python`, `typescript`, `go`, `swift`, `kotlin`). Client-stream methods append the inbound stream iterable last; per-call options (`with_options` / trailing options) never pollute business parameter lists.
+In Go reflected services, exported method parameters after `ctx` and after removing registered dependency types form the request schema, with pointers and `omitempty` struct fields marked optional. The code generator (`meshcall generate`) reads the schema's property order and parameter names and mirrors them 1:1 across all six targets (`python`, `typescript`, `go`, `swift`, `kotlin`, `arkts`). Client-stream methods append the inbound stream iterable last; per-call options (`with_options` / trailing options) never pollute business parameter lists.
 <!-- /mc:block -->
 
 <!-- mc:block id="arch.execution-loops" -->
 ## Execution models and access logging
 
-### Execution models across all 6 runtimes
+### Execution models across all 7 runtimes
 
 - **Python (`meshcall-py`)**:
   - **Default inline execution (`InlineLoop`)**: `RpcServer` runs handlers on the same event loop that called `await server.start()`, `mesh.serve()`, or `mesh.run()` — the loop that also owns WebSocket frame I/O, call state, deadlines, cancellation, item credit, and terminal-frame arbitration. Handlers can therefore share application async clients, pools, and locks (`asyncpg`, `redis.asyncio`, `httpx`, another `Mesh`) bound to that loop. Never block this loop synchronously; offload blocking work with `asyncio.to_thread`.
@@ -144,8 +147,9 @@ In Go reflected services, exported method parameters after `ctx` and after remov
 - **Go (`meshcall-go`)**: Each incoming call runs in its own goroutine with a `*meshcall.Context` embedding a `context.Context` cancelled on timeout, `call.cancel`, or connection drop. Endpoints accept `ws(s)://`, `http(s)://`, `unix:///path`, and `pipe://NAME`.
 - **Swift (`meshcall-swift`)**: A Swift 6 `actor ClientCore` serializes connection state, active call tables, item credit, keepalive timers, E2E sessions, and reconnect scheduling under strict `Sendable` isolation over `URLSessionWebSocketTask`.
 - **JVM (`meshcall-jvm`)**: Built on Kotlin coroutines structured concurrency over a shared OkHttp WebSocket transport, paired with `CompletableFuture`-returning `*Async` wrappers for Java callers.
+- **ArkTS (`meshcall-arkts`)**: Strict-ArkTS single-threaded event-loop `ClientCore` with serial async E2E seal chaining over `@kit.NetworkKit` WebSocket and native `@kit.CryptoArchitectureKit` cryptography.
 
-All six runtimes connect to the same Go `meshcall-router`; `LocalRouter` launches it as a child process in Python, TypeScript Node, and Go. See [Router architecture and operations](router.md).
+All seven runtimes connect to the same Go `meshcall-router`; `LocalRouter` launches it as a child process in Python, TypeScript Node, and Go. See [Router architecture and operations](router.md).
 
 ### Single-arbitration-point access logging
 
@@ -306,7 +310,7 @@ MeshCall verifies runtime parity through two executable conformance tracks plus 
    - Starts a real in-process Go Router, spawns a runtime's server fixture (`meshcall-py/conformance/fixture.py`, `meshcall-ts/conformance/fixture.ts`, or `meshcall-go/conformance/fixture`), and drives scripted raw-frame scenarios: registration shape, unary round trips, error pass-through, bidirectional item credit (including 1-item prefetch at exhaustion), server-side `timeout_ms` and `idle_timeout_ms`, cancellation propagation, metadata and trailers, keepalive within the Router idle window, re-registration after Router restart, graceful drain, tunnels, and E2E sealing.
    - Run with `meshcall-conformance --fixture "<fixture command>"` over both TCP and OS-local transports (`--transport tcp` and `--transport local`). `scripts/check.sh conformance` runs all three fixtures over both transports (and runs in CI).
 2. **Client conformance ([`meshcall-router/conformance/CLIENTS.md`](../meshcall-router/conformance/CLIENTS.md))**:
-   - Tests client-only runtimes (`meshcall-swift`, `meshcall-jvm`, and any runtime registered in `ClientRuntimes`) against a shared test harness started via `meshcall-conformance env --fixture "<fixture command>"` (using the Go fixture by default, backed by a Router and a controllable TCP proxy supporting stdin commands `restart_router`, `pause_router`, `resume_router`, `restart_fixture`, `stop_fixture`, `start_fixture`, and `stop`).
+   - Tests client-only runtimes (`meshcall-swift`, `meshcall-jvm`, `meshcall-arkts`, and any runtime registered in `ClientRuntimes`) against a shared test harness started via `meshcall-conformance env --fixture "<fixture command>"` (using the Go fixture by default, backed by a Router and a controllable TCP proxy supporting stdin commands `restart_router`, `pause_router`, `resume_router`, `restart_fixture`, `stop_fixture`, `start_fixture`, and `stop`).
    - Defines **42 `ClientScenarios`** in `meshcall-router/conformance/clients.go` covering unary, validation, retries, targeted calls, streaming credit, cancellation, deadlines, liveness, reconnects, cluster endpoint discovery, tunnels, and E2E `NK`/`IK`/`IKpsk2` pairing and recovery.
    - Each runtime marks its tests with `// conformance-scenario: <id>`; `TestClientRuntimesCoverEveryScenario` runs in `go test ./conformance` (and CI) and fails whenever any registered runtime misses a scenario or references an unknown ID. See [Adding a client runtime](client-runtimes.md).
 3. **Cross-language generated-client interop (`meshcall-py/tests/test_multilang_interop.py`)**:

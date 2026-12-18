@@ -8,9 +8,10 @@ A typed, streaming RPC framework whose runtimes must behave identically:
 `meshcall-py/` (Python), `meshcall-ts/` (TypeScript) and `meshcall-go/` (Go),
 plus `meshcall-router/` (Go; the standalone Router that all peers connect
 to, the `meshcall` CLI, the client generators and the conformance suite),
-`meshcall-swift/` (Swift; a client-only runtime for iOS and macOS apps)
-and `meshcall-jvm/` (Kotlin, callable from Java; a client-only runtime for
-Android and the JVM).
+`meshcall-swift/` (Swift; a client-only runtime for iOS and macOS apps),
+`meshcall-jvm/` (Kotlin, callable from Java; a client-only runtime for
+Android and the JVM),
+and `meshcall-arkts/` (ArkTS; a client-only runtime for HarmonyOS API 12+).
 `docs/protocol.md` is the contract between them; `docs/architecture.md`
 explains the runtime design; `docs/router.md` the Router;
 `docs/client-runtimes.md` what a new client runtime (such as the JVM) needs.
@@ -91,7 +92,7 @@ change a generator, update the expected files in the same commit, then
 
 ```bash
 scripts/check.sh          # everything CI runs: router build, Go, Python, TS, demos, drift, docs
-scripts/check.sh py demos # some parts: go | py | ts | swift | jvm | demos | drift | docs | conformance
+scripts/check.sh py demos # some parts: go | py | ts | swift | jvm | arkts | demos | drift | docs | conformance
 scripts/regenerate.sh     # rewrite all checked-in generated clients (or name targets)
 ```
 
@@ -152,7 +153,7 @@ Tests: `meshcall-py/tests/test_*.py` (one topic per file; `test_timing.py`,
   `<type>/<domain>/<topic>`. `type` matches the commit type (`feat`, `fix`,
   `docs`, `test`, `build`, `refactor`, `chore`); `domain` is where the change
   lives: `go` (`meshcall-router/`: Router, CLI, codegen, conformance), `py`
-  (`meshcall-py/`), `ts` (`meshcall-ts/`), `gort` (`meshcall-go/`), `swift` (`meshcall-swift/`), `jvm` (`meshcall-jvm/`), `docs`, `ci` (workflows,
+  (`meshcall-py/`), `ts` (`meshcall-ts/`), `gort` (`meshcall-go/`), `swift` (`meshcall-swift/`), `jvm` (`meshcall-jvm/`), `arkts` (`meshcall-arkts/`), `docs`, `ci` (workflows,
   `scripts/`, release), `demo` (`demo/`, `best-practice/`), `skill`; join
   several with `+`. Examples: `feat/go+py+ts/windows-pipes`,
   `fix/ts/reconnect-race`, `docs/docs/http-calls`.

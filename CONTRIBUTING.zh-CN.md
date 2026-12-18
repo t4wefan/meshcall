@@ -7,12 +7,13 @@
 
 | 目录 | 内容说明 | 最低工具链与检查命令 |
 | --- | --- | --- |
-| `meshcall-router/` | 独立 Go `Router`、`meshcall` CLI、5 目标代码生成器、一致性测试运行器 | Go `1.26.0`、`gofmt`、`go vet`、`go test -race` |
+| `meshcall-router/` | 独立 Go `Router`、`meshcall` CLI、6 目标代码生成器、一致性测试运行器 | Go `1.26.0`、`gofmt`、`go vet`、`go test -race` |
 | `meshcall-go/` | Go 全栈运行时（服务定义、客户端、依赖注入、一致性测试固件） | Go `1.26.0`、`gofmt`、`go vet`、`go test -race` |
 | `meshcall-py/` | Python 全栈运行时、契约导出器、`meshcall` CLI 启动器 | Python `>=3.11`、`uv`、`ruff`、`pyright`、`pytest` |
 | `meshcall-ts/` | TypeScript Node（`meshcall`）与浏览器/边缘运行时（`meshcall/web`）、启动器 | Node `>=20`、Yarn 1、`tsc`、`node --test` |
 | `meshcall-swift/` | Swift 纯客户端运行时（iOS `16+` / macOS `13+`，SwiftPM） | Swift `6.0`、macOS 上的 Xcode（`swift test`、iOS 模拟器构建） |
 | `meshcall-jvm/` | Kotlin / Java / Android 纯客户端运行时（JVM `11` 字节码、Kotlin `2.1+`、`minSdk 24`） | JDK `17`、Gradle（`./gradlew build`） |
+| `meshcall-arkts/` | HarmonyOS ArkTS 纯客户端运行时（API `12+`，Stage HAR） | Node `>=20`、Go `1.26.0`（安装 DevEco Studio `ohpm`/`hvigorw` 后可构建 HAR 并运行 `ohosTest`） |
 | `skills/meshcall/` | 由 `meshcall init` 安装的 `SKILL.md` 源文件（镜像至 `meshcall-router/internal/skill/SKILL.md`） | `scripts/regenerate.sh skill` |
 | `docs/` | 双语权威 SSOT 规范与指南（`docs/*.md` 与 `docs/zh-CN/*.md`） | Node `>=20`、`scripts/docs-blocks.mjs` |
 | `demo/`、`best-practice/` | 可运行的端到端示例（独立的 `uv`、Yarn、Go 与 Swift 项目） | `scripts/check.sh demos`（`MESHCALL_STRICT=1`） |
@@ -24,7 +25,7 @@
 所有运行时与 `Router` 必须保持完全一致的逻辑帧、错误码、`details` 键、关闭码、超时与重连语义。任何行为或协议改动请严格按以下顺序推进：
 
 1. **先改协议规范**：动手写实现代码前，先同步更新 [`docs/protocol.md`](docs/protocol.md) 与 [`docs/zh-CN/protocol.md`](docs/zh-CN/protocol.md)。切勿只在单一运行时中自行新增错误码、`details.reason` 或帧字段。
-2. **跨运行时同步落地**：全栈特性须在 `meshcall-router/`、`meshcall-go/`、`meshcall-py/` 与 `meshcall-ts/` 中同步实现；涉及客户端行为改动时，一并更新纯客户端运行时（`meshcall-swift/`、`meshcall-jvm/`）。如需新增语言 SDK，见 [新增纯客户端运行时](docs/zh-CN/client-runtimes.md)。
+2. **跨运行时同步落地**：全栈特性须在 `meshcall-router/`、`meshcall-go/`、`meshcall-py/` 与 `meshcall-ts/` 中同步实现；涉及客户端行为改动时，一并更新纯客户端运行时（`meshcall-swift/`、`meshcall-jvm/`、`meshcall-arkts/`）。如需新增语言 SDK，见 [新增纯客户端运行时](docs/zh-CN/client-runtimes.md)。
 3. **补充一致性测试覆盖**：
    - 服务端与协议场景位于 `meshcall-router/conformance/scenarios.go`（固件契约见 [`meshcall-router/conformance/FIXTURE.md`](meshcall-router/conformance/FIXTURE.md)），同时覆盖 `tcp` 与 `local`（Unix 套接字 / 命名管道）传输。
    - 纯客户端运行时场景位于 `meshcall-router/conformance/clients.go`（测试环境协议见 [`meshcall-router/conformance/CLIENTS.md`](meshcall-router/conformance/CLIENTS.md)）。
@@ -45,11 +46,11 @@ node scripts/docs-blocks.mjs lock
 `scripts/check.sh` 执行与 CI 完全一致的检查流程，会自动构建 `meshcall-router` 与 `meshcall`，导出 `MESHCALL_ROUTER_BINARY` 与 `MESHCALL_RUN_INTEROP=1`，并在 `MESHCALL_STRICT=1` 下运行全部示例：
 
 ```bash
-scripts/check.sh                  # 运行以下全部 9 项检查
+scripts/check.sh                  # 运行以下全部 10 项检查
 scripts/check.sh py demos drift   # 仅运行指定部分
 ```
 
-全部 9 个可选检查项如下：
+全部 10 个可选检查项如下：
 
 | 检查项 | 执行内容 |
 | --- | --- |
@@ -58,6 +59,7 @@ scripts/check.sh py demos drift   # 仅运行指定部分
 | `ts` | 在 `meshcall-ts/` 中运行 `yarn check`（`tsc --noEmit`）与 `yarn test` |
 | `swift` | `swift build`、对接 Go 固件的 `swift test`、iOS 模拟器构建、Swift golden 类型检查与 `demo/ts2swift`（非 macOS 或无 Xcode 时自动跳过） |
 | `jvm` | 在 `meshcall-jvm/` 中运行 `./gradlew --no-daemon --quiet build`，含测试与 Kotlin golden 编译（无 JDK `17` 时自动跳过） |
+| `arkts` | 执行严格 ArkTS 静态规则检查、运行时与全部 golden `client.ets` 严格编译、Noise 测试向量、42 项在线一致性测试，并在检测到 `hvigorw` 时自动构建 HAR |
 | `demos` | 在 `MESHCALL_STRICT=1` 下运行全部 `demo/*` 与 `best-practice/`（任何契约告警即失败） |
 | `drift` | 运行 `scripts/regenerate.sh --check`，校验入库生成客户端与 `SKILL.md` 镜像无漂移 |
 | `docs` | 运行 `node --test scripts/docs-blocks.test.mjs` 与 `node scripts/docs-blocks.mjs check --strict-symbols` |
@@ -81,7 +83,7 @@ node scripts/docs-blocks.mjs check --strict-symbols
 
 - 从最新 `main` 切出分支，命名格式为 `<type>/<domain>/<topic>`：
   - `type`：`feat`、`fix`、`docs`、`test`、`build`、`refactor` 或 `chore`。
-  - `domain`：`go`（`meshcall-router/`）、`py`（`meshcall-py/`）、`ts`（`meshcall-ts/`）、`gort`（`meshcall-go/`）、`swift`（`meshcall-swift/`）、`jvm`（`meshcall-jvm/`）、`docs`、`ci`、`demo` 或 `skill`；跨多个目录时用 `+` 连接（例如 `feat/go+py+ts/windows-pipes`、`fix/ts/reconnect-race`、`docs/docs/http-calls`）。
+  - `domain`：`go`（`meshcall-router/`）、`py`（`meshcall-py/`）、`ts`（`meshcall-ts/`）、`gort`（`meshcall-go/`）、`swift`（`meshcall-swift/`）、`jvm`（`meshcall-jvm/`）、`arkts`（`meshcall-arkts/`）、`docs`、`ci`、`demo` 或 `skill`；跨多个目录时用 `+` 连接（例如 `feat/go+py+ts/windows-pipes`、`fix/ts/reconnect-race`、`docs/docs/http-calls`）。
 - 提交信息遵循带作用域的 Conventional Commits：`type(scope): summary`（例如 `fix(ts): ...`、`feat(router): ...`、`docs(protocol): ...`）。每次提交只包含一个逻辑变更，并用 `Closes #N` 关联议题。
 - 每个 Pull Request 只做一件事，合并后删除分支。禁止提交凭据、令牌、`.env` 文件或与任务无关的本地调试产物。
 

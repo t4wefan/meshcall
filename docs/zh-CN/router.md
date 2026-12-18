@@ -143,7 +143,7 @@ Router 在内存中维护四张核心表：
 各实例持有独立状态的服务应声明 `targeted: true`（Python `@service(..., targeted=True)`、TypeScript `@service(name, { targeted: true })`、Go `WithTargeted(true)`）：
 - 该服务的所有实例在 `targeted` 标志上必须保持一致。
 - 未带 `instance_id` 的 `call.open` 在路由前即以不可重试的 `invalid_argument`（`instance_required`）拒绝。
-- 全部 5 个代码生成目标（`python`、`typescript`、`go`、`swift`、`kotlin`）的生成客户端均在构造期绑定 `instance`（如 `ActorClient(mesh, "a")`、`new ActorClient(mesh, "a")`、`NewClient(mesh, "a")`、`ActorClient(mesh: mesh, instance: "a")`），编译期杜绝漏传或单次调用误改目标。
+- 全部 6 个代码生成目标（`python`、`typescript`、`go`、`swift`、`kotlin`、`arkts`）的生成客户端均在构造期绑定 `instance`（如 `ActorClient(mesh, "a")`、`new ActorClient(mesh, "a")`、`NewClient(mesh, "a")`、`ActorClient(mesh: mesh, instance: "a")`），编译期杜绝漏传或单次调用误改目标。
 - `meshcall router inspect` 会标注 `[targeted]`，`meshcall call ... --instance ID` 可直接点名调用。
 <!-- /mc:block -->
 
@@ -619,7 +619,7 @@ await issuerMesh.auth.revokeToken(issued.token_id);
 | `router inspect` | `[service]` | 列出已注册服务、实例健康度（`inflight`、上限、`node`、`breaker`、`draining`）、方法（含 `on:` 子集标注），以及本人的 `tunnels`、`tokens`（含已过期但仍持有连接的令牌）与 `cluster` 状态。传入 `[service]` 时输出完整契约。 |
 | `call` | `svc.method ['{json}']` `--metadata k=v`（可重复） `--idempotency-key K` `--idle-timeout D` `--instance ID` `--stdin`（别名 `--items-from-stdin`） `--http` | 调用任意方法（`server_stream` 每条输出一行 JSON；`--stdin` 按行读取 JSON 供给 `client_stream` 与 `duplex`；`--http` 经 `/v1/call/` 调用并拒绝 `duplex`）。**E2E 隧道区分**：`mtun_e2e.` 可用于 `router inspect`，但 `call` 会在本地直接拒绝，防止未加密数据发出（请改用传入 `e2e_key` 的运行时）。 |
 | `token renew` | `TOKEN_ID --ttl DURATION` | 调用 `AuthService/renew_token`（`>= 1s`，向上取整至整秒），不换密钥不断连。 |
-| `generate` | `<contract.json\|module:Class> --output PATH`（短标志 `-o`） `[--language python\|typescript\|go\|swift\|kotlin]` `[--single-file]` `[--service NAME]` `[--class-name N]` `[--package-name N]` `[--package-version V]` `[--runtime-import M]` `[--runtime-version V]` `[--meshcall-requirement R]` | 生成强类型客户端（默认 `--language python`）。`go`（`.go` 结尾写该文件，否则 `PATH/client.go`，默认包名 `<last>client`）、`swift`（`.swift` 结尾写该文件，否则 `PATH/<Client>.swift`）与 `kotlin`（`.kt` 结尾写该文件，否则 `PATH/<Client>.kt`，默认包名 `<last>client`）始终生成单文件；`python` 与 `typescript` 默认生成完整包，加 `--single-file` 改为单文件。`module:Class` 通过 `MESHCALL_PYTHON`（`uv run meshcall` 自动设置）导出 Python 契约；不直接接受 `.ts` 源文件（请先通过 `writeContract` / `meshcall.WriteContract` 导出）。 |
+| `generate` | `<contract.json\|module:Class> --output PATH`（短标志 `-o`） `[--language python\|typescript\|go\|swift\|kotlin\|arkts]` `[--single-file]` `[--service NAME]` `[--class-name N]` `[--package-name N]` `[--package-version V]` `[--runtime-import M]` `[--runtime-version V]` `[--meshcall-requirement R]` | 生成强类型客户端（默认 `--language python`）。`go`（`.go` 结尾写该文件，否则 `PATH/client.go`，默认包名 `<last>client`）、`swift`（`.swift` 结尾写该文件，否则 `PATH/<Client>.swift`）、`kotlin`（`.kt` 结尾写该文件，否则 `PATH/<Client>.kt`，默认包名 `<last>client`）与 `arkts`（`.ets` 结尾写该文件，否则 `PATH/<Client>.ets`）始终生成单文件；`python` 与 `typescript` 默认生成完整包，加 `--single-file` 改为单文件。`module:Class` 通过 `MESHCALL_PYTHON`（`uv run meshcall` 自动设置）导出 Python 契约；不直接接受 `.ts` 源文件（请先通过 `writeContract` / `meshcall.WriteContract` 导出）。 |
 | `export` | `module:Class --output contract.json`（`-o`） | 通过 `MESHCALL_PYTHON` 导出 Python 服务的跨语言可移植契约。 |
 | `init` | `[dir] [--agent universal\|claude\|cursor\|copilot\|windsurf\|all] [--force]` | 向项目安装官方 MeshCall 编码 Agent Skill 与带标记的指令段落（`--agent` 可重复或逗号分隔；别名：`agents`/`codex`/`antigravity`/`gemini`/`opencode`/`default` → `universal`，`claude-code` → `claude`，`github-copilot` → `copilot`）。重复运行幂等；若本地修改过 Skill 文件则默认保留，加 `--force` 覆盖。 |
 | `version` | — | 打印 `meshcall <version>`。 |

@@ -323,7 +323,7 @@ See [`docs/protocol.md#cluster-endpoint-discovery`](../docs/protocol.md#cluster-
 | **X25519 on Android API 24–32** | Calls BouncyCastle's pure-Java RFC 7748 `X25519` directly without registering a JCA Provider (avoiding clashes with Android's built-in provider; JCA `XDH` requires Android API 33+). AES-256-GCM, SHA-256, and HMAC use JCA on all API 24+ levels | Platform/stdlib crypto |
 | **Payload validation** | Validates by decoding through `kotlinx.serialization` (`MeshCallJson`), throwing `ProtocolErrorException` (`invalid_response` / `invalid_output_item`), not full JSON Schema keyword validation | Full JSON Schema validation in TS; Pydantic in Python; schema validation in Go |
 
-See [`docs/architecture.md#6-runtime-feature-matrix`](../docs/architecture.md#6-runtime-feature-matrix) for the complete 6-runtime comparison.
+See [`docs/architecture.md#7-runtime-feature-matrix`](../docs/architecture.md#7-runtime-feature-matrix) for the complete 7-runtime comparison.
 <!-- /mc:block -->
 
 <!-- mc:block id="pkg.jvm.verify-links" -->

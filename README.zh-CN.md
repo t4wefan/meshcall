@@ -22,7 +22,7 @@ MeshCall 通过单一逻辑协议（`meshcall/1`）连接 **Python**、**TypeScr
 <!-- /mc:block -->
 
 <!-- mc:block id="readme.runtime-matrix" -->
-## 6 运行时能力矩阵
+## 7 运行时能力矩阵
 
 | 运行时 | 最低版本 | 角色 | 传输协议 | 隧道与 E2E | 集群 `meshcall.router.v1.Endpoints/list` 故障转移 | 代码生成目标 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -32,8 +32,9 @@ MeshCall 通过单一逻辑协议（`meshcall/1`）连接 **Python**、**TypeScr
 | Go（`meshcall-go`） | Go `1.26+`（`1.26.0`） | Client + Server + `LocalRouter` | `ws(s)`、`http(s)`、`unix`、`pipe`、Direct | 支持（内置） | Client + Server | `--language go` |
 | Swift（`meshcall-swift`） | Swift `6.0`（iOS `16+` / macOS `13+`） | 纯客户端 | `ws(s)` | 支持（CryptoKit） | Client | `--language swift` |
 | JVM（`meshcall-jvm`） | JVM `11` / Kotlin `2.1+` / Android `minSdk 24` | 纯客户端（Kotlin + Java `*Async`） | `ws(s)`（出站帧上限 `16 MiB`） | 支持（BouncyCastle X25519） | Client | `--language kotlin` |
+| ArkTS（`meshcall-arkts`） | HarmonyOS `5.0.0(12)`+（Stage ArkTS） | 纯客户端 | `ws(s)`（`@kit.NetworkKit`） | 支持（`@kit.CryptoArchitectureKit`） | Client | `--language arkts` |
 
-完整能力对比与跨运行时差异（含 `CredentialSource`、拦截器作用范围、OpenTelemetry 集成包、`meta()` 键名大小写、可选字段 `null` 语义及默认排空超时）见 [运行时架构设计 — 6 运行时能力矩阵](docs/zh-CN/architecture.md#6-运行时能力矩阵)。
+完整能力对比与跨运行时差异（含 `CredentialSource`、拦截器作用范围、OpenTelemetry 集成包、`meta()` 键名大小写、可选字段 `null` 语义及默认排空超时）见 [运行时架构设计 — 7 运行时能力矩阵](docs/zh-CN/architecture.md#7-运行时能力矩阵)。
 <!-- /mc:block -->
 
 <!-- mc:block id="readme.install-ai" -->
@@ -65,6 +66,15 @@ includeBuild("path/to/meshcall/meshcall-jvm")
 // build.gradle.kts
 plugins { kotlin("plugin.serialization") }
 dependencies { implementation("io.github.t4wefan:meshcall:0.5.1") }
+```
+
+```json5
+// HarmonyOS 5.0.0(12)+（ArkTS Stage HAR）— oh-package.json5
+{
+  "dependencies": {
+    "meshcall": "file:../meshcall/meshcall-arkts/meshcall"
+  }
+}
 ```
 
 Python 与 TypeScript 安装包均内置对应平台的 `meshcall-router` 与 `meshcall` CLI 二进制，`LocalRouter` 与命令行工具开箱即用，无需额外下载。
@@ -238,6 +248,7 @@ for await (const tick of client.countdown(3)) {
 - **Go**（[`meshcall-go`](meshcall-go/README.zh-CN.md)）：包含客户端、服务端与 `LocalRouter` 的完整运行时。使用 `--language go --output internal/greeterclient` 生成 Go 客户端，使用 `meshcall.WriteContract` 导出 Go 服务契约。
 - **Swift**（[`meshcall-swift`](meshcall-swift/README.zh-CN.md)）：面向 iOS `16+` / macOS `13+` 的纯客户端运行时，提供 `Codable` 模型、`async` 流、`TunnelGrant` 与 Noise E2E。使用 `--language swift --output Sources/App/Generated` 生成客户端。
 - **Kotlin、Java 与 Android**（[`meshcall-jvm`](meshcall-jvm/README.zh-CN.md)）：面向 JVM `11` / Android `minSdk 24` 的纯客户端运行时，提供 Kotlin 协程/`Flow` 与 Java `CompletableFuture`（`*Async`）接口。使用 `--language kotlin --package-name com.example.greeter --output app/src/main/kotlin/greeter` 生成客户端。
+- **HarmonyOS（ArkTS）**（[`meshcall-arkts`](meshcall-arkts/README.zh-CN.md)）：面向 HarmonyOS `5.0.0(12)`+ 的 Stage HAR 纯客户端运行时，基于原生 `@kit.CryptoArchitectureKit` 与 `@kit.NetworkKit`，支持动态 `CredentialSource` 与严格 ArkTS 强类型模型。使用 `--language arkts --output entry/src/main/ets/generated` 生成客户端。
 <!-- /mc:block -->
 
 <!-- mc:block id="readme.cli-http-web" -->
@@ -296,7 +307,7 @@ const greeter = new GreeterClient(wsMesh);
 const httpMesh = new Mesh(new Router("https://router.example"), { token: "mk_…" });
 ```
 
-账号密码凭据（`credentials`）仅限服务端使用：`meshcall/web` 只接受 `{ token }` 或 `{ tunnel }`（以及动态 `CredentialSource` 函数）。详见 [TypeScript SDK 指南](meshcall-ts/README.zh-CN.md) 与 [运行时架构设计 — 6 运行时能力矩阵](docs/zh-CN/architecture.md#6-运行时能力矩阵)。
+账号密码凭据（`credentials`）仅限服务端使用：`meshcall/web` 只接受 `{ token }` 或 `{ tunnel }`（以及动态 `CredentialSource` 函数）。详见 [TypeScript SDK 指南](meshcall-ts/README.zh-CN.md) 与 [运行时架构设计 — 7 运行时能力矩阵](docs/zh-CN/architecture.md#7-运行时能力矩阵)。
 <!-- /mc:block -->
 
 <!-- mc:block id="readme.production-index" -->
@@ -345,6 +356,7 @@ uv run --project best-practice demo     # 依赖注入、TypeScript CLI 与 Go �
 | **[Go SDK 指南](meshcall-go/README.zh-CN.md)** | Go 服务端、客户端、依赖注入与契约导出 | [Go SDK](meshcall-go/README.md) |
 | **[Swift SDK 指南](meshcall-swift/README.zh-CN.md)** | iOS 与 macOS 客户端运行时与 Swift 代码生成 | [Swift SDK](meshcall-swift/README.md) |
 | **[JVM SDK 指南](meshcall-jvm/README.zh-CN.md)** | Kotlin、Java 与 Android 客户端运行时与 Kotlin 代码生成 | [JVM SDK](meshcall-jvm/README.md) |
+| **[HarmonyOS ArkTS SDK 指南](meshcall-arkts/README.zh-CN.md)** | HarmonyOS Stage ArkTS 客户端运行时与 ArkTS 代码生成 | [HarmonyOS ArkTS SDK](meshcall-arkts/README.md) |
 | **[贡献指南](CONTRIBUTING.zh-CN.md)** | 本地验证、协议优先流程、一致性测试、文档块校对与发布清单 | [Contributing](CONTRIBUTING.md) |
 
 ## 设计哲学

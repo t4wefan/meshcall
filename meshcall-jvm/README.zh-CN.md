@@ -323,7 +323,7 @@ override fun onResume() {
 | **Android API 24–32 上的 X25519** | 直接调用 BouncyCastle 纯 Java RFC 7748 `X25519`，不注册 JCA Provider（避免与 Android 内置 Provider 冲突；JCA `XDH` 需 Android API 33+）。AES-256-GCM、SHA-256 与 HMAC 在全部 API 24+ 均直接使用 JCA | 平台/标准库加密 |
 | **载荷校验** | 通过 `kotlinx.serialization`（`MeshCallJson`）解码校验，不匹配时抛出 `ProtocolErrorException`（`invalid_response` / `invalid_output_item`），不执行完整 JSON Schema 关键字校验 | TS 支持完整 JSON Schema 校验；Python 使用 Pydantic；Go 执行 Schema 校验 |
 
-完整 6 运行时能力对比见 [`docs/zh-CN/architecture.md#6-运行时能力矩阵`](../docs/zh-CN/architecture.md#6-运行时能力矩阵)。
+完整 7 运行时能力对比见 [`docs/zh-CN/architecture.md#7-运行时能力矩阵`](../docs/zh-CN/architecture.md#7-运行时能力矩阵)。
 <!-- /mc:block -->
 
 <!-- mc:block id="pkg.jvm.verify-links" -->

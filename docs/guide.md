@@ -234,7 +234,7 @@ meshcall --router unix:///tmp/mesh.sock router inspect     # Windows: pipe://mes
 - **TypeScript**: `new Router({ unixPath: "/tmp/mesh.sock" })` or `new Router({ pipe: "mesh" })` (and `LocalRouter.start({ unixPath: ... })`).
 - **Go**: `meshcall.NewRouter("unix:///tmp/mesh.sock")` / `meshcall.NewRouter("pipe://mesh")`, or `meshcall.NewRouter(meshcall.WithUnixSocket(path))` / `meshcall.WithPipe(name)`.
 
-See [The 4-layer API and 6-runtime capability matrix](architecture.md#the-4-layer-api-and-6-runtime-capability-matrix) and [Router transports](router.md#transports) for full details.
+See [The 4-layer API and 7-runtime capability matrix](architecture.md#the-4-layer-api-and-7-runtime-capability-matrix) and [Router transports](router.md#transports) for full details.
 <!-- /mc:block -->
 
 <!-- mc:block id="guide.contracts-strict-di" -->
