@@ -103,7 +103,7 @@ wheels = [
 
 [[package]]
 name = "meshcall"
-version = "0.5.2"
+version = "0.5.3"
 source = { directory = "../../meshcall-py" }
 dependencies = [
     { name = "httpx" },

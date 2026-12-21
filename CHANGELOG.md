@@ -10,6 +10,8 @@ matching `meshcall-go/vX.Y.Z` tag.
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-22
+
 ### Added
 
 - **Router-native tunnel scope intersection (`intersect_scopes`)**:
@@ -740,7 +742,8 @@ runtimes, the standalone Go Router, and the unified `meshcall` CLI.
   - `meshcall-conformance` runner in Go with reference fixtures for Python and
     TypeScript.
 
-[Unreleased]: https://github.com/t4wefan/meshcall/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/t4wefan/meshcall/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/t4wefan/meshcall/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/t4wefan/meshcall/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/t4wefan/meshcall/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/t4wefan/meshcall/compare/v0.4.0...v0.5.0
