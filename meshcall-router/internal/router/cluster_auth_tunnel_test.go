@@ -496,3 +496,154 @@ func etcdTokenAndTunnelCheck(t *testing.T, store ClusterStore) {
 		t.Fatalf("etcd revoked tunnel closed with %d %q", code, reason)
 	}
 }
+
+func TestClusterTunnelIntersectScopesAndDescribeInstance(t *testing.T) {
+	store := NewMemoryStore()
+	hash, err := HashPassword("test-only-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	authJSON, _ := json.Marshal(map[string]any{
+		"users": []map[string]any{
+			{
+				"username": "issuer", "password_hash": hash, "roles": []string{"client", "server"},
+				"register": []string{"*"}, "call": []string{"*"},
+			},
+			{
+				"username": "limited", "password_hash": hash, "roles": []string{"client"},
+				"call": []string{TunnelService + "/*", RegistryService + "/*", testService + "/echo"},
+			},
+		},
+	})
+	startNode := func(id string) *Router {
+		auth, err := ParseAuth(authJSON)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := clusterConfig(store, id)
+		cfg.Auth = auth
+		r, err := Start(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(r.Close)
+		return r
+	}
+	a, b, c := startNode("n0"), startNode("n1"), startNode("n2")
+	waitLinked(t, a, b, c)
+	adminAuth := basicHeader("issuer", "test-only-password")
+	limitedAuth := basicHeader("limited", "test-only-password")
+
+	// Register a partial instance on node b: only testService/echo (no download, no otherService).
+	hostB := dial(t, b, adminAuth)
+	send(t, hostB, frame{Kind: "hello", Protocol: Protocol, Role: "server", PeerID: "box-partial", InstanceID: "box-partial", Capabilities: []string{TunnelCapability}})
+	if got := receive(t, hostB); got.Kind != "hello.ack" {
+		t.Fatalf("hello hostB: %+v", got)
+	}
+	send(t, hostB, frame{Kind: "server.register", InstanceID: "box-partial", Services: []service{
+		{Name: testService, Targeted: true, Methods: []method{
+			{Name: "echo", Stream: "unary", Balance: balance{Kind: "round_robin"}},
+		}},
+	}})
+	if got := receive(t, hostB); got.Kind != "server.register.ack" {
+		t.Fatalf("register hostB: %+v", got)
+	}
+	framesB := pump(t, hostB)
+	eventually(t, func() bool {
+		return len(a.Snapshot().Instances[testService]) == 1 && len(c.Snapshot().Instances[testService]) == 1
+	})
+
+	// Issuer opens a tunnel on node a (remote target on b) with intersect_scopes: true.
+	issuerA := clientConn(t, a, adminAuth)
+	offer, openRes := openTunnelVia(t, issuerA, hostB, framesB, `{
+		"instance_id":"box-partial","principal":"user:remote","ttl_seconds":60,"intersect_scopes":true,
+		"scopes":[
+			{"service":"test.v1.Echo","methods":["echo","download"]},
+			{"service":"test.v1.Other","methods":["*"]}
+		]
+	}`, true)
+	if openRes.Kind != "call.result" {
+		t.Fatalf("cluster intersect open: %+v", openRes.Error)
+	}
+	var offered struct {
+		Scopes []TunnelScope `json:"scopes"`
+	}
+	var opened openedTunnel
+	_ = json.Unmarshal(offer.Payload, &offered)
+	_ = json.Unmarshal(openRes.Payload, &opened)
+	wantScopes := []TunnelScope{{Service: testService, Methods: []string{"echo"}}}
+	if fmt.Sprint(offered.Scopes) != fmt.Sprint(wantScopes) || fmt.Sprint(opened.Scopes) != fmt.Sprint(wantScopes) {
+		t.Fatalf("cluster intersect scopes: offer=%+v opened=%+v want=%+v", offered.Scopes, opened.Scopes, wantScopes)
+	}
+
+	// Empty intersection against remote target returns non-retryable unavailable/no_matching_scopes.
+	emptyRes := call(t, issuerA, "empty-remote", TunnelService, "open", `{
+		"instance_id":"box-partial","principal":"user:remote","ttl_seconds":60,"intersect_scopes":true,
+		"scopes":[{"service":"test.v1.Other","methods":["*"]}]
+	}`, nil)
+	if emptyRes.Error == nil || emptyRes.Error.Code != "unavailable" || emptyRes.Error.Retryable || errorReason(emptyRes) != "no_matching_scopes" {
+		t.Fatalf("cluster empty intersection: %+v", emptyRes.Error)
+	}
+
+	// Restricted issuer requesting unauthorized scope against remote target fails permission_denied.
+	limitedA := clientConn(t, a, limitedAuth)
+	deniedRes := call(t, limitedA, "perm-remote", TunnelService, "open", `{
+		"instance_id":"box-partial","principal":"user:remote","ttl_seconds":60,"intersect_scopes":true,
+		"scopes":[{"service":"test.v1.Echo","methods":["echo"]},{"service":"test.v1.Other","methods":["*"]}]
+	}`, nil)
+	if deniedRes.Error == nil || deniedRes.Error.Code != "permission_denied" {
+		t.Fatalf("cluster unauthorized intersect: %+v", deniedRes)
+	}
+
+	// Replicated tunnel on node c enforces effectiveScopes and supports filtered list.
+	var tunClient *websocket.Conn
+	eventually(t, func() bool {
+		conn, resp, err := websocket.Dial(context.Background(), fmt.Sprintf("ws://127.0.0.1:%d", c.Ready().Port), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": {"Bearer " + opened.Credential}},
+		})
+		if err != nil {
+			if resp != nil && resp.Body != nil {
+				resp.Body.Close()
+			}
+			return false
+		}
+		tunClient = conn
+		return true
+	})
+	t.Cleanup(func() { _ = tunClient.CloseNow() })
+	hello(t, tunClient, "client", "tun-c")
+
+	openCall(t, tunClient, "c-echo", testService, "echo", `{"n":1}`, nil)
+	routed := next(t, framesB)
+	send(t, hostB, frame{Kind: "call.result", CallID: routed.CallID, Payload: json.RawMessage(`{"n":1}`)})
+	if got := receive(t, tunClient); got.Kind != "call.result" {
+		t.Fatalf("cluster intersected tunnel call: %+v", got)
+	}
+	if denied := call(t, tunClient, "c-dl", testService, "download", `{}`, nil); denied.Error == nil || denied.Error.Code != "permission_denied" || errorReason(denied) != "tunnel_scope" {
+		t.Fatalf("cluster intersected tunnel out-of-scope: %+v", denied)
+	}
+
+	issuerC := clientConn(t, c, adminAuth)
+	listed := call(t, issuerC, "list-f", TunnelService, "list", `{"instance_id":"box-partial","principal":"user:remote"}`, nil)
+	if !strings.Contains(string(listed.Payload), opened.TunnelID) {
+		t.Fatalf("cluster filtered list match: %s", listed.Payload)
+	}
+	listedMiss := call(t, issuerC, "list-miss", TunnelService, "list", `{"instance_id":"box-other"}`, nil)
+	if string(listedMiss.Payload) != `{"tunnels":[]}` {
+		t.Fatalf("cluster filtered list miss: %s", listedMiss.Payload)
+	}
+
+	// Registry/describe_instance works across nodes with O(1) lookup and reports home node & capabilities.
+	desc := call(t, issuerA, "desc-inst", RegistryService, "describe_instance", `{"instance_id":"box-partial"}`, nil)
+	if desc.Error != nil {
+		t.Fatalf("cluster describe_instance: %+v", desc.Error)
+	}
+	var detail RegistryInstanceDetail
+	if err := json.Unmarshal(desc.Payload, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.ID != "box-partial" || detail.Node != "n1" || len(detail.Capabilities) != 1 || detail.Capabilities[0] != TunnelCapability ||
+		len(detail.Services) != 1 || detail.Services[0].Name != testService || len(detail.Services[0].Methods) != 1 || detail.Services[0].Methods[0].Name != "echo" {
+		t.Fatalf("cluster describe_instance detail: %+v", detail)
+	}
+}

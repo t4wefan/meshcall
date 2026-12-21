@@ -179,3 +179,125 @@ func TestTunnelCredentialsHaveOneWayIn(t *testing.T) {
 		}()
 	}
 }
+
+func TestTunnelIntersectScopesFilteredListAndDescribeInstance(t *testing.T) {
+	if os.Getenv("MESHCALL_ROUTER_BINARY") == "" {
+		t.Skip("set MESHCALL_ROUTER_BINARY to run Router tests")
+	}
+	type Empty struct{}
+	type Reply struct {
+		Instance string `json:"instance"`
+	}
+	mkSvc := func() *meshcall.Service {
+		svc := meshcall.NewService("test.v1.Workspace", meshcall.Describe("One developer box."), meshcall.Targeted())
+		meshcall.HandleUnary(svc, "whoami", func(ctx *meshcall.Context, _ Empty) (Reply, error) {
+			return Reply{Instance: ctx.InstanceID}, nil
+		}, meshcall.Doc("Report instance."), meshcall.ReadOnly())
+		meshcall.HandleUnary(svc, "extra", func(ctx *meshcall.Context, _ Empty) (Reply, error) {
+			return Reply{Instance: ctx.InstanceID}, nil
+		}, meshcall.Doc("Extra method."), meshcall.ReadOnly())
+		return svc
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	router, err := meshcall.StartLocalRouter(ctx, meshcall.WithPort(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = router.Stop() }()
+
+	boxA, err := meshcall.NewMesh(router).Mount(mkSvc(), meshcall.WithAcceptTunnels(nil)).StartServing(ctx, meshcall.WithInstanceID("box-a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = boxA.Close() }()
+	boxB, err := meshcall.NewMesh(router).Mount(mkSvc(), meshcall.WithAcceptTunnels(nil)).StartServing(ctx, meshcall.WithInstanceID("box-b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = boxB.Close() }()
+
+	issuer := meshcall.NewMesh(router)
+	defer func() { _ = issuer.Close() }()
+
+	// Default strict rejects missing services.
+	if _, err := issuer.Tunnels().Open(ctx, meshcall.OpenTunnelRequest{
+		Instance: "box-a",
+		Scopes: []meshcall.TunnelScope{
+			{Service: "test.v1.Workspace"},
+			{Service: "missing.v1.Svc"},
+		},
+		Principal: "user:alice",
+	}); !meshcall.IsCode(err, meshcall.CodeInvalidArgument) {
+		t.Fatalf("strict default should reject missing service: %v", err)
+	}
+
+	// IntersectScopes narrows to registered services/methods.
+	opened, err := issuer.Tunnels().Open(ctx, meshcall.OpenTunnelRequest{
+		Instance: "box-a",
+		Scopes: []meshcall.TunnelScope{
+			{Service: "test.v1.Workspace", Methods: []string{"whoami", "missing"}},
+			{Service: "missing.v1.Svc"},
+		},
+		Principal:       "user:alice",
+		IntersectScopes: true,
+	})
+	if err != nil {
+		t.Fatalf("intersect open: %v", err)
+	}
+	if len(opened.Scopes) != 1 || opened.Scopes[0].Service != "test.v1.Workspace" || len(opened.Scopes[0].Methods) != 1 || opened.Scopes[0].Methods[0] != "whoami" {
+		t.Fatalf("intersected scopes: %+v", opened.Scopes)
+	}
+
+	openedB, err := issuer.Tunnels().Open(ctx, meshcall.OpenTunnelRequest{
+		Instance: "box-b",
+		Scopes: []meshcall.TunnelScope{
+			{Service: "test.v1.Workspace"},
+			{Service: "missing.v1.Svc"},
+		},
+		Principal:       "user:bob",
+		IntersectScopes: true,
+	})
+	if err != nil {
+		t.Fatalf("intersect wildcard open: %v", err)
+	}
+	if len(openedB.Scopes) != 1 || len(openedB.Scopes[0].Methods) != 1 || openedB.Scopes[0].Methods[0] != "*" {
+		t.Fatalf("intersected wildcard scopes: %+v", openedB.Scopes)
+	}
+
+	// Empty intersection returns non-retryable unavailable/no_matching_scopes.
+	_, err = issuer.Tunnels().Open(ctx, meshcall.OpenTunnelRequest{
+		Instance:        "box-a",
+		Scopes:          []meshcall.TunnelScope{{Service: "missing.v1.Svc"}},
+		Principal:       "user:alice",
+		IntersectScopes: true,
+	})
+	if e, ok := meshcall.AsError(err); !ok || e.Code != meshcall.CodeUnavailable || e.Retryable || e.Reason() != "no_matching_scopes" {
+		t.Fatalf("empty intersection error: %v", err)
+	}
+
+	// Filtered list.
+	all, err := issuer.Tunnels().List(ctx)
+	if err != nil || len(all) != 2 {
+		t.Fatalf("list all: %v %+v", err, all)
+	}
+	byInst, err := issuer.Tunnels().ListFiltered(ctx, meshcall.TunnelListFilter{InstanceID: "box-a"})
+	if err != nil || len(byInst) != 1 || byInst[0].TunnelID != opened.TunnelID {
+		t.Fatalf("list by instance: %v %+v", err, byInst)
+	}
+	byPrin, err := issuer.Tunnels().ListFiltered(ctx, meshcall.TunnelListFilter{Principal: "user:bob"})
+	if err != nil || len(byPrin) != 1 || byPrin[0].TunnelID != openedB.TunnelID {
+		t.Fatalf("list by principal: %v %+v", err, byPrin)
+	}
+
+	// Registry/describe_instance.
+	detail, err := issuer.Registry().DescribeInstance(ctx, "box-a")
+	if err != nil || detail.ID != "box-a" || len(detail.Services) != 1 || len(detail.Services[0].Methods) != 2 {
+		t.Fatalf("describe_instance: %v %+v", err, detail)
+	}
+	_, err = issuer.Registry().DescribeInstance(ctx, "ghost")
+	if e, ok := meshcall.AsError(err); !ok || e.Code != meshcall.CodeUnavailable || e.Reason() != "instance_unknown" {
+		t.Fatalf("describe_instance unknown: %v", err)
+	}
+}

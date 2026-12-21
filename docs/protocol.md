@@ -161,12 +161,13 @@ Omitting a version is equivalent to appending `.v0`; runtimes normalize names be
 
 Each `services[].contract` carries the service's portable contract entry (version, description, method schemas, parameters, annotations, and `duplex_reason` for duplex methods). It is opaque to routing (validated as valid JSON). When multiple instances register the same service, the Router retains the contract from the registration with the **most methods** (the widest contract), replacing a narrower contract whenever a superset instance registers.
 
-`meshcall.router.v1.Registry` exposes two unary methods (readable without credentials in development mode; requires a `call` ACL entry when auth is configured; always allowed on tunnel connections within the tunnel's view):
+`meshcall.router.v1.Registry` exposes three unary methods (readable without credentials in development mode; requires a `call` ACL entry when auth is configured; always allowed on tunnel connections within the tunnel's view):
 
 - `list {}` → `{services: [{name, version?, description?, targeted, instances: [{id, inflight, max_inflight?, breaker, draining, node?}], methods: [{name, stream, balance, description?, annotations?, deprecated?, parameters?, duplex_reason?, instances[]}]}], cluster?: {node, store, nodes: [{id, connected}]}}`
   - Results are filtered by the caller's `call` permissions. Draining instances remain listed in `instances` with `draining: true`.
   - In cluster mode, each `instances[]` entry includes `node` (the instance's home node ID; for remote instances, `inflight` and `breaker` reflect this edge's forwarded view), and the response includes `cluster`.
 - `describe {service}` → the single service entry plus `contract?` (filtered to methods the caller may call). Describing an unauthorized or nonexistent service returns the identical `method_not_found` so the Registry cannot probe hidden services.
+- `describe_instance {instance_id}` → O(1) lookup for a single registered instance: `{id, inflight, max_inflight?, breaker, draining, node?, capabilities?, services: [{name, targeted, methods: [{name, stream, balance}]}]}` (services and methods sorted deterministically and filtered by the caller's `call` permissions; draining instances remain queryable with `draining: true`). On tunnel connections only the tunnel's own target instance is visible. Querying an unregistered instance, a foreign instance on a tunnel, or an instance with zero permitted methods returns the identical non-retryable `unavailable` (`instance_unknown`, `instance_id`) so the Registry cannot probe hidden instances.
 
 ### Caller introspection (`AuthService/whoami`)
 
@@ -314,13 +315,13 @@ Built-in unary service `meshcall.router.v1.TunnelService`:
 
 | Method | Request | Result |
 | --- | --- | --- |
-| `open` | `instance_id`, `scopes[{service, methods[]}]`, `principal`, `ttl_seconds` (`1..86400`), `max_connections?`, `e2e_key?` | `credential` (`mtun_…` / `mtun_e2e.…`, returned once), `tunnel_id`, `instance_id`, `principal`, `scopes`, `expires_at_unix_ms`, `max_connections?`, `e2e_key?`, `connections`, `online` |
+| `open` | `instance_id`, `scopes[{service, methods[]}]`, `principal`, `ttl_seconds` (`1..86400`), `max_connections?`, `e2e_key?`, `intersect_scopes?` | `credential` (`mtun_…` / `mtun_e2e.…`, returned once), `tunnel_id`, `instance_id`, `principal`, `scopes`, `expires_at_unix_ms`, `max_connections?`, `e2e_key?`, `connections`, `online` |
 | `revoke` | `tunnel_id` | `revoked` |
-| `list` | `{}` | `tunnels[]` (same fields as `open` without `credential`) |
+| `list` | `{instance_id?, principal?}` | `tunnels[]` (same fields as `open` without `credential`) |
 
-Only accounts and API keys (development mode: anyone) with the method in their `call` ACL may call `TunnelService`; temporary tokens, `anonymous`, and tunnel connections cannot open tunnels. Every scope must name a service and methods served by the target within the issuer's own `call` permissions. `revoke` and `list` see only the issuer's own tunnels.
+Only accounts and API keys (development mode: anyone) with the method in their `call` ACL may call `TunnelService`; temporary tokens, `anonymous`, and tunnel connections cannot open tunnels. By default (`intersect_scopes: false` or omitted), every scope must name a service and methods served by the target within the issuer's own `call` permissions. When `intersect_scopes: true`, the Router validates scope syntax and enforces issuer `call` permissions strictly on **every** requested `(service, method)` first (unauthorized requests always fail `permission_denied` and never silently drop or probe hidden services), then intersects requested scopes with `target`'s registered services and methods in O(1) (identical in standalone and cluster modes): wildcard `["*"]` stays `["*"]` for any matched service with at least one method, explicit method lists are intersected and deduplicated preserving order, and an empty intersection fails with non-retryable `unavailable` (`no_matching_scopes`, with `instance_id`). The resulting effective `scopes` are used in `TunnelHost/offer`, the tunnel's ACL, cluster persistence, and the `open` result. `revoke` and `list` see only the issuer's own tunnels (`list` accepts optional `instance_id` and `principal` exact-match filters; `{}` returns all).
 
-`open` failure contract: unregistered target → `unavailable` / `instance_unknown`; draining target → `unavailable` / `instance_draining`; offline cluster target → `unavailable` / `instance_offline`; invalid scopes/TTL/`e2e_key` → `invalid_argument`; scope beyond issuer → `permission_denied`; instance refuses or lacks `tunnels` capability → `permission_denied` / `tunnel_rejected`; capacity reached → `resource_exhausted` / `overloaded`; cluster store unreachable → `unavailable` / `cluster_store_unavailable`.
+`open` failure contract: unregistered target → `unavailable` / `instance_unknown`; draining target → `unavailable` / `instance_draining`; offline cluster target → `unavailable` / `instance_offline`; invalid scopes/TTL/`e2e_key` → `invalid_argument`; scope beyond issuer → `permission_denied`; empty intersection under `intersect_scopes: true` → non-retryable `unavailable` / `no_matching_scopes`; instance refuses or lacks `tunnels` capability → `permission_denied` / `tunnel_rejected`; capacity reached → `resource_exhausted` / `overloaded`; cluster store unreachable → `unavailable` / `cluster_store_unavailable`.
 
 ### Instance consent
 
@@ -334,7 +335,7 @@ Before `open` succeeds, the Router offers the tunnel to the target instance. Onl
 Clients present the tunnel credential as a Bearer token in HTTP `Authorization` or `hello.authorization`. Expired credentials fail with HTTP `401` / close `4401`; credentials at `max_connections` fail with HTTP `429` / close `4429` (in-flight HTTP requests count as connections). On a tunnel connection:
 
 - `call.open` resolves only to the target instance and only within `scopes` (`instance_id` is implied: omitted or equal to target). Anything outside the view — another instance, another service, an unscoped method, or Router management services — fails with `permission_denied` (`tunnel_scope`, with the tunnel's own `instance_id`), identical whether or not the target exists.
-- `meshcall.router.v1.Registry/list`, `meshcall.router.v1.Registry/describe` (always allowed), and `/v1/openapi.json` expose only that scoped view with the target as sole instance (`describe` outside the view returns `method_not_found`).
+- `meshcall.router.v1.Registry/list`, `meshcall.router.v1.Registry/describe`, `meshcall.router.v1.Registry/describe_instance` (all three always allowed), and `/v1/openapi.json` expose only that scoped view with the target as sole instance (`describe` outside the view returns `method_not_found`; `describe_instance` for any other instance returns `unavailable` / `instance_unknown`).
 - Role is strictly `client` (cannot register services or issue tokens/tunnels). `meshcall.router.v1.AuthService/whoami` returns `tunnel` with the tunnel record.
 - The Router strips client `meshcall-tunnel-*`, sets `meshcall-tunnel-id`, `meshcall-tunnel-principal`, and `instance_id`, and scopes idempotency deduplication to `t:<tunnel_id>`.
 
@@ -581,7 +582,7 @@ Protocol errors use stable machine-readable codes inside `call.error.error = {co
 | `permission_denied` | Identity lacks permission (or instance requires authenticated E2E peer) | No | Router, server |
 | `unauthenticated` | Invalid/expired/revoked credentials or failed E2E handshake/frame | No | Router, server, client |
 | `resource_exhausted` | Capacity limit (`max_inflight`, rate/connection limit, or `frame_too_large`) | Yes (No for `frame_too_large`) | Router, server, client |
-| `unavailable` | No instance, connection lost, circuit open, or cluster store down | Yes (No for `instance_unknown`) | Router, client, server |
+| `unavailable` | No instance, connection lost, circuit open, or cluster store down | Yes (No for `instance_unknown`, `no_matching_scopes`) | Router, client, server |
 | `protocol_error` | Frame or schema violated this protocol | No | any |
 | `internal` | Unexpected server failure or server output validation bug | No | server |
 
@@ -597,7 +598,8 @@ Protocol errors use stable machine-readable codes inside `call.error.error = {co
 | `circuit_open` | `unavailable` | `router` | Yes | Every serving instance excluded by circuit breaker; retry after cooldown |
 | `balance_disabled` | `unavailable` | `router` | Yes | Multiple instances registered for a `balance: disabled` method |
 | `cancelled` | `cancelled` | `router` | Yes | Primary caller of a joined idempotent call cancelled or disconnected |
-| `instance_unknown` | `unavailable` | `router` / `server` | No | Targeted `instance_id` is not registered for `service` |
+| `instance_unknown` | `unavailable` | `router` / `server` | No | Targeted `instance_id` is not registered for `service` (or hidden/absent on `Registry/describe_instance`) |
+| `no_matching_scopes` | `unavailable` | `router` | No | `TunnelService/open` with `intersect_scopes: true` found no requested service/method registered by `instance_id` |
 | `instance_draining` | `unavailable` | `router` | Yes | Targeted `instance_id` is draining |
 | `instance_required` | `invalid_argument` | `router` / `server` | No | Called a `targeted: true` service without `instance_id` |
 | `instance_offline` | `unavailable` | `router` | Yes | Tunnel target disconnected, remote cluster link down, or lost cluster node within `--cluster-offline-grace` |

@@ -115,6 +115,9 @@ export {
   type IssuedToken,
   type RegistryBalance,
   type RegistryInstance,
+  type RegistryInstanceDetail,
+  type RegistryInstanceMethod,
+  type RegistryInstanceService,
   type RegistryMethod,
   type RegistryService,
   type RenewedToken,
@@ -130,6 +133,7 @@ export { mergeCallOptions, type MeshCallRpc, type RpcDuplex, type RpcStream } fr
 export {
   TunnelsClient,
   TUNNEL_SERVICE,
+  type ListTunnelsOptions,
   type OpenedTunnel,
   type OpenTunnelRequest,
   type Tunnel,

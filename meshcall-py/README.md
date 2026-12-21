@@ -271,7 +271,7 @@ Pass exactly one of `token=`, `credentials=`, or `tunnel=` to `Mesh(router, ...)
 
 Every `Mesh` exposes three typed Router sub-clients:
 
-- **`mesh.registry`** (`meshcall.router.v1.Registry`): `await mesh.registry.list()`, `await mesh.registry.describe(service)`.
+- **`mesh.registry`** (`meshcall.router.v1.Registry`): `await mesh.registry.list()`, `await mesh.registry.describe(service)`, `await mesh.registry.describe_instance(instance_id)`.
 - **`mesh.auth`** (`meshcall.router.v1.AuthService`):
   - `await mesh.auth.whoami()`
   - `await mesh.auth.issue_token(scopes, ttl_seconds=900, *, principal=None)` — scope with `RouterScope(service=..., methods=[...], register_service=..., instance_ids=...)`. When `principal` is set, the Router injects `meshcall-token-principal` and handlers read `ctx.token_principal`.
@@ -279,9 +279,9 @@ Every `Mesh` exposes three typed Router sub-clients:
   - `await mesh.auth.list_tokens()`
   - `await mesh.auth.revoke_token(token_id)`
 - **`mesh.tunnels`** (`meshcall.router.v1.TunnelService`):
-  - `await mesh.tunnels.open(instance=..., scopes=..., principal=..., ttl_seconds=3600, max_connections=..., e2e_key=...)`
+  - `await mesh.tunnels.open(instance=..., scopes=..., principal=..., ttl_seconds=3600, max_connections=..., e2e_key=..., intersect_scopes=False)`
   - `await mesh.tunnels.revoke(tunnel_id)`
-  - `await mesh.tunnels.list()`
+  - `await mesh.tunnels.list(instance=None, principal=None)`
 
 ### Tunnels and end-to-end encryption (`meshcall[e2e]`)
 

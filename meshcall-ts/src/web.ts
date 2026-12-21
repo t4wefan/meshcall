@@ -35,11 +35,12 @@ import type { DuplexChannel, RpcContext, ServerCallNext, ServerInterceptor } fro
 import { askCredentialSource, kindedSource, type CredentialOption, type CredentialSource } from "./credentials.js";
 // Types only: importing router-auth's values would pull Node-only Buffer usage into browser bundles.
 import type {
-  IssuedToken, RegistryService, RenewedToken, RouterIdentity, RouterScope, TokenInfo,
+  IssuedToken, RegistryInstanceDetail, RegistryInstanceMethod, RegistryInstanceService, RegistryService, RenewedToken,
+  RouterIdentity, RouterScope, TokenInfo,
 } from "./router-auth.js";
 import {
   checkTunnelCredential, normalizeScopeService, TUNNEL_CREDENTIAL_PREFIX, TunnelsClient,
-  type E2EPairingPskHook, type E2EPeerHook, type Tunnel, type TunnelClosed,
+  type E2EPairingPskHook, type E2EPeerHook, type ListTunnelsOptions, type Tunnel, type TunnelClosed,
   type TunnelClosedHook, type TunnelOffer, type TunnelOfferHook, type TunnelPolicy,
 } from "./tunnel.js";
 import {
@@ -76,8 +77,11 @@ export {
 export type { MeshCallRpc, RpcDuplex, RpcStream } from "./rpc.js";
 export { CredentialSourceError, type CredentialOption, type CredentialSource } from "./credentials.js";
 export {
-  TunnelsClient, type OpenedTunnel, type OpenTunnelRequest, type TunnelInfo, type TunnelScope,
+  TunnelsClient, type ListTunnelsOptions, type OpenedTunnel, type OpenTunnelRequest, type TunnelInfo, type TunnelScope,
 } from "./tunnel.js";
+export type {
+  RegistryInstanceDetail, RegistryInstanceMethod, RegistryInstanceService,
+};
 
 export const DEFAULT_ROUTER_URL = "ws://127.0.0.1:8765";
 
@@ -602,6 +606,12 @@ export class RegistryClient {
   public describe(service: string, options?: CallOptions): Promise<RegistryService> {
     return this.rpc.unary(
       REGISTRY_SERVICE, "describe", { service: normalizeScopeService(service) }, { idempotent: true, ...options },
+    );
+  }
+
+  public describeInstance(instanceId: string, options?: CallOptions): Promise<RegistryInstanceDetail> {
+    return this.rpc.unary(
+      REGISTRY_SERVICE, "describe_instance", { instance_id: instanceId }, { idempotent: true, ...options },
     );
   }
 }

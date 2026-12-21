@@ -66,6 +66,36 @@ type RegistryInstance struct {
 	MaxInflight int    `json:"max_inflight,omitempty"`
 	Breaker     string `json:"breaker"`
 	Draining    bool   `json:"draining"`
+	Node        string `json:"node,omitempty"`
+}
+
+// RegistryInstanceMethod is one method registered by an instance as reported
+// by Registry/describe_instance.
+type RegistryInstanceMethod struct {
+	Name    string        `json:"name"`
+	Stream  string        `json:"stream"`
+	Balance BalancePolicy `json:"balance"`
+}
+
+// RegistryInstanceService is one service registered by an instance as reported
+// by Registry/describe_instance.
+type RegistryInstanceService struct {
+	Name     string                   `json:"name"`
+	Targeted bool                     `json:"targeted"`
+	Methods  []RegistryInstanceMethod `json:"methods"`
+}
+
+// RegistryInstanceDetail is returned by Mesh.Registry().DescribeInstance()
+// (meshcall.router.v1.Registry/describe_instance).
+type RegistryInstanceDetail struct {
+	ID           string                    `json:"id"`
+	Inflight     int                       `json:"inflight"`
+	MaxInflight  int                       `json:"max_inflight,omitempty"`
+	Breaker      string                    `json:"breaker"`
+	Draining     bool                      `json:"draining"`
+	Node         string                    `json:"node,omitempty"`
+	Capabilities []string                  `json:"capabilities,omitempty"`
+	Services     []RegistryInstanceService `json:"services"`
 }
 
 // RegistryMethod is one method entry in RegistryService.
@@ -706,6 +736,11 @@ func (rc *RegistryClient) Describe(ctx context.Context, service string, opts ...
 	return describeService(ctx, rc.caller, service, opts...)
 }
 
+// DescribeInstance calls meshcall.router.v1.Registry/describe_instance for one instance.
+func (rc *RegistryClient) DescribeInstance(ctx context.Context, instanceID string, opts ...CallOption) (RegistryInstanceDetail, error) {
+	return describeInstance(ctx, rc.caller, instanceID, opts...)
+}
+
 // AuthClient provides access to the Router's built-in AuthService (mesh.Auth()).
 type AuthClient struct {
 	caller Caller
@@ -770,6 +805,14 @@ func describeService(ctx context.Context, c Caller, service string, opts ...Call
 	}
 	callOpts := append([]CallOption{IdempotentCall()}, opts...)
 	return Unary[describeReq, RegistryServiceDetail](ctx, c, routerRegistryService, "describe", describeReq{Service: service}, callOpts...)
+}
+
+func describeInstance(ctx context.Context, c Caller, instanceID string, opts ...CallOption) (RegistryInstanceDetail, error) {
+	type describeInstanceReq struct {
+		InstanceID string `json:"instance_id"`
+	}
+	callOpts := append([]CallOption{IdempotentCall()}, opts...)
+	return Unary[describeInstanceReq, RegistryInstanceDetail](ctx, c, routerRegistryService, "describe_instance", describeInstanceReq{InstanceID: instanceID}, callOpts...)
 }
 
 func whoami(ctx context.Context, c Caller, opts ...CallOption) (WhoamiResponse, error) {

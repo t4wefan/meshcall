@@ -115,6 +115,30 @@ class RegistryInstance(BaseModel):
     max_inflight: int | None = None
     breaker: str = "closed"
     draining: bool = False
+    node: str | None = None
+
+
+class RegistryInstanceMethod(BaseModel):
+    name: str
+    stream: str
+    balance: RegistryBalance
+
+
+class RegistryInstanceService(BaseModel):
+    name: str
+    targeted: bool = False
+    methods: list[RegistryInstanceMethod] = Field(default_factory=list)
+
+
+class RegistryInstanceDetail(BaseModel):
+    id: str
+    inflight: int = 0
+    max_inflight: int | None = None
+    breaker: str = "closed"
+    draining: bool = False
+    node: str | None = None
+    capabilities: list[str] = Field(default_factory=list)
+    services: list[RegistryInstanceService] = Field(default_factory=list)
 
 
 class RegistryMethod(BaseModel):
@@ -169,6 +193,10 @@ class _RevokeResult(BaseModel):
 
 class _DescribeServiceRequest(BaseModel):
     service: str
+
+
+class _DescribeInstanceRequest(BaseModel):
+    instance_id: str
 
 
 class _ListServicesResult(BaseModel):

@@ -129,7 +129,8 @@ Every RPC error carries `{code, message, retryable?, details: {source: "client"|
 | `permission_denied` | `policy_violation` | `router` | No | Closed with `1008` (unauthorized role, `instance_ids` mismatch, conflict, or illegal frame) |
 | `unavailable` | `no_instances` / `circuit_open` / `balance_disabled` | `router` | Yes | No serving instance, all breakers open, or `>1` instances on `balance: disabled` |
 | `unavailable` | `instance_lost` / `instance_draining` / `instance_offline` / `node_lost` | `router` | Yes | Instance dropped mid-call, draining, offline-grace/reconnecting, or cluster link lost |
-| `unavailable` | `instance_unknown` | `router`/`server` | **No** | Named `instance_id` is not registered for `service` |
+| `unavailable` | `instance_unknown` | `router`/`server` | **No** | Named `instance_id` is not registered for `service` (or absent/hidden on `Registry/describe_instance`) |
+| `unavailable` | `no_matching_scopes` | `router` | **No** | `TunnelService/open` (`intersect_scopes: true`) matched none of `instance_id`'s services/methods |
 | `unavailable` | `instance_id_held` | `router` | Yes | `instance_id` held by local draining peer or remote cluster node (`4503`; in `message`) |
 | `unavailable` | `cluster_store_unavailable` | `router` | Yes | `etcd` unreachable for writes or past `--cluster-store-grace` (RPC / `4503` / `503`) |
 | `unavailable` | `router_draining` / `router_shutdown` | `router` | Yes | Router stopping; safe to retry on another Router |
@@ -377,10 +378,11 @@ meshcall generate chat.meshcall.json --language kotlin --package-name com.exampl
 | --- | --- | --- | --- | --- |
 | **Key / PSK gen** | `generate_e2e_key()`, `generate_e2e_psk()` | `generateE2EKey()`, `generateE2EPsk()` | `GenerateE2EKey()`, `GenerateE2EPSK()` | `E2EKeyPair.generate()` (Swift & Kotlin) |
 | **Instance mount** | `accept_tunnels=`, `on_tunnel_closed=`, `e2e_private_key=`, `require_e2e=`, `require_e2e_peer=`, `authorize_e2e_peer=`, `e2e_pairing_psk=` | `acceptTunnels`, `onTunnelClosed`, `e2ePrivateKey`, `requireE2E`, `requireE2EPeer`, `authorizeE2EPeer`, `e2ePairingPsk` | `WithAcceptTunnels`, `WithTunnelClosed`, `WithE2EPrivateKey`, `WithRequireE2E()`, `WithRequireE2EPeer()`, `WithAuthorizeE2EPeer`, `WithE2EPairingPSK` | N/A |
-| **Issuer open** | `mesh.tunnels.open(instance=..., scopes=..., principal=..., e2e_key=...)` | `mesh.tunnels.open({ instance, scopes, principal, e2eKey })` | `mesh.Tunnels().Open(ctx, OpenTunnelRequest{...})` | `mesh.tunnels.open(...)` (Swift & Kotlin) |
+| **Issuer open** | `mesh.tunnels.open(instance=..., scopes=..., principal=..., e2e_key=..., intersect_scopes=...)` | `mesh.tunnels.open({ instance, scopes, principal, e2eKey, intersectScopes })` | `mesh.Tunnels().Open(ctx, OpenTunnelRequest{..., IntersectScopes: ...})` | `mesh.tunnels.open(...)` (Swift & Kotlin) |
 | **Client Mesh** | `Mesh(r, tunnel=c, e2e_key=pub, e2e_identity=E2EIdentity(priv, id, E2EPairing(pid, psk)))` | `new Mesh(r, { tunnel, e2eKey, e2eIdentity })` | `NewMesh(r, WithTunnel(c), WithE2EKey(pub), WithE2EIdentity(E2EIdentity{...}))` | Swift: `Mesh(tunnel: grant, identity: ...)` · Kotlin: `MeshOptions(tunnel=c, e2eKey=pub, e2eIdentity=...)` |
 | **Handler ctx** | `ctx.tunnel` (`.sealed`), `ctx.e2e` (`.peer_key`, `.pairing_id`) | `ctx.tunnel` (`.sealed`), `ctx.e2e` (`.peerKey`, `.pairingId`) | `ctx.Tunnel` (`.Sealed`), `ctx.E2E` (`.PeerKey`, `.PairingID`) | N/A |
 
+- **Scope intersection & filtered queries**: Pass `intersect_scopes=True` / `intersectScopes: true` / `IntersectScopes: true` to `tunnels.open` so the Router intersects requested scopes with the target's registered services/methods in O(1) without calling `registry.list()` (issuer `call` ACLs stay strictly enforced; empty intersection returns non-retryable `unavailable` / `no_matching_scopes`). Use `tunnels.list(instance=..., principal=...)` (`ListFiltered` in Go) and `registry.describe_instance(instance_id)` (`describeInstance` / `DescribeInstance`) for O(1) per-instance inspection.
 - **E2E limits & recovery**: Replay window `1024`; max `16` active sessions and `16` pending pairings per tunnel; Router services (`Registry`/`AuthService`/`TunnelService`/`Endpoints`) are never sealed. `pairing_unknown` indicates an invalid/expired/spent `pairing_id` (distinct from `e2e_handshake_failed`). On `e2e_session_unknown`, the client drops only that socket, re-handshakes, and retries a unary call once.
 
 ### 3. Reliability, Drain & Router Cluster Ops

@@ -203,9 +203,9 @@ python3 -c 'import getpass,sys; sys.stdout.write(getpass.getpass("Password: "))'
 
 | 服务名 | 方法 | 用途 |
 | --- | --- | --- |
-| `meshcall.router.v1.Registry` | `list`、`describe` | 查询已注册服务、在线实例、熔断/排空状态及保留的最宽 JSON 契约 |
+| `meshcall.router.v1.Registry` | `list`、`describe`、`describe_instance` | 查询已注册服务、单实例视图（`describe_instance`）、在线实例、熔断/排空状态及保留的最宽 JSON 契约 |
 | `meshcall.router.v1.AuthService` | `whoami`、`issue_token`、`renew_token`、`list_tokens`、`revoke_token`、`revoke_principal` | 调用方身份自检、临时范围令牌生命周期管理（含 `principal` 注入）与按需 JWT 主体吊销 |
-| `meshcall.router.v1.TunnelService` | `open`、`revoke`、`list` | 开启、撤销与列出实例级隧道（配合实例侧 `meshcall.router.v1.TunnelHost`） |
+| `meshcall.router.v1.TunnelService` | `open`、`revoke`、`list` | 开启（支持可选 `intersect_scopes`）、撤销与列出（支持按 `instance_id` / `principal` 过滤）实例级隧道（配合实例侧 `meshcall.router.v1.TunnelHost`） |
 | `meshcall.router.v1.Endpoints` | `list` | 通告集群边缘节点地址（`--cluster-public-url`），驱动客户端与服务端自动故障转移 |
 
 完整配置 Schema 与错误规则见 [账号、API Key 与 ACL 权限配置](../docs/zh-CN/router.md#账号api-key-与-acl-权限配置) 与 [错误码与连接关闭码](../docs/zh-CN/protocol.md#错误码与连接关闭码)。

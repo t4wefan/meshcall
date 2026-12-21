@@ -124,6 +124,20 @@ export interface OpenTunnelRequest {
    * learnt from the Router): every call on the tunnel is then sealed end to end.
    */
   readonly e2eKey?: string;
+  /**
+   * When `true`, the Router intersects `scopes` with the services and methods
+   * the target instance currently registers (still enforcing issuer permissions
+   * strictly), failing with `UnavailableError` (`reason: "no_matching_scopes"`)
+   * if nothing matches.
+   */
+  readonly intersectScopes?: boolean;
+}
+
+export interface ListTunnelsOptions extends CallOptions {
+  /** Filter tunnels targeting this instance_id. */
+  readonly instance?: string;
+  /** Filter tunnels issued for this principal. */
+  readonly principal?: string;
 }
 
 export function checkTunnelCredential(credential: string): string {
@@ -165,6 +179,7 @@ export class TunnelsClient {
       ...(request.maxConnections === undefined ? {} : { max_connections: request.maxConnections }),
       // The Router checks it (invalid_argument), as in every runtime.
       ...(request.e2eKey === undefined ? {} : { e2e_key: request.e2eKey }),
+      ...(request.intersectScopes ? { intersect_scopes: true } : {}),
     }, options);
   }
 
@@ -176,10 +191,14 @@ export class TunnelsClient {
     return result.revoked;
   }
 
-  /** The tunnels this identity opened that are still open. */
-  public async list(options?: CallOptions): Promise<TunnelInfo[]> {
-    const result = await this.rpc.unary<Record<string, never>, { tunnels: TunnelInfo[] }>(
-      TUNNEL_SERVICE, "list", {}, { idempotent: true, ...options },
+  /** The tunnels this identity opened that are still open, optionally filtered. */
+  public async list(options?: ListTunnelsOptions): Promise<TunnelInfo[]> {
+    const { instance, principal, ...callOptions } = options ?? {};
+    const payload: Record<string, string> = {};
+    if (instance !== undefined && instance !== "") payload.instance_id = instance;
+    if (principal !== undefined && principal !== "") payload.principal = principal;
+    const result = await this.rpc.unary<Record<string, string>, { tunnels: TunnelInfo[] }>(
+      TUNNEL_SERVICE, "list", payload, { idempotent: true, ...callOptions },
     );
     return result.tunnels ?? [];
   }

@@ -271,7 +271,7 @@ uv run meshcall call chat.v1.Chat.send '{"session_id": "s1", "text": "hello"}'
 
 每个 `Mesh` 都内置三个强类型 `Router` 子客户端：
 
-- **`mesh.registry`**（`meshcall.router.v1.Registry`）：`await mesh.registry.list()`、`await mesh.registry.describe(service)`。
+- **`mesh.registry`**（`meshcall.router.v1.Registry`）：`await mesh.registry.list()`、`await mesh.registry.describe(service)`、`await mesh.registry.describe_instance(instance_id)`。
 - **`mesh.auth`**（`meshcall.router.v1.AuthService`）：
   - `await mesh.auth.whoami()`
   - `await mesh.auth.issue_token(scopes, ttl_seconds=900, *, principal=None)` —— 使用 `RouterScope(service=..., methods=[...], register_service=..., instance_ids=...)` 限定权限范围。指定 `principal` 时，`Router` 会注入 `meshcall-token-principal`，服务端处理函数通过 `ctx.token_principal` 读取。
@@ -279,9 +279,9 @@ uv run meshcall call chat.v1.Chat.send '{"session_id": "s1", "text": "hello"}'
   - `await mesh.auth.list_tokens()`
   - `await mesh.auth.revoke_token(token_id)`
 - **`mesh.tunnels`**（`meshcall.router.v1.TunnelService`）：
-  - `await mesh.tunnels.open(instance=..., scopes=..., principal=..., ttl_seconds=3600, max_connections=..., e2e_key=...)`
+  - `await mesh.tunnels.open(instance=..., scopes=..., principal=..., ttl_seconds=3600, max_connections=..., e2e_key=..., intersect_scopes=False)`
   - `await mesh.tunnels.revoke(tunnel_id)`
-  - `await mesh.tunnels.list()`
+  - `await mesh.tunnels.list(instance=None, principal=None)`
 
 ### 隧道与端到端加密（`meshcall[e2e]`）
 

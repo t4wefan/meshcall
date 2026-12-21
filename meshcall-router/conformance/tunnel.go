@@ -93,6 +93,111 @@ func tunnelConsent(h *harness) error {
 	return err
 }
 
+// tunnelIntersectScopes: intersect_scopes: true narrows requested scopes to
+// services and methods registered by the target, returns effective scopes in
+// open, and returns non-retryable unavailable/no_matching_scopes when empty.
+func tunnelIntersectScopes(h *harness) error {
+	issuer, err := h.client()
+	if err != nil {
+		return err
+	}
+	defer issuer.close()
+	f, err := issuer.callService(tunnelService, "open", frame{
+		"instance_id":      InstanceID,
+		"principal":        "user:intersect",
+		"ttl_seconds":      60,
+		"intersect_scopes": true,
+		"scopes": []frame{
+			{"service": Service, "methods": []string{"echo", "nonexistent_method"}},
+			{"service": "missing.v1.Service", "methods": []string{"*"}},
+		},
+	}, nil)
+	if err != nil {
+		return err
+	}
+	if f["kind"] != "call.result" {
+		return fmt.Errorf("intersect_scopes open failed: %v", f)
+	}
+	var opened struct {
+		Credential string `json:"credential"`
+		TunnelID   string `json:"tunnel_id"`
+		Scopes     []struct {
+			Service string   `json:"service"`
+			Methods []string `json:"methods"`
+		} `json:"scopes"`
+	}
+	data, _ := json.Marshal(f["payload"])
+	if err := json.Unmarshal(data, &opened); err != nil {
+		return err
+	}
+	defer issuer.callService(tunnelService, "revoke", frame{"tunnel_id": opened.TunnelID}, nil) //nolint:errcheck
+	if len(opened.Scopes) != 1 || opened.Scopes[0].Service != Service || len(opened.Scopes[0].Methods) != 1 || opened.Scopes[0].Methods[0] != "echo" {
+		return fmt.Errorf("effective scopes mismatch: %s", data)
+	}
+
+	// Empty intersection returns non-retryable unavailable / no_matching_scopes.
+	empty, err := issuer.callService(tunnelService, "open", frame{
+		"instance_id":      InstanceID,
+		"principal":        "user:intersect",
+		"ttl_seconds":      60,
+		"intersect_scopes": true,
+		"scopes":           []frame{{"service": "missing.v1.Service", "methods": []string{"*"}}},
+	}, nil)
+	if err != nil {
+		return err
+	}
+	if err := expectReason(empty, "unavailable", "no_matching_scopes"); err != nil {
+		return fmt.Errorf("empty intersection: %w", err)
+	}
+	if _, _, retryable, details := errorOf(empty); retryable || details["instance_id"] != InstanceID {
+		return fmt.Errorf("empty intersection retryable/details: %v", empty)
+	}
+
+	// Filtered list matches by instance_id + principal.
+	listed, err := issuer.callService(tunnelService, "list", frame{"instance_id": InstanceID, "principal": "user:intersect"}, nil)
+	if err != nil {
+		return err
+	}
+	listData, _ := json.Marshal(listed["payload"])
+	if !strings.Contains(string(listData), opened.TunnelID) {
+		return fmt.Errorf("filtered tunnel list missing %s: %s", opened.TunnelID, listData)
+	}
+
+	// Tunnel connection enforces intersected scopes and supports Registry/describe_instance.
+	c, err := h.clientWith("Bearer "+opened.Credential, "")
+	if err != nil {
+		return err
+	}
+	defer c.close()
+	if res, err := c.unary("echo", frame{"value": 1, "text": "ok"}, nil); err != nil || res["kind"] != "call.result" {
+		return fmt.Errorf("allowed echo failed: %v %v", err, res)
+	}
+	if denied, err := c.unary("bad_response", frame{}, nil); err != nil {
+		return err
+	} else if err := expectReason(denied, "permission_denied", "tunnel_scope"); err != nil {
+		return fmt.Errorf("method outside intersected scope: %w", err)
+	}
+	desc, err := c.callService(registryName, "describe_instance", frame{"instance_id": InstanceID}, nil)
+	if err != nil || desc["kind"] != "call.result" {
+		return fmt.Errorf("describe_instance on tunnel: %v %v", err, desc)
+	}
+	var inst struct {
+		ID       string `json:"id"`
+		Services []struct {
+			Name    string `json:"name"`
+			Methods []struct {
+				Name string `json:"name"`
+			} `json:"methods"`
+		} `json:"services"`
+	}
+	descData, _ := json.Marshal(desc["payload"])
+	_ = json.Unmarshal(descData, &inst)
+	if inst.ID != InstanceID || len(inst.Services) != 1 || len(inst.Services[0].Methods) != 1 || inst.Services[0].Methods[0].Name != "echo" {
+		return fmt.Errorf("describe_instance tunnel view: %s", descData)
+	}
+	return nil
+}
+
 // tunnelScope: with only the credential, every allowed shape reaches the
 // target without naming it — from a browser-style hello too — and nothing
 // else is reachable, the Registry and OpenAPI included.

@@ -10,6 +10,41 @@ matching `meshcall-go/vX.Y.Z` tag.
 
 ## [Unreleased]
 
+### Added
+
+- **Router-native tunnel scope intersection (`intersect_scopes`)**:
+  - Added optional `intersect_scopes` boolean to `meshcall.router.v1.TunnelService/open`
+    (default `false`, preserving strict validation for existing callers) and
+    pass-through options in Python (`intersect_scopes=True`), TypeScript /
+    `meshcall/web` (`intersectScopes: true`), and Go (`IntersectScopes: true`),
+    omitted on the wire when `false` for backward compatibility with older Routers.
+  - When enabled, the Router validates scope syntax and enforces issuer `call`
+    permissions strictly on every requested `(service, method)` before O(1)
+    intersection against the target instance's registered services and methods
+    (identical in standalone and cluster modes), returning effective `scopes`
+    in `TunnelHost/offer`, cluster persistence, and `open` results, or
+    non-retryable `unavailable` (`no_matching_scopes`, with `instance_id`) when
+    the intersection is empty — eliminating full `Registry/list` pre-queries.
+- **Single-instance Registry lookup & filtered tunnel listing**:
+  - Added `meshcall.router.v1.Registry/describe_instance` (`{instance_id}`) for
+    O(1) ACL- and tunnel-scoped single-instance inspection (with symmetric
+    `unavailable` / `instance_unknown` for absent or hidden instances) across
+    Router, Python (`mesh.registry.describe_instance`), TypeScript / `meshcall/web`
+    (`mesh.registry.describeInstance`), and Go (`mesh.Registry().DescribeInstance`).
+  - Added optional `instance_id` and `principal` exact-match filters to
+    `meshcall.router.v1.TunnelService/list` (backward compatible with `{}`) and
+    SDK clients (`mesh.tunnels.list(instance=..., principal=...)`,
+    `mesh.tunnels.list({ instance, principal })`, `mesh.Tunnels().ListFiltered`).
+
+### Changed
+
+- **Off-lock management response encoding**:
+  - Moved response sorting, contract JSON parsing/enrichment, `json.Marshal`,
+    and outbox frame serialization for built-in Router management RPCs
+    (`Registry/list`, `Registry/describe`, `Registry/describe_instance`,
+    `TunnelService/list`, `AuthService/*`, `Endpoints/list`) outside `Router.mu`
+    so large management queries no longer stall the Router's forwarding lock.
+
 ## [0.5.2] - 2026-12-18
 
 ### Added

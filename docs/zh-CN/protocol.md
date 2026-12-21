@@ -161,12 +161,13 @@ WebSocket 可运行在 TCP（`ws://host:port`、`wss://host:port`）或各平台
 
 `services[].contract` 携带服务的跨语言可移植契约条目（版本、描述、方法 Schema、参数、注解，以及双向流方法的 `duplex_reason`）。契约对路由本身不透明（仅校验为合法 JSON）。当同一服务有多个实例注册时，`Router` 始终保留**方法数最多（最宽）**的那份契约，并在更宽的超集实例注册时自动替换旧契约。
 
-`meshcall.router.v1.Registry` 提供两个一元方法（开发模式免认证可读；开启鉴权后需具备 `call` ACL；隧道连接始终可在其授权视图内调用）：
+`meshcall.router.v1.Registry` 提供三个一元方法（开发模式免认证可读；开启鉴权后需具备 `call` ACL；隧道连接始终可在其授权视图内调用）：
 
 - `list {}` → `{services: [{name, version?, description?, targeted, instances: [{id, inflight, max_inflight?, breaker, draining, node?}], methods: [{name, stream, balance, description?, annotations?, deprecated?, parameters?, duplex_reason?, instances[]}]}], cluster?: {node, store, nodes: [{id, connected}]}}`
   - 返回结果按调用方的 `call` 权限过滤。正在排空的实例仍列在 `instances` 中并标记 `draining: true`。
   - 集群模式下，每个 `instances[]` 条目附带 `node`（实例所属节点 ID；对远端实例而言，`inflight` 与 `breaker` 反映当前边缘节点转发的局部视图），且顶层附带 `cluster` 状态。
 - `describe {service}` → 返回单个服务对象外加按调用方可见方法过滤后的 `contract?`。查询无权访问或不存在的服务均返回相同的 `method_not_found`，防止通过 `Registry` 探测隐藏服务。
+- `describe_instance {instance_id}` → O(1) 查询单个已注册实例：`{id, inflight, max_inflight?, breaker, draining, node?, capabilities?, services: [{name, targeted, methods: [{name, stream, balance}]}]}`（服务与方法均按确定性字典序排序并按调用方 `call` 权限过滤；正在排空的实例仍可查询并标记 `draining: true`）。在隧道连接上仅可见该隧道自身的目标实例。查询未注册实例、隧道视图外的其他实例或调用方无权访问任何方法的实例均返回相同的不可重试 `unavailable`（`instance_unknown`，附 `instance_id`），防止探测隐藏实例。
 
 ### 调用方身份自检（`AuthService/whoami`）
 
@@ -314,13 +315,13 @@ WebSocket 可运行在 TCP（`ws://host:port`、`wss://host:port`）或各平台
 
 | 方法 | 请求 | 返回结果 |
 | --- | --- | --- |
-| `open` | `instance_id`、`scopes[{service, methods[]}]`、`principal`、`ttl_seconds`（`1..86400`）、`max_connections?`、`e2e_key?` | `credential`（`mtun_…` / `mtun_e2e.…`，仅返回一次）、`tunnel_id`、`instance_id`、`principal`、`scopes`、`expires_at_unix_ms`、`max_connections?`、`e2e_key?`、`connections`、`online` |
+| `open` | `instance_id`、`scopes[{service, methods[]}]`、`principal`、`ttl_seconds`（`1..86400`）、`max_connections?`、`e2e_key?`、`intersect_scopes?` | `credential`（`mtun_…` / `mtun_e2e.…`，仅返回一次）、`tunnel_id`、`instance_id`、`principal`、`scopes`、`expires_at_unix_ms`、`max_connections?`、`e2e_key?`、`connections`、`online` |
 | `revoke` | `tunnel_id` | `revoked` |
-| `list` | `{}` | `tunnels[]`（字段与 `open` 相同，不含 `credential`） |
+| `list` | `{instance_id?, principal?}` | `tunnels[]`（字段与 `open` 相同，不含 `credential`） |
 
-仅具备相应 `call` ACL 的账号与 API Key 可调用 `TunnelService`（开发模式下任何人均可）；临时范围令牌、`anonymous` 与隧道连接不得签发隧道。每个 scope 必须指向目标实例已注册的服务与方法，且不超出签发方自身的 `call` 权限。`revoke` 与 `list` 仅能操作签发方自己的隧道。
+仅具备相应 `call` ACL 的账号与 API Key 可调用 `TunnelService`（开发模式下任何人均可）；临时范围令牌、`anonymous` 与隧道连接不得签发隧道。默认情况下（`intersect_scopes: false` 或省略），每个 scope 必须指向目标实例已注册的服务与方法，且不超出签发方自身的 `call` 权限。当 `intersect_scopes: true` 时，`Router` 先对**每一项**请求的 `(service, method)` 严格校验语法与签发方 `call` 权限（越权请求始终返回 `permission_denied`，绝不静默丢弃或探测目标隐藏服务），再以 O(1) 将其与目标实例实际注册的服务与方法取交集（单机与集群模式行为一致）：对至少提供一个方法的已匹配服务保留通配符 `["*"]`，显式方法白名单按原序取交集并去重；若交集为空则返回不可重试的 `unavailable`（`no_matching_scopes`，附 `instance_id`）。最终生效的 `scopes` 同步用于 `TunnelHost/offer`、隧道 ACL、集群持久化与 `open` 返回值。`revoke` 与 `list` 仅能操作签发方自己的隧道（`list` 支持可选的 `instance_id` 与 `principal` 精确过滤；`{}` 返回全部）。
 
-`open` 失败契约：目标未注册 → `unavailable` / `instance_unknown`；目标排空中 → `unavailable` / `instance_draining`；集群目标离线 → `unavailable` / `instance_offline`；scope/TTL/`e2e_key` 非法 → `invalid_argument`；scope 越权 → `permission_denied`；实例拒绝或缺少 `tunnels` 能力 → `permission_denied` / `tunnel_rejected`；容量已满 → `resource_exhausted` / `overloaded`；集群存储不可达 → `unavailable` / `cluster_store_unavailable`。
+`open` 失败契约：目标未注册 → `unavailable` / `instance_unknown`；目标排空中 → `unavailable` / `instance_draining`；集群目标离线 → `unavailable` / `instance_offline`；scope/TTL/`e2e_key` 非法 → `invalid_argument`；scope 越权 → `permission_denied`；启用 `intersect_scopes: true` 时交集为空 → 不可重试 `unavailable` / `no_matching_scopes`；实例拒绝或缺少 `tunnels` 能力 → `permission_denied` / `tunnel_rejected`；容量已满 → `resource_exhausted` / `overloaded`；集群存储不可达 → `unavailable` / `cluster_store_unavailable`。
 
 ### 实例同意
 
@@ -334,7 +335,7 @@ WebSocket 可运行在 TCP（`ws://host:port`、`wss://host:port`）或各平台
 客户端将隧道凭据作为 Bearer Token 放入 HTTP `Authorization` 头或 `hello.authorization`。过期凭据返回 HTTP `401` / 关闭码 `4401`；达到 `max_connections` 返回 HTTP `429` / 关闭码 `4429`（在途 HTTP 请求计为连接）。在隧道连接上：
 
 - `call.open` 仅解析到目标实例且仅限 `scopes` 内方法（`instance_id` 隐含为目标，可省略或等于目标）。任何越界调用（其他实例、其他服务、scope 外方法、`Router` 管理服务）均返回 `permission_denied`（`tunnel_scope`，附隧道自身 `instance_id`），无论目标是否存在响应完全一致。
-- `meshcall.router.v1.Registry/list`、`meshcall.router.v1.Registry/describe`（始终放行）与 `/v1/openapi.json` 仅暴露该隧道的受限视图，且仅列出目标实例（对视图外服务的 `describe` 返回 `method_not_found`）。
+- `meshcall.router.v1.Registry/list`、`meshcall.router.v1.Registry/describe`、`meshcall.router.v1.Registry/describe_instance`（三者始终放行）与 `/v1/openapi.json` 仅暴露该隧道的受限视图，且仅列出目标实例（对视图外服务的 `describe` 返回 `method_not_found`，对其他实例的 `describe_instance` 返回 `unavailable` / `instance_unknown`）。
 - 角色固定为 `client`（不可注册服务，不可签发令牌或隧道）。`meshcall.router.v1.AuthService/whoami` 返回 `tunnel` 字段。
 - `Router` 剥离客户端 `meshcall-tunnel-*`，注入 `meshcall-tunnel-id`、`meshcall-tunnel-principal` 与目标 `instance_id`，并将幂等去重隔离在 `t:<tunnel_id>` 作用域内。
 
@@ -581,7 +582,7 @@ MeshCall 在协议层使用 `ping` / `pong` 帧保活，而非依赖底层传输
 | `permission_denied` | 身份无权限（或实例要求已认证 E2E 客户端） | 否 | Router、server |
 | `unauthenticated` | 凭据无效/过期/被吊销，或 E2E 握手/帧校验失败 | 否 | Router、server、client |
 | `resource_exhausted` | 达到容量上限（`max_inflight`、并发/连接上限或 `frame_too_large`） | 是（`frame_too_large` 为否） | Router、server、client |
-| `unavailable` | 无可用实例、连接断开、熔断打开或集群存储不可达 | 是（`instance_unknown` 为否） | Router、client、server |
+| `unavailable` | 无可用实例、连接断开、熔断打开或集群存储不可达 | 是（`instance_unknown`、`no_matching_scopes` 为否） | Router、client、server |
 | `protocol_error` | 帧或 Schema 违反本协议 | 否 | 任意节点 |
 | `internal` | 服务端意外异常或服务端输出契约校验 bug | 否 | server |
 
@@ -597,7 +598,8 @@ MeshCall 在协议层使用 `ping` / `pong` 帧保活，而非依赖底层传输
 | `circuit_open` | `unavailable` | `router` | 是 | 所有提供该方法的实例均处于熔断状态；等待冷却后重试 |
 | `balance_disabled` | `unavailable` | `router` | 是 | `balance: disabled` 方法存在多个已注册实例 |
 | `cancelled` | `cancelled` | `router` | 是 | 加入的幂等调用被主调用方取消或断链 |
-| `instance_unknown` | `unavailable` | `router` / `server` | 否 | 定向调用的 `instance_id` 未注册该 `service` |
+| `instance_unknown` | `unavailable` | `router` / `server` | 否 | 定向调用的 `instance_id` 未注册该 `service`（或 `Registry/describe_instance` 查询不存在/无权访问的实例） |
+| `no_matching_scopes` | `unavailable` | `router` | 否 | `TunnelService/open` 启用 `intersect_scopes: true` 时，目标 `instance_id` 未注册所请求的任何服务或方法 |
 | `instance_draining` | `unavailable` | `router` | 是 | 定向调用的 `instance_id` 正在排空 |
 | `instance_required` | `invalid_argument` | `router` / `server` | 否 | 调用 `targeted: true` 服务时未传 `instance_id` |
 | `instance_offline` | `unavailable` | `router` | 是 | 隧道目标离线、远端集群链路断开或集群节点失联且处于 `--cluster-offline-grace` 宽限期内 |

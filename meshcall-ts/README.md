@@ -301,7 +301,7 @@ Pass at most one of `token`, `credentials` (Node only), or `tunnel` to `new Mesh
 
 Both `meshcall` and `meshcall/web` expose three typed sub-clients:
 
-- **`mesh.registry`** (`meshcall.router.v1.Registry`): `await mesh.registry.list()`, `await mesh.registry.describe(service)`.
+- **`mesh.registry`** (`meshcall.router.v1.Registry`): `await mesh.registry.list()`, `await mesh.registry.describe(service)`, `await mesh.registry.describeInstance(instanceId)`.
 - **`mesh.auth`** (`meshcall.router.v1.AuthService`):
   - `await mesh.auth.whoami()`
   - `await mesh.auth.issueToken(scopes, ttlSeconds = 900, { principal }?)` — when `principal` is set, the Router injects `meshcall-token-principal` and handlers read `ctx.tokenPrincipal`.
@@ -309,9 +309,9 @@ Both `meshcall` and `meshcall/web` expose three typed sub-clients:
   - `await mesh.auth.listTokens()`
   - `await mesh.auth.revokeToken(tokenId)`
 - **`mesh.tunnels`** (`meshcall.router.v1.TunnelService`):
-  - `await mesh.tunnels.open({ instance, scopes, principal, ttlSeconds, maxConnections, e2eKey })`
+  - `await mesh.tunnels.open({ instance, scopes, principal, ttlSeconds, maxConnections, e2eKey, intersectScopes })`
   - `await mesh.tunnels.revoke(tunnelId)`
-  - `await mesh.tunnels.list()`
+  - `await mesh.tunnels.list({ instance?, principal? })`
 
 ### Tunnels and end-to-end encryption (WebCrypto)
 

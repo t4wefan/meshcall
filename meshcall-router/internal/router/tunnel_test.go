@@ -668,3 +668,216 @@ func TestEndToEndTunnelRelaysSealedCallsOnly(t *testing.T) {
 		t.Fatalf("HTTP on an E2E tunnel: %d %s", resp.StatusCode, body)
 	}
 }
+
+func TestTunnelOpenIntersectScopes(t *testing.T) {
+	auth := authFrom(t, map[string]any{
+		"users": []map[string]any{
+			{"username": "admin", "password_hash": passwordHash(), "roles": []string{"client", "server"},
+				"register": []string{"*"}, "call": []string{"*"}},
+			{"username": "limited", "password_hash": passwordHash(), "roles": []string{"client"},
+				"call": []string{TunnelService + "/*", testService + "/echo", "missing.v1.Allowed/*"}},
+		},
+	})
+	r := runningRouter(t, auth)
+	adminHeader := basicHeader("admin", "test-only-password")
+	limitedHeader := basicHeader("limited", "test-only-password")
+
+	host, frames := tunnelHost(t, r, "box-a", adminHeader, true)
+
+	// Register a second instance whose single service exposes zero methods.
+	emptyHost := dial(t, r, adminHeader)
+	send(t, emptyHost, frame{Kind: "hello", Protocol: Protocol, Role: "server", PeerID: "box-empty", InstanceID: "box-empty", Capabilities: []string{TunnelCapability}})
+	if got := receive(t, emptyHost); got.Kind != "hello.ack" {
+		t.Fatalf("hello emptyHost: %+v", got)
+	}
+	send(t, emptyHost, frame{Kind: "server.register", InstanceID: "box-empty", Services: []service{{Name: "empty.v1.Zero", Methods: []method{}}}})
+	if got := receive(t, emptyHost); got.Kind != "server.register.ack" {
+		t.Fatalf("register emptyHost: %+v", got)
+	}
+
+	admin := clientConn(t, r, adminHeader)
+	limited := clientConn(t, r, limitedHeader)
+
+	// Default (intersect_scopes omitted or false) preserves strict invalid_argument rejection.
+	for _, req := range []string{
+		`{"instance_id":"box-a","principal":"p","ttl_seconds":60,"scopes":[{"service":"test.v1.Echo","methods":["*"]},{"service":"missing.v1.Svc","methods":["*"]}]}`,
+		`{"instance_id":"box-a","principal":"p","ttl_seconds":60,"intersect_scopes":false,"scopes":[{"service":"test.v1.Echo","methods":["echo","missing"]}]}`,
+	} {
+		if got := call(t, admin, "strict-"+randomHex(4), TunnelService, "open", req, nil); got.Error == nil || got.Error.Code != "invalid_argument" {
+			t.Fatalf("strict open should reject with invalid_argument: %+v", got)
+		}
+	}
+
+	// Wildcard scopes intersect cleanly: registered services stay ["*"], missing services drop.
+	wildOffer, wildRes := openTunnelVia(t, admin, host, frames, `{
+		"instance_id":"box-a","principal":"user:wild","ttl_seconds":60,"intersect_scopes":true,
+		"scopes":[
+			{"service":"test.v1.Echo","methods":["*"]},
+			{"service":"missing.v1.Svc","methods":["*"]},
+			{"service":"test.v1.Other","methods":["*","nonexistent"]}
+		]
+	}`, true)
+	if wildRes.Kind != "call.result" {
+		t.Fatalf("wildcard intersect open: %+v", wildRes.Error)
+	}
+	var offered struct {
+		Scopes []TunnelScope `json:"scopes"`
+	}
+	var opened openedTunnel
+	_ = json.Unmarshal(wildOffer.Payload, &offered)
+	_ = json.Unmarshal(wildRes.Payload, &opened)
+	wantWild := []TunnelScope{
+		{Service: testService, Methods: []string{"*"}},
+		{Service: otherService, Methods: []string{"*"}},
+	}
+	if fmt.Sprint(offered.Scopes) != fmt.Sprint(wantWild) || fmt.Sprint(opened.Scopes) != fmt.Sprint(wantWild) {
+		t.Fatalf("wildcard effective scopes mismatch: offer=%+v result=%+v want=%+v", offered.Scopes, opened.Scopes, wantWild)
+	}
+
+	// Explicit method allowlist intersects, preserves order, deduplicates, and drops unmatched services.
+	explicitOffer, explicitRes := openTunnelVia(t, admin, host, frames, `{
+		"instance_id":"box-a","principal":"user:collab","ttl_seconds":60,"intersect_scopes":true,
+		"scopes":[
+			{"service":"missing.v1.Svc","methods":["read"]},
+			{"service":"test.v1.Echo","methods":["echo","nonexistent","echo"]},
+			{"service":"test.v1.Other","methods":["not_served"]}
+		]
+	}`, true)
+	if explicitRes.Kind != "call.result" {
+		t.Fatalf("explicit intersect open: %+v", explicitRes.Error)
+	}
+	var offeredExplicit struct {
+		Scopes []TunnelScope `json:"scopes"`
+	}
+	var openedExplicit openedTunnel
+	_ = json.Unmarshal(explicitOffer.Payload, &offeredExplicit)
+	_ = json.Unmarshal(explicitRes.Payload, &openedExplicit)
+	wantExplicit := []TunnelScope{{Service: testService, Methods: []string{"echo"}}}
+	if fmt.Sprint(offeredExplicit.Scopes) != fmt.Sprint(wantExplicit) || fmt.Sprint(openedExplicit.Scopes) != fmt.Sprint(wantExplicit) {
+		t.Fatalf("explicit effective scopes mismatch: offer=%+v result=%+v want=%+v", offeredExplicit.Scopes, openedExplicit.Scopes, wantExplicit)
+	}
+
+	// Tunnel client enforces intersected scopes on calls and Registry view.
+	tunClient := clientConn(t, r, "Bearer "+openedExplicit.Credential)
+	openCall(t, tunClient, "ok-echo", testService, "echo", `{}`, nil)
+	routed := next(t, frames)
+	send(t, host, frame{Kind: "call.result", CallID: routed.CallID, Payload: json.RawMessage(`{"ok":true}`)})
+	if got := receive(t, tunClient); got.Kind != "call.result" {
+		t.Fatalf("allowed echo failed: %+v", got)
+	}
+	if denied := call(t, tunClient, "deny-dl", testService, "download", `{}`, nil); denied.Error == nil || denied.Error.Code != "permission_denied" || errorReason(denied) != "tunnel_scope" {
+		t.Fatalf("unmatched method should be denied: %+v", denied)
+	}
+	if denied := call(t, tunClient, "deny-other", otherService, "ping", `{}`, nil); denied.Error == nil || denied.Error.Code != "permission_denied" || errorReason(denied) != "tunnel_scope" {
+		t.Fatalf("unmatched service should be denied: %+v", denied)
+	}
+
+	// Empty intersection returns non-retryable unavailable / no_matching_scopes with instance_id.
+	for _, tc := range []struct{ name, req, wantInst string }{
+		{"no matching service", `{"instance_id":"box-a","principal":"p","ttl_seconds":60,"intersect_scopes":true,"scopes":[{"service":"missing.v1.Svc","methods":["*"]}]}`, "box-a"},
+		{"no matching method", `{"instance_id":"box-a","principal":"p","ttl_seconds":60,"intersect_scopes":true,"scopes":[{"service":"test.v1.Echo","methods":["nope"]}]}`, "box-a"},
+		{"zero-method service", `{"instance_id":"box-empty","principal":"p","ttl_seconds":60,"intersect_scopes":true,"scopes":[{"service":"empty.v1.Zero","methods":["*"]}]}`, "box-empty"},
+	} {
+		got := call(t, admin, "empty-"+randomHex(4), TunnelService, "open", tc.req, nil)
+		if got.Error == nil || got.Error.Code != "unavailable" || got.Error.Retryable || errorReason(got) != "no_matching_scopes" {
+			t.Fatalf("%s: want non-retryable unavailable/no_matching_scopes, got %+v", tc.name, got.Error)
+		}
+		var details map[string]any
+		_ = json.Unmarshal(got.Error.Details, &details)
+		if details["source"] != "router" || details["instance_id"] != tc.wantInst {
+			t.Fatalf("%s details: %s", tc.name, got.Error.Details)
+		}
+	}
+
+	// Syntax validation still rejects malformed scopes with invalid_argument.
+	for _, bad := range []string{
+		`{"instance_id":"box-a","principal":"p","ttl_seconds":60,"intersect_scopes":true,"scopes":[{"service":"","methods":["*"]}]}`,
+		`{"instance_id":"box-a","principal":"p","ttl_seconds":60,"intersect_scopes":true,"scopes":[{"service":"*","methods":["*"]}]}`,
+		`{"instance_id":"box-a","principal":"p","ttl_seconds":60,"intersect_scopes":true,"scopes":[{"service":"meshcall.router.v1.Registry","methods":["*"]}]}`,
+		`{"instance_id":"box-a","principal":"p","ttl_seconds":60,"intersect_scopes":true,"scopes":[{"service":"test.v1.Echo","methods":["echo"]},{"service":"test.v1.Echo","methods":["download"]}]}`,
+		`{"instance_id":"box-a","principal":"p","ttl_seconds":60,"intersect_scopes":true,"scopes":[{"service":"test.v1.Echo","methods":[]}]}`,
+		`{"instance_id":"box-a","principal":"p","ttl_seconds":60,"intersect_scopes":true,"scopes":[{"service":"test.v1.Echo","methods":["bad/method"]}]}`,
+		`{"instance_id":"box-a","principal":"p","ttl_seconds":60,"intersect_scopes":true,"scopes":[{"service":"test.v1.Echo","methods":["e*"]}]}`,
+	} {
+		if got := call(t, admin, "bad-"+randomHex(4), TunnelService, "open", bad, nil); got.Error == nil || got.Error.Code != "invalid_argument" {
+			t.Fatalf("malformed scope %s: got %+v", bad, got)
+		}
+	}
+
+	// Permission red line: unauthorized scopes NEVER get silently dropped and always fail permission_denied.
+	for _, tc := range []struct{ name, req string }{
+		{"wildcard beyond issuer", `{"instance_id":"box-a","principal":"p","ttl_seconds":60,"intersect_scopes":true,"scopes":[{"service":"test.v1.Echo","methods":["*"]}]}`},
+		{"unpermitted served method", `{"instance_id":"box-a","principal":"p","ttl_seconds":60,"intersect_scopes":true,"scopes":[{"service":"test.v1.Echo","methods":["echo","download"]}]}`},
+		{"unpermitted served service", `{"instance_id":"box-a","principal":"p","ttl_seconds":60,"intersect_scopes":true,"scopes":[{"service":"test.v1.Echo","methods":["echo"]},{"service":"test.v1.Other","methods":["ping"]}]}`},
+		{"unpermitted absent service", `{"instance_id":"box-a","principal":"p","ttl_seconds":60,"intersect_scopes":true,"scopes":[{"service":"test.v1.Echo","methods":["echo"]},{"service":"secret.v1.Nope","methods":["*"]}]}`},
+	} {
+		if got := call(t, limited, "perm-"+randomHex(4), TunnelService, "open", tc.req, nil); got.Error == nil || got.Error.Code != "permission_denied" {
+			t.Fatalf("%s: want permission_denied, got %+v", tc.name, got)
+		}
+	}
+
+	// Restricted issuer requesting only scopes within its ACL intersects cleanly.
+	_, limitedRes := openTunnelVia(t, limited, host, frames, `{
+		"instance_id":"box-a","principal":"user:ok","ttl_seconds":60,"intersect_scopes":true,
+		"scopes":[
+			{"service":"test.v1.Echo","methods":["echo"]},
+			{"service":"missing.v1.Allowed","methods":["*"]}
+		]
+	}`, true)
+	if limitedRes.Kind != "call.result" {
+		t.Fatalf("limited issuer allowed intersect: %+v", limitedRes.Error)
+	}
+	var openedLimited openedTunnel
+	_ = json.Unmarshal(limitedRes.Payload, &openedLimited)
+	if fmt.Sprint(openedLimited.Scopes) != fmt.Sprint(wantExplicit) {
+		t.Fatalf("limited issuer scopes: %+v, want %+v", openedLimited.Scopes, wantExplicit)
+	}
+}
+
+func TestTunnelListFiltering(t *testing.T) {
+	r := runningRouter(t, nil)
+	hostA, framesA := tunnelHost(t, r, "box-a", "", true)
+	hostB, framesB := tunnelHost(t, r, "box-b", "", true)
+	issuer := clientConn(t, r, "")
+
+	t1 := mustOpen(t, issuer, hostA, framesA, `{"instance_id":"box-a","principal":"user:alice","ttl_seconds":60,"scopes":[{"service":"test.v1.Echo","methods":["echo"]}]}`)
+	t2 := mustOpen(t, issuer, hostA, framesA, `{"instance_id":"box-a","principal":"user:bob","ttl_seconds":60,"scopes":[{"service":"test.v1.Echo","methods":["echo"]}]}`)
+	t3 := mustOpen(t, issuer, hostB, framesB, `{"instance_id":"box-b","principal":"user:alice","ttl_seconds":60,"scopes":[{"service":"test.v1.Echo","methods":["echo"]}]}`)
+
+	listIDs := func(payload string) []string {
+		res := call(t, issuer, "list-"+randomHex(4), TunnelService, "list", payload, nil)
+		if res.Error != nil {
+			t.Fatalf("list %s: %+v", payload, res.Error)
+		}
+		var out struct {
+			Tunnels []TunnelInfo `json:"tunnels"`
+		}
+		if err := json.Unmarshal(res.Payload, &out); err != nil {
+			t.Fatal(err)
+		}
+		ids := make([]string, 0, len(out.Tunnels))
+		for _, info := range out.Tunnels {
+			ids = append(ids, info.TunnelID)
+		}
+		return ids
+	}
+
+	if got := listIDs(`{}`); len(got) != 3 {
+		t.Fatalf("list all: got %v (want 3: %s, %s, %s)", got, t1.TunnelID, t2.TunnelID, t3.TunnelID)
+	}
+	if got := listIDs(`{"instance_id":"box-a"}`); len(got) != 2 {
+		t.Fatalf("list by instance_id: got %v, want 2", got)
+	}
+	if got := listIDs(`{"principal":"user:alice"}`); len(got) != 2 {
+		t.Fatalf("list by principal: got %v, want 2", got)
+	}
+	if got := listIDs(`{"instance_id":"box-a","principal":"user:alice"}`); len(got) != 1 || got[0] != t1.TunnelID {
+		t.Fatalf("list by both: got %v, want [%s]", got, t1.TunnelID)
+	}
+	if got := listIDs(`{"instance_id":"box-none"}`); len(got) != 0 {
+		t.Fatalf("list unmatched: got %v, want []", got)
+	}
+	if bad := call(t, issuer, "list-bad", TunnelService, "list", `{"unknown":true}`, nil); bad.Error == nil || bad.Error.Code != "invalid_argument" {
+		t.Fatalf("list unknown field: %+v", bad)
+	}
+}

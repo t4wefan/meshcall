@@ -3,7 +3,6 @@ package router
 import (
 	"crypto/sha256"
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
 	"net/url"
 	"slices"
@@ -53,17 +52,17 @@ func validatePublicURLs(urls []string) ([]string, error) {
 	return out, nil
 }
 
-// Called under Router.mu.
-func (r *Router) endpoints(p *peer, f frame) {
+// Called under Router.mu; returns a post-lock reply closure.
+func (r *Router) endpoints(p *peer, f frame) func() {
 	fail := func(code, message string) { p.send(callError(f.CallID, code, message, false)) }
 	if f.Method != "list" {
 		fail("method_not_found", "Unknown Endpoints method "+f.Method)
-		return
+		return nil
 	}
 	var request struct{}
 	if !readRequest(f.Payload, &request) {
 		fail("invalid_argument", "list expects an empty object")
-		return
+		return nil
 	}
 	refresh := r.config.EndpointsRefresh
 	if refresh <= 0 {
@@ -120,14 +119,12 @@ func (r *Router) endpoints(p *peer, f frame) {
 		stale = !r.cluster.storeReachable()
 	}
 
-	payload, err := json.Marshal(EndpointsResponse{
+	response := EndpointsResponse{
 		Endpoints:           list,
 		RefreshAfterSeconds: refreshSeconds,
 		Stale:               stale,
-	})
-	if err != nil {
-		fail("internal", "Could not encode endpoints result")
-		return
 	}
-	p.send(frame{Kind: "call.result", CallID: f.CallID, Payload: payload})
+	return func() {
+		sendManagementResult(p, f.CallID, response)
+	}
 }

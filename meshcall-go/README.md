@@ -248,9 +248,9 @@ Pass at most one credential option to `NewMesh` / `ConnectMesh` (passing more th
 
 | Accessor | Service | Methods |
 | --- | --- | --- |
-| `mesh.Registry()` | `meshcall.router.v1.Registry` | `List(ctx)`, `Describe(ctx, service)` |
+| `mesh.Registry()` | `meshcall.router.v1.Registry` | `List(ctx)`, `Describe(ctx, service)`, `DescribeInstance(ctx, instanceID)` |
 | `mesh.Auth()` | `meshcall.router.v1.AuthService` | `Whoami(ctx)`, `IssueToken(ctx, req)`, `RenewToken(ctx, tokenID, ttlSeconds)`, `ListTokens(ctx)`, `RevokeToken(ctx, tokenID)` |
-| `mesh.Tunnels()` | `meshcall.router.v1.TunnelService` | `Open(ctx, req)`, `Revoke(ctx, tunnelID)`, `List(ctx)` |
+| `mesh.Tunnels()` | `meshcall.router.v1.TunnelService` | `Open(ctx, req)` (supports `IntersectScopes`), `Revoke(ctx, tunnelID)`, `List(ctx)`, `ListFiltered(ctx, filter)` |
 
 On the server side, calls authenticated by a temporary token issued with a `principal` carry it in `ctx.TokenPrincipal` (injected by the Router as `meshcall-token-principal`; callers cannot forge it).
 
