@@ -36,6 +36,7 @@ var scenarios = []scenario{
 	{"http: closing the request cancels the call", httpCancelOnDisconnect},
 	{"idempotency: duplicate keys join once and replay", idempotency},
 	{"tunnel: open waits for the instance's consent", tunnelConsent},
+	{"tunnel: intersect_scopes narrows scopes to what the instance serves", tunnelIntersectScopes},
 	{"tunnel: every shape reaches only the target, Registry and OpenAPI too", tunnelScope},
 	{"tunnel: the instance sees an identity no client can forge", tunnelIdentity},
 	{"tunnel: revoke ends connections, expiry does not", tunnelLifetime},

@@ -11,6 +11,7 @@ import {
   Router,
   service,
   UnauthenticatedError,
+  UnavailableError,
   z,
   type DuplexChannel,
   type RpcContext,
@@ -128,4 +129,57 @@ test("tunnel credentials have one way in", () => {
   assert.throws(() => new Mesh(router, { token: "mt_x", tunnel: "mtun_x" }), /one of/u);
   assert.throws(() => new Mesh(router, { tunnel: "mtun_abc" }).mount(new Workspace()), /cannot serve/u);
   assert.throws(() => new Mesh(router).mount(new Workspace(), { onTunnelClosed: () => undefined }), /needs acceptTunnels/u);
+});
+
+test("intersectScopes, filtered tunnel list, and describeInstance", { timeout: 15000, skip: routerMissing }, async () => {
+  await using router = await LocalRouter.start({ port: 0 });
+  const boxA = new Mesh(router).mount(new Workspace(), { instanceId: "box-a", accessLog: false, acceptTunnels: true });
+  const boxB = new Mesh(router).mount(new Workspace(), { instanceId: "box-b", accessLog: false, acceptTunnels: true });
+  await using _a = await boxA.startServing();
+  await using _b = await boxB.startServing();
+  await using issuer = await Mesh.connect(router);
+
+  // Strict default rejects unregistered services.
+  const strictErr = await rejection(issuer.tunnels.open({
+    instance: "box-a", scopes: ["test.v1.Workspace", "missing.v1.Svc"], principal: "user:alice",
+  }));
+  assert.ok(strictErr instanceof InvalidArgumentError, String(strictErr));
+
+  // intersectScopes narrows explicit method allowlists and drops absent services.
+  const opened = await issuer.tunnels.open({
+    instance: "box-a",
+    scopes: [{ service: "test.v1.Workspace", methods: ["whoami", "nonexistent"] }, "missing.v1.Svc"],
+    principal: "user:alice",
+    intersectScopes: true,
+  });
+  assert.deepEqual(opened.scopes, [{ service: "test.v1.Workspace", methods: ["whoami"] }]);
+
+  const openedB = await issuer.tunnels.open({
+    instance: "box-b",
+    scopes: ["test.v1.Workspace", "missing.v1.Svc"],
+    principal: "user:bob",
+    intersectScopes: true,
+  });
+  assert.deepEqual(openedB.scopes, [{ service: "test.v1.Workspace", methods: ["*"] }]);
+
+  // Empty intersection returns non-retryable UnavailableError (no_matching_scopes).
+  const emptyErr = await rejection(issuer.tunnels.open({
+    instance: "box-a", scopes: ["missing.v1.Svc"], principal: "user:alice", intersectScopes: true,
+  }));
+  assert.ok(emptyErr instanceof UnavailableError && emptyErr.reason === "no_matching_scopes" && !emptyErr.retryable, String(emptyErr));
+
+  // Filtered TunnelService/list.
+  assert.equal((await issuer.tunnels.list()).length, 2);
+  assert.deepEqual((await issuer.tunnels.list({ instance: "box-a" })).map((t) => t.tunnel_id), [opened.tunnel_id]);
+  assert.deepEqual((await issuer.tunnels.list({ principal: "user:bob" })).map((t) => t.tunnel_id), [openedB.tunnel_id]);
+  assert.deepEqual(await issuer.tunnels.list({ instance: "box-a", principal: "user:bob" }), []);
+
+  // Registry/describe_instance returns single-instance view.
+  const detail = await issuer.registry.describeInstance("box-a");
+  assert.equal(detail.id, "box-a");
+  assert.ok(detail.capabilities?.includes("tunnels"));
+  assert.deepEqual(detail.services.map((s) => s.name), ["test.v1.Workspace"]);
+  assert.deepEqual(detail.services[0]!.methods.map((m) => m.name), ["terminal", "whoami"]);
+  const missingErr = await rejection(issuer.registry.describeInstance("ghost"));
+  assert.ok(missingErr instanceof UnavailableError && missingErr.reason === "instance_unknown", String(missingErr));
 });

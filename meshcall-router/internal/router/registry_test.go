@@ -106,3 +106,117 @@ func TestRegistryShowsOnlyWhatTheCallerMayCall(t *testing.T) {
 	}
 	var _ *websocket.Conn
 }
+
+func TestRegistryDescribeInstance(t *testing.T) {
+	auth := authFrom(t, map[string]any{"users": []map[string]any{
+		{"username": "admin", "password_hash": passwordHash(), "roles": []string{"server", "client"},
+			"register": []string{"*"}, "call": []string{"*"}},
+		{"username": "viewer", "password_hash": passwordHash(), "roles": []string{"client"},
+			"call": []string{RegistryService + "/*", "public.v1.Docs/read"}},
+	}})
+	r := runningRouter(t, auth)
+	adminHeader := basicHeader("admin", "test-only-password")
+	viewerHeader := basicHeader("viewer", "test-only-password")
+
+	register := func(id string, caps []string, svcs ...service) *websocket.Conn {
+		conn := dial(t, r, adminHeader)
+		send(t, conn, frame{Kind: "hello", Protocol: Protocol, Role: "server", PeerID: id, InstanceID: id, Capabilities: caps})
+		if got := receive(t, conn); got.Kind != "hello.ack" {
+			t.Fatalf("hello %s: %+v", id, got)
+		}
+		send(t, conn, frame{Kind: "server.register", InstanceID: id, Services: svcs})
+		if got := receive(t, conn); got.Kind != "server.register.ack" {
+			t.Fatalf("register %s: %+v", id, got)
+		}
+		return conn
+	}
+	docsConn := register("docs-1", []string{TunnelCapability},
+		service{Name: "public.v1.Docs", Targeted: true, Methods: []method{
+			{Name: "write", Stream: "unary", Balance: balance{Kind: "round_robin"}},
+			{Name: "read", Stream: "unary", Balance: balance{Kind: "round_robin"}},
+		}},
+		service{Name: "billing.v1.Invoices", Methods: []method{
+			{Name: "list", Stream: "unary", Balance: balance{Kind: "round_robin"}},
+		}},
+	)
+	_ = register("billing-1", nil, service{Name: "billing.v1.Invoices", Methods: []method{
+		{Name: "list", Stream: "unary", Balance: balance{Kind: "round_robin"}},
+	}})
+
+	admin := clientConn(t, r, adminHeader)
+	viewer := clientConn(t, r, viewerHeader)
+
+	// Admin sees all services and methods (deterministically sorted) plus capabilities.
+	full := call(t, admin, "a1", RegistryService, "describe_instance", `{"instance_id":"docs-1"}`, nil)
+	if full.Error != nil {
+		t.Fatalf("admin describe_instance: %+v", full.Error)
+	}
+	var detail RegistryInstanceDetail
+	if err := json.Unmarshal(full.Payload, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.ID != "docs-1" || detail.Draining || len(detail.Capabilities) != 1 || detail.Capabilities[0] != TunnelCapability ||
+		len(detail.Services) != 2 || detail.Services[0].Name != "billing.v1.Invoices" || detail.Services[1].Name != "public.v1.Docs" ||
+		len(detail.Services[1].Methods) != 2 || detail.Services[1].Methods[0].Name != "read" || detail.Services[1].Methods[1].Name != "write" {
+		t.Fatalf("admin detail: %+v", detail)
+	}
+
+	// Viewer sees only permitted methods on docs-1.
+	partial := call(t, viewer, "v1", RegistryService, "describe_instance", `{"instance_id":"docs-1"}`, nil)
+	if partial.Error != nil {
+		t.Fatalf("viewer describe_instance: %+v", partial.Error)
+	}
+	var vDetail RegistryInstanceDetail
+	_ = json.Unmarshal(partial.Payload, &vDetail)
+	if len(vDetail.Services) != 1 || vDetail.Services[0].Name != "public.v1.Docs" ||
+		len(vDetail.Services[0].Methods) != 1 || vDetail.Services[0].Methods[0].Name != "read" {
+		t.Fatalf("viewer leaked services or methods: %+v", vDetail)
+	}
+
+	// Forbidden instance and nonexistent instance return indistinguishable unavailable/instance_unknown errors.
+	forbidden := call(t, viewer, "v-forbid", RegistryService, "describe_instance", `{"instance_id":"billing-1"}`, nil)
+	missing := call(t, viewer, "v-miss", RegistryService, "describe_instance", `{"instance_id":"ghost-1"}`, nil)
+	normalise := func(f frame, id string) []byte {
+		f.CallID, f.raw = "", nil
+		return bytes.ReplaceAll(f.bytes(), []byte(id), []byte("INST"))
+	}
+	if forbidden.Error == nil || forbidden.Error.Code != "unavailable" || forbidden.Error.Retryable || errorReason(forbidden) != "instance_unknown" ||
+		!bytes.Equal(normalise(forbidden, "billing-1"), normalise(missing, "ghost-1")) {
+		t.Fatalf("forbidden and missing differ:\n%s\n%s", forbidden.bytes(), missing.bytes())
+	}
+
+	// Tunnel connection sees only its own instance (scoped) and cannot probe another instance.
+	frames := pump(t, docsConn)
+	opened := mustOpen(t, admin, docsConn, frames, `{"instance_id":"docs-1","principal":"u","ttl_seconds":60,"scopes":[{"service":"public.v1.Docs","methods":["read"]}]}`)
+	tun := clientConn(t, r, "Bearer "+opened.Credential)
+	own := call(t, tun, "t-own", RegistryService, "describe_instance", `{"instance_id":"docs-1"}`, nil)
+	if own.Error != nil {
+		t.Fatalf("tunnel describe_instance own: %+v", own.Error)
+	}
+	var tDetail RegistryInstanceDetail
+	_ = json.Unmarshal(own.Payload, &tDetail)
+	if len(tDetail.Services) != 1 || len(tDetail.Services[0].Methods) != 1 || tDetail.Services[0].Methods[0].Name != "read" {
+		t.Fatalf("tunnel describe_instance leaked: %+v", tDetail)
+	}
+	other := call(t, tun, "t-other", RegistryService, "describe_instance", `{"instance_id":"billing-1"}`, nil)
+	if other.Error == nil || other.Error.Code != "unavailable" || errorReason(other) != "instance_unknown" {
+		t.Fatalf("tunnel describe_instance foreign: %+v", other)
+	}
+
+	// Draining instance remains queryable with draining: true.
+	send(t, docsConn, frame{Kind: "server.drain"})
+	_ = next(t, frames) // server.drain.ack
+	drained := call(t, admin, "a-drain", RegistryService, "describe_instance", `{"instance_id":"docs-1"}`, nil)
+	var dDetail RegistryInstanceDetail
+	_ = json.Unmarshal(drained.Payload, &dDetail)
+	if !dDetail.Draining {
+		t.Fatalf("draining instance not reported as draining: %+v", dDetail)
+	}
+
+	// Invalid requests return invalid_argument.
+	for _, bad := range []string{`{}`, `{"instance_id":""}`, `{"instance_id":"docs-1","extra":1}`} {
+		if got := call(t, admin, "bad-"+randomHex(4), RegistryService, "describe_instance", bad, nil); got.Error == nil || got.Error.Code != "invalid_argument" {
+			t.Fatalf("bad describe_instance %s: %+v", bad, got)
+		}
+	}
+}

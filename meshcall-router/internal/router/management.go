@@ -555,28 +555,36 @@ func tokenRefusal(id string, err error) frame {
 	return callError(id, "invalid_argument", err.Error(), false)
 }
 
+func sendManagementResult(p *peer, callID string, result any) {
+	payload, err := json.Marshal(result)
+	if err != nil {
+		p.send(callError(callID, "internal", "Could not encode router result", false))
+		return
+	}
+	p.send(frame{Kind: "call.result", CallID: callID, Payload: payload})
+}
+
 // Called under Router.mu, as are all forwarding and registration mutations.
-func (r *Router) management(p *peer, f frame) {
+// Returns an optional post-lock closure so large responses (sorting, contract
+// parsing, json.Marshal, and outbox encoding) do not hold Router.mu.
+func (r *Router) management(p *peer, f frame) func() {
 	fail := func(code, message string) { p.send(callError(f.CallID, code, message, false)) }
 	if f.Service == RegistryService {
-		r.registry(p, f)
-		return
+		return r.registry(p, f)
 	}
 	if f.Service == EndpointsService {
-		r.endpoints(p, f)
-		return
+		return r.endpoints(p, f)
 	}
 	if f.Service == TunnelService {
-		r.tunnelService(p, f)
-		return
+		return r.tunnelService(p, f)
 	}
 	if p.user == nil {
 		fail("unauthenticated", "Router accounts are not configured")
-		return
+		return nil
 	}
 	if f.Service != AuthService {
 		fail("method_not_found", "Unknown router service")
-		return
+		return nil
 	}
 	var result any
 	switch f.Method {
@@ -584,7 +592,7 @@ func (r *Router) management(p *peer, f frame) {
 		var request struct{}
 		if !readRequest(f.Payload, &request) {
 			fail("invalid_argument", "whoami expects an empty object")
-			return
+			return nil
 		}
 		var expires *int64
 		if !p.user.expires.IsZero() {
@@ -609,22 +617,22 @@ func (r *Router) management(p *peer, f frame) {
 	case "issue_token":
 		if !p.user.mayIssueTokens() {
 			fail("permission_denied", "Only accounts may issue temporary tokens")
-			return
+			return nil
 		}
 		var request IssueTokenRequest
 		if !readRequest(f.Payload, &request) {
 			fail("invalid_argument", "Invalid issue_token request")
-			return
+			return nil
 		}
 		if r.cluster != nil {
 			if !r.cluster.storeReachable() {
 				p.send(routerError(f.CallID, "unavailable", "Cluster store is unavailable", true, "cluster_store_unavailable", ""))
-				return
+				return nil
 			}
 			user, issued, err := r.config.Auth.prepareIssue(p.user, request)
 			if err != nil {
 				p.send(tokenRefusal(f.CallID, err))
-				return
+				return nil
 			}
 			data, _ := json.Marshal(tokenEntryFromUser(user))
 			go func() {
@@ -642,18 +650,18 @@ func (r *Router) management(p *peer, f frame) {
 				payload, _ := json.Marshal(issued)
 				p.send(frame{Kind: "call.result", CallID: f.CallID, Payload: payload})
 			}()
-			return
+			return nil
 		}
 		issued, err := r.config.Auth.issue(p.user, request)
 		if err != nil {
 			p.send(tokenRefusal(f.CallID, err))
-			return
+			return nil
 		}
 		result = issued
 	case "renew_token":
 		if !p.user.mayIssueTokens() {
 			fail("permission_denied", "Only accounts may renew temporary tokens")
-			return
+			return nil
 		}
 		var request struct {
 			TokenID    string `json:"token_id"`
@@ -661,17 +669,17 @@ func (r *Router) management(p *peer, f frame) {
 		}
 		if !readRequest(f.Payload, &request) || request.TokenID == "" {
 			fail("invalid_argument", "token_id and ttl_seconds are required")
-			return
+			return nil
 		}
 		if r.cluster != nil {
 			if !r.cluster.storeReachable() {
 				p.send(routerError(f.CallID, "unavailable", "Cluster store is unavailable", true, "cluster_store_unavailable", ""))
-				return
+				return nil
 			}
 			renewed, entry, err := r.config.Auth.prepareRenew(p.user, request.TokenID, request.TTLSeconds)
 			if err != nil {
 				p.send(tokenRefusal(f.CallID, err))
-				return
+				return nil
 			}
 			data, _ := json.Marshal(entry)
 			newExpires := time.UnixMilli(entry.ExpiresUnixMS)
@@ -698,13 +706,13 @@ func (r *Router) management(p *peer, f frame) {
 				}{renewed.TokenID, renewed.ExpiresUnixMS})
 				p.send(frame{Kind: "call.result", CallID: f.CallID, Payload: payload})
 			}()
-			return
+			return nil
 		}
 		// Under r.mu and a.mu: every reader of a token's expiry holds one.
 		renewed, err := r.config.Auth.renew(p.user, request.TokenID, request.TTLSeconds)
 		if err != nil {
 			p.send(tokenRefusal(f.CallID, err))
-			return
+			return nil
 		}
 		result = struct {
 			TokenID       string `json:"token_id"`
@@ -713,12 +721,12 @@ func (r *Router) management(p *peer, f frame) {
 	case "list_tokens":
 		if !p.user.mayIssueTokens() {
 			fail("permission_denied", "Only accounts may list temporary tokens")
-			return
+			return nil
 		}
 		var request struct{}
 		if !readRequest(f.Payload, &request) {
 			fail("invalid_argument", "list_tokens expects an empty object")
-			return
+			return nil
 		}
 		a := r.config.Auth
 		a.mu.Lock()
@@ -731,26 +739,28 @@ func (r *Router) management(p *peer, f frame) {
 			}
 		}
 		a.mu.Unlock()
-		slices.SortFunc(tokens, func(x, y TokenInfo) int { return cmp.Compare(x.ExpiresUnixMS, y.ExpiresUnixMS) })
-		result = struct {
-			Tokens []TokenInfo `json:"tokens"`
-		}{tokens}
+		return func() {
+			slices.SortFunc(tokens, func(x, y TokenInfo) int { return cmp.Compare(x.ExpiresUnixMS, y.ExpiresUnixMS) })
+			sendManagementResult(p, f.CallID, struct {
+				Tokens []TokenInfo `json:"tokens"`
+			}{tokens})
+		}
 	case "revoke_token":
 		if !p.user.mayIssueTokens() {
 			fail("permission_denied", "Only accounts may revoke temporary tokens")
-			return
+			return nil
 		}
 		var request struct {
 			TokenID string `json:"token_id"`
 		}
 		if !readRequest(f.Payload, &request) || request.TokenID == "" {
 			fail("invalid_argument", "token_id is required")
-			return
+			return nil
 		}
 		if r.cluster != nil {
 			if !r.cluster.storeReachable() {
 				p.send(routerError(f.CallID, "unavailable", "Cluster store is unavailable", true, "cluster_store_unavailable", ""))
-				return
+				return nil
 			}
 			if !r.config.Auth.canRevoke(p.user, request.TokenID) {
 				result = struct {
@@ -785,7 +795,7 @@ func (r *Router) management(p *peer, f frame) {
 				}{true})
 				p.send(frame{Kind: "call.result", CallID: f.CallID, Payload: payload})
 			}()
-			return
+			return nil
 		}
 		r.config.Auth.mu.Lock()
 		user := r.config.Auth.tokens[request.TokenID]
@@ -807,7 +817,7 @@ func (r *Router) management(p *peer, f frame) {
 	case "revoke_principal":
 		if !p.user.mayIssueTokens() {
 			fail("permission_denied", "Only accounts may revoke principals")
-			return
+			return nil
 		}
 		var request struct {
 			Principal  string `json:"principal"`
@@ -816,18 +826,18 @@ func (r *Router) management(p *peer, f frame) {
 		}
 		if !readRequest(f.Payload, &request) || request.Principal == "" {
 			fail("invalid_argument", "principal is required")
-			return
+			return nil
 		}
 		entry, err := r.config.Auth.prepareRevocation(request.Issuer, request.Principal, request.TTLSeconds)
 		if err != nil {
 			p.send(tokenRefusal(f.CallID, err))
-			return
+			return nil
 		}
 		expires := time.UnixMilli(entry.ExpiresMS)
 		if r.cluster != nil {
 			if !r.cluster.storeReachable() {
 				p.send(routerError(f.CallID, "unavailable", "Cluster store is unavailable", true, "cluster_store_unavailable", ""))
-				return
+				return nil
 			}
 			data, _ := json.Marshal(entry)
 			key := r.cluster.revocationKey(revocationHash(entry.Issuer, entry.Principal))
@@ -850,7 +860,7 @@ func (r *Router) management(p *peer, f frame) {
 				}{true, disconnected, entry.ExpiresMS})
 				p.send(frame{Kind: "call.result", CallID: f.CallID, Payload: payload})
 			}()
-			return
+			return nil
 		}
 		disconnected := r.applyRevocationLocal(entry.Issuer, entry.Principal, entry.NotBeforeSec, expires)
 		result = struct {
@@ -860,14 +870,11 @@ func (r *Router) management(p *peer, f frame) {
 		}{true, disconnected, entry.ExpiresMS}
 	default:
 		fail("method_not_found", "Unknown router method")
-		return
+		return nil
 	}
-	payload, err := json.Marshal(result)
-	if err != nil {
-		fail("internal", "Could not encode router result")
-		return
+	return func() {
+		sendManagementResult(p, f.CallID, result)
 	}
-	p.send(frame{Kind: "call.result", CallID: f.CallID, Payload: payload})
 }
 
 func readRequest(payload []byte, value any) bool {
@@ -936,24 +943,59 @@ type contractEntry struct {
 	} `json:"methods"`
 }
 
+// RegistryInstanceMethod is one method registered by an instance as reported
+// by Registry/describe_instance.
+type RegistryInstanceMethod struct {
+	Name    string  `json:"name"`
+	Stream  string  `json:"stream"`
+	Balance balance `json:"balance"`
+}
+
+// RegistryInstanceService is one service registered by an instance as reported
+// by Registry/describe_instance.
+type RegistryInstanceService struct {
+	Name     string                   `json:"name"`
+	Targeted bool                     `json:"targeted"`
+	Methods  []RegistryInstanceMethod `json:"methods"`
+}
+
+// RegistryInstanceDetail is returned by Registry/describe_instance.
+type RegistryInstanceDetail struct {
+	ID           string                    `json:"id"`
+	Inflight     int                       `json:"inflight"`
+	MaxInflight  int                       `json:"max_inflight,omitempty"`
+	Breaker      string                    `json:"breaker"`
+	Draining     bool                      `json:"draining"`
+	Node         string                    `json:"node,omitempty"`
+	Capabilities []string                  `json:"capabilities,omitempty"`
+	Services     []RegistryInstanceService `json:"services"`
+}
+
+type serviceSnapshot struct {
+	service  registryService
+	contract json.RawMessage
+}
+
 // Called under Router.mu. Readable without an account so that tooling works in
 // development mode; with accounts configured it needs a call permission on
 // meshcall.router.v1.Registry like any other service.
 //
 // Results are filtered by the caller's call permissions: a service appears
 // only if the caller may call at least one of its methods, and only those
-// methods (and their contract entries) are shown. Describing a service the
-// caller may not call is answered exactly like describing one that does not
-// exist, so the Registry cannot be used to probe for services.
-func (r *Router) registry(p *peer, f frame) {
+// methods (and their contract entries) are shown. Describing a service or
+// instance the caller may not call is answered identically to describing one
+// that does not exist, so the Registry cannot be used to probe hidden targets.
+//
+// Returns a post-lock reply closure so contract parsing, sorting, json.Marshal,
+// and outbox frame encoding run without holding Router.mu.
+func (r *Router) registry(p *peer, f frame) func() {
 	fail := func(code, message string) { p.send(callError(f.CallID, code, message, false)) }
-	var result any
 	switch f.Method {
 	case "list":
 		var request struct{}
 		if !readRequest(f.Payload, &request) {
 			fail("invalid_argument", "list expects an empty object")
-			return
+			return nil
 		}
 		names := make([]string, 0, len(r.services))
 		for name := range r.services {
@@ -962,46 +1004,136 @@ func (r *Router) registry(p *peer, f frame) {
 			}
 		}
 		slices.Sort(names)
-		services := make([]registryService, 0, len(names))
+		snapshots := make([]serviceSnapshot, 0, len(names))
 		for _, name := range names {
-			services = append(services, r.describeService(name, p.user))
+			snapshots = append(snapshots, r.snapshotService(name, p.user))
 		}
 		var status *ClusterStatus
 		if r.cluster != nil {
 			status = r.cluster.status()
 		}
-		result = struct {
-			Services []registryService `json:"services"`
-			Cluster  *ClusterStatus    `json:"cluster,omitempty"`
-		}{services, status}
+		return func() {
+			services := make([]registryService, 0, len(snapshots))
+			for _, snap := range snapshots {
+				services = append(services, enrichServiceFromContract(snap))
+			}
+			sendManagementResult(p, f.CallID, struct {
+				Services []registryService `json:"services"`
+				Cluster  *ClusterStatus    `json:"cluster,omitempty"`
+			}{services, status})
+		}
 	case "describe":
 		var request struct {
 			Service string `json:"service"`
 		}
 		if !readRequest(f.Payload, &request) || request.Service == "" {
 			fail("invalid_argument", "describe expects {\"service\": name}")
-			return
+			return nil
 		}
 		pool := r.services[request.Service]
 		if pool == nil || !r.seesAny(p.user, request.Service, pool) {
 			fail("method_not_found", "No instances registered for "+request.Service)
-			return
+			return nil
 		}
-		described := r.describeService(request.Service, p.user)
-		result = struct {
-			registryService
-			Contract json.RawMessage `json:"contract,omitempty"`
-		}{described, r.visibleContract(pool.contract, request.Service, p.user)}
+		snap := r.snapshotService(request.Service, p.user)
+		filterContract := p.user != nil
+		return func() {
+			described := enrichServiceFromContract(snap)
+			var filteredContract json.RawMessage
+			if !filterContract {
+				filteredContract = snap.contract
+			} else if snap.contract != nil {
+				allowed := make(map[string]bool, len(described.Methods))
+				for _, m := range described.Methods {
+					allowed[m.Name] = true
+				}
+				filteredContract = filterContractByMethods(snap.contract, allowed)
+			}
+			sendManagementResult(p, f.CallID, struct {
+				registryService
+				Contract json.RawMessage `json:"contract,omitempty"`
+			}{described, filteredContract})
+		}
+	case "describe_instance":
+		var request struct {
+			InstanceID string `json:"instance_id"`
+		}
+		if !readRequest(f.Payload, &request) || request.InstanceID == "" {
+			fail("invalid_argument", "describe_instance expects {\"instance_id\": id}")
+			return nil
+		}
+		inst := r.instances[request.InstanceID]
+		if inst == nil || !seesInstance(p.user, request.InstanceID) {
+			p.send(routerError(f.CallID, "unavailable", "Instance "+request.InstanceID+" is not registered", false, "instance_unknown", request.InstanceID))
+			return nil
+		}
+		services := make([]RegistryInstanceService, 0, len(inst.services))
+		for _, s := range inst.services {
+			methods := make([]RegistryInstanceMethod, 0, len(s.Methods))
+			for _, m := range s.Methods {
+				if r.sees(p.user, s.Name, m.Name) {
+					methods = append(methods, RegistryInstanceMethod{
+						Name:    m.Name,
+						Stream:  m.Stream,
+						Balance: m.Balance,
+					})
+				}
+			}
+			if len(methods) > 0 {
+				services = append(services, RegistryInstanceService{
+					Name:     s.Name,
+					Targeted: s.Targeted,
+					Methods:  methods,
+				})
+			}
+		}
+		if len(services) == 0 {
+			// Indistinguishable from an unregistered instance so callers cannot probe hidden instances.
+			p.send(routerError(f.CallID, "unavailable", "Instance "+request.InstanceID+" is not registered", false, "instance_unknown", request.InstanceID))
+			return nil
+		}
+		now := time.Now()
+		detail := RegistryInstanceDetail{
+			ID:           inst.instanceID,
+			Inflight:     inst.inflight,
+			MaxInflight:  inst.maxInflight,
+			Breaker:      string(inst.health.state(now)),
+			Draining:     inst.draining,
+			Node:         r.nodeOf(inst),
+			Capabilities: slices.Clone(inst.capabilities),
+			Services:     services,
+		}
+		return func() {
+			slices.SortFunc(detail.Services, func(a, b RegistryInstanceService) int { return strings.Compare(a.Name, b.Name) })
+			for i := range detail.Services {
+				slices.SortFunc(detail.Services[i].Methods, func(a, b RegistryInstanceMethod) int { return strings.Compare(a.Name, b.Name) })
+			}
+			sendManagementResult(p, f.CallID, detail)
+		}
 	default:
 		fail("method_not_found", "Unknown Registry method "+f.Method)
-		return
+		return nil
 	}
-	payload, err := json.Marshal(result)
-	if err != nil {
-		fail("internal", "Could not encode registry result")
-		return
+}
+
+func filterContractByMethods(raw json.RawMessage, allowed map[string]bool) json.RawMessage {
+	if raw == nil {
+		return nil
 	}
-	p.send(frame{Kind: "call.result", CallID: f.CallID, Payload: payload})
+	decoded, err := contract.DecodeOrdered(raw)
+	doc, ok := decoded.(*contract.Object)
+	if err != nil || !ok {
+		return nil
+	}
+	methods, _ := doc.Values["methods"].([]any)
+	kept := make([]any, 0, len(methods))
+	for _, m := range methods {
+		if entry, ok := m.(*contract.Object); ok && allowed[entry.Str("name")] {
+			kept = append(kept, m)
+		}
+	}
+	doc.Set("methods", kept)
+	return contract.Encode(doc)
 }
 
 // visibleContract keeps only the method entries u sees, preserving the
@@ -1026,7 +1158,7 @@ func (r *Router) visibleContract(raw json.RawMessage, service string, u *User) j
 	return contract.Encode(doc)
 }
 
-func (r *Router) describeService(name string, u *User) registryService {
+func (r *Router) snapshotService(name string, u *User) serviceSnapshot {
 	pool := r.services[name]
 	out := registryService{Name: name, Targeted: pool.targeted, Instances: []RegistryInstance{}, Methods: []registryMethod{}}
 	now := time.Now()
@@ -1046,10 +1178,6 @@ func (r *Router) describeService(name string, u *User) registryService {
 				Breaker: string(inst.health.state(now)), Draining: true, Node: r.nodeOf(inst)})
 		}
 	}
-	var entry contractEntry
-	if pool.contract != nil && json.Unmarshal(pool.contract, &entry) == nil {
-		out.Version, out.Description = entry.Version, entry.Description
-	}
 	for _, m := range sortedMethods(pool.methods) {
 		if !r.sees(u, name, m.Name) {
 			continue
@@ -1060,13 +1188,36 @@ func (r *Router) describeService(name string, u *User) registryService {
 				rm.Instances = append(rm.Instances, inst.instanceID)
 			}
 		}
-		for _, cm := range entry.Methods {
-			if cm.Name == m.Name {
-				rm.Description, rm.Annotations, rm.Deprecated, rm.Parameters = cm.Description, cm.Annotations, cm.Deprecated, cm.Parameters
-				rm.DuplexReason = cm.DuplexReason
+		out.Methods = append(out.Methods, rm)
+	}
+	return serviceSnapshot{service: out, contract: pool.contract}
+}
+
+func enrichServiceFromContract(snap serviceSnapshot) registryService {
+	out := snap.service
+	if snap.contract == nil {
+		return out
+	}
+	var entry contractEntry
+	if json.Unmarshal(snap.contract, &entry) != nil {
+		return out
+	}
+	out.Version, out.Description = entry.Version, entry.Description
+	if len(entry.Methods) > 0 && len(out.Methods) > 0 {
+		byName := make(map[string]int, len(entry.Methods))
+		for i, cm := range entry.Methods {
+			byName[cm.Name] = i
+		}
+		for i := range out.Methods {
+			if idx, ok := byName[out.Methods[i].Name]; ok {
+				cm := entry.Methods[idx]
+				out.Methods[i].Description = cm.Description
+				out.Methods[i].Annotations = cm.Annotations
+				out.Methods[i].Deprecated = cm.Deprecated
+				out.Methods[i].Parameters = cm.Parameters
+				out.Methods[i].DuplexReason = cm.DuplexReason
 			}
 		}
-		out.Methods = append(out.Methods, rm)
 	}
 	return out
 }

@@ -31,6 +31,7 @@ from meshcall.errors import (
     InvalidArgumentError,
     PermissionDeniedError,
     UnauthenticatedError,
+    UnavailableError,
 )
 
 
@@ -313,3 +314,82 @@ async def test_a_refused_registration_says_why(tmp_path: Path) -> None:
         with pytest.raises(PermissionDeniedError, match="instance_id not allowed"):
             async with mesh.serve(access_log=False):
                 pass
+
+
+async def test_tunnel_intersect_scopes_filtered_list_and_describe_instance() -> None:
+    async with LocalRouter(port=0) as router:
+        box = Mesh(router).mount(Workspace(), instance_id="box-a", accept_tunnels=True)
+        other = Mesh(router).mount(
+            Workspace(), instance_id="box-b", accept_tunnels=True
+        )
+        async with (
+            box.serve(access_log=False),
+            other.serve(access_log=False),
+            Mesh(router) as issuer,
+        ):
+            # Strict default rejects missing services.
+            with pytest.raises(InvalidArgumentError):
+                await issuer.tunnels.open(
+                    instance="box-a",
+                    scopes=["test.v1.Workspace", "missing.v1.Svc"],
+                    principal="user:alice",
+                )
+
+            # intersect_scopes=True narrows to registered services and methods.
+            opened = await issuer.tunnels.open(
+                instance="box-a",
+                scopes=[
+                    TunnelScope(
+                        service="test.v1.Workspace", methods=["whoami", "missing"]
+                    ),
+                    "missing.v1.Svc",
+                ],
+                principal="user:alice",
+                intersect_scopes=True,
+            )
+            assert opened.scopes == [
+                TunnelScope(service="test.v1.Workspace", methods=["whoami"])
+            ]
+
+            opened_b = await issuer.tunnels.open(
+                instance="box-b",
+                scopes=["test.v1.Workspace", "missing.v1.Svc"],
+                principal="user:bob",
+                intersect_scopes=True,
+            )
+            assert opened_b.scopes == [
+                TunnelScope(service="test.v1.Workspace", methods=["*"])
+            ]
+
+            # Empty intersection raises non-retryable UnavailableError (no_matching_scopes).
+            with pytest.raises(UnavailableError) as empty:
+                await issuer.tunnels.open(
+                    instance="box-a",
+                    scopes=["missing.v1.Svc"],
+                    principal="user:alice",
+                    intersect_scopes=True,
+                )
+            assert empty.value.reason == "no_matching_scopes"
+            assert not empty.value.retryable
+            assert (empty.value.details or {}).get("instance_id") == "box-a"
+
+            # Filtered TunnelService/list.
+            all_tunnels = await issuer.tunnels.list()
+            assert len(all_tunnels) == 2
+            by_inst = await issuer.tunnels.list(instance="box-a")
+            assert [t.tunnel_id for t in by_inst] == [opened.tunnel_id]
+            by_principal = await issuer.tunnels.list(principal="user:bob")
+            assert [t.tunnel_id for t in by_principal] == [opened_b.tunnel_id]
+            assert (
+                await issuer.tunnels.list(instance="box-a", principal="user:bob") == []
+            )
+
+            # Registry/describe_instance returns single-instance view.
+            detail = await issuer.registry.describe_instance("box-a")
+            assert detail.id == "box-a"
+            assert "tunnels" in detail.capabilities
+            assert [s.name for s in detail.services] == ["test.v1.Workspace"]
+            assert [m.name for m in detail.services[0].methods] == ["whoami"]
+            with pytest.raises(UnavailableError) as unknown:
+                await issuer.registry.describe_instance("ghost")
+            assert unknown.value.reason == "instance_unknown"

@@ -301,7 +301,7 @@ const running = await mesh.startServing(); // WebRunningServer
 
 `meshcall` 与 `meshcall/web` 均内置三个强类型子客户端：
 
-- **`mesh.registry`**（`meshcall.router.v1.Registry`）：`await mesh.registry.list()`、`await mesh.registry.describe(service)`。
+- **`mesh.registry`**（`meshcall.router.v1.Registry`）：`await mesh.registry.list()`、`await mesh.registry.describe(service)`、`await mesh.registry.describeInstance(instanceId)`。
 - **`mesh.auth`**（`meshcall.router.v1.AuthService`）：
   - `await mesh.auth.whoami()`
   - `await mesh.auth.issueToken(scopes, ttlSeconds = 900, { principal }?)` —— 指定 `principal` 时，`Router` 会注入 `meshcall-token-principal`，服务端处理函数通过 `ctx.tokenPrincipal` 读取。
@@ -309,9 +309,9 @@ const running = await mesh.startServing(); // WebRunningServer
   - `await mesh.auth.listTokens()`
   - `await mesh.auth.revokeToken(tokenId)`
 - **`mesh.tunnels`**（`meshcall.router.v1.TunnelService`）：
-  - `await mesh.tunnels.open({ instance, scopes, principal, ttlSeconds, maxConnections, e2eKey })`
+  - `await mesh.tunnels.open({ instance, scopes, principal, ttlSeconds, maxConnections, e2eKey, intersectScopes })`
   - `await mesh.tunnels.revoke(tunnelId)`
-  - `await mesh.tunnels.list()`
+  - `await mesh.tunnels.list({ instance?, principal? })`
 
 ### 隧道与端到端加密（WebCrypto）
 

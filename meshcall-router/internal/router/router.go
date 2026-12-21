@@ -1214,6 +1214,12 @@ func (r *Router) joinPools(p *peer) {
 }
 
 func (r *Router) forward(p *peer, f frame) {
+	var afterLock func()
+	defer func() {
+		if afterLock != nil {
+			afterLock()
+		}
+	}()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if p.ctx.Err() != nil || !r.config.Auth.live(p.user) || (p.user != nil && p.user.tunnel != nil && p.user.tunnel.closed) {
@@ -1261,7 +1267,7 @@ func (r *Router) forward(p *peer, f frame) {
 		if t := p.user.tunnelOf(); t != nil && t.e2eKey != "" && isHandshake(f) {
 			handshake = true // routed to the tunnel's target, not answered here
 		} else if strings.HasPrefix(f.Service, reservedPrefix) {
-			r.management(p, f)
+			afterLock = r.management(p, f)
 			return
 		}
 		if t := p.user.tunnelOf(); t != nil {

@@ -54,6 +54,11 @@ type OpenTunnelRequest struct {
 	// tunnel must then be sealed end to end (docs/protocol.md → End-to-end
 	// encryption).
 	E2EKey string `json:"e2e_key,omitempty"`
+	// IntersectScopes intersects the requested scopes with the services and
+	// methods registered by the target instance instead of rejecting scopes
+	// the instance does not serve. Issuer permissions are still strictly
+	// checked on every requested scope.
+	IntersectScopes bool `json:"intersect_scopes,omitempty"`
 }
 
 type tunnel struct {
@@ -262,12 +267,13 @@ func (u *User) owner() string {
 	return u.Username
 }
 
-// tunnelService serves meshcall.router.v1.TunnelService. Called under r.mu.
-func (r *Router) tunnelService(p *peer, f frame) {
+// tunnelService serves meshcall.router.v1.TunnelService. Called under r.mu;
+// returns a post-lock reply closure when marshaling and sending can run without r.mu.
+func (r *Router) tunnelService(p *peer, f frame) func() {
 	fail := func(code, message string) { p.send(sourcedError(f.CallID, code, message)) }
 	if !p.user.mayOpenTunnels() {
 		fail("permission_denied", "This identity cannot issue tunnels")
-		return
+		return nil
 	}
 	var result any
 	switch f.Method {
@@ -275,24 +281,24 @@ func (r *Router) tunnelService(p *peer, f frame) {
 		var request OpenTunnelRequest
 		if !readRequest(f.Payload, &request) {
 			fail("invalid_argument", "Invalid open request")
-			return
+			return nil
 		}
 		r.openTunnel(p, f, request)
-		return
+		return nil
 	case "revoke":
 		var request struct {
 			TunnelID string `json:"tunnel_id"`
 		}
 		if !readRequest(f.Payload, &request) || request.TunnelID == "" {
 			fail("invalid_argument", "tunnel_id is required")
-			return
+			return nil
 		}
 		t := r.tunnels[request.TunnelID]
 		revoked := t != nil && t.owner == p.user.owner()
 		if r.cluster != nil {
 			if !r.cluster.storeReachable() {
 				p.send(routerError(f.CallID, "unavailable", "Cluster store is unavailable", true, "cluster_store_unavailable", ""))
-				return
+				return nil
 			}
 			if !revoked {
 				result = struct {
@@ -325,7 +331,7 @@ func (r *Router) tunnelService(p *peer, f frame) {
 				}{true})
 				p.send(frame{Kind: "call.result", CallID: f.CallID, Payload: payload})
 			}()
-			return
+			return nil
 		}
 		if revoked {
 			r.closeTunnel(t, "revoked")
@@ -334,28 +340,41 @@ func (r *Router) tunnelService(p *peer, f frame) {
 			Revoked bool `json:"revoked"`
 		}{revoked}
 	case "list":
-		var request struct{}
+		var request struct {
+			InstanceID string `json:"instance_id,omitempty"`
+			Principal  string `json:"principal,omitempty"`
+		}
 		if !readRequest(f.Payload, &request) {
-			fail("invalid_argument", "list expects an empty object")
-			return
+			fail("invalid_argument", "Invalid list request")
+			return nil
 		}
 		now := time.Now()
 		tunnels := []TunnelInfo{}
 		for _, t := range r.tunnels {
-			if t.owner == p.user.owner() && (now.Before(t.expires) || t.connections > 0) {
-				tunnels = append(tunnels, t.info(r))
+			if t.owner != p.user.owner() || (!now.Before(t.expires) && t.connections == 0) {
+				continue
 			}
+			if request.InstanceID != "" && t.instanceID != request.InstanceID {
+				continue
+			}
+			if request.Principal != "" && t.principal != request.Principal {
+				continue
+			}
+			tunnels = append(tunnels, t.info(r))
 		}
-		slices.SortFunc(tunnels, func(a, b TunnelInfo) int { return strings.Compare(a.TunnelID, b.TunnelID) })
-		result = struct {
-			Tunnels []TunnelInfo `json:"tunnels"`
-		}{tunnels}
+		return func() {
+			slices.SortFunc(tunnels, func(a, b TunnelInfo) int { return strings.Compare(a.TunnelID, b.TunnelID) })
+			sendManagementResult(p, f.CallID, struct {
+				Tunnels []TunnelInfo `json:"tunnels"`
+			}{tunnels})
+		}
 	default:
 		fail("method_not_found", "Unknown TunnelService method "+f.Method)
-		return
+		return nil
 	}
-	payload, _ := json.Marshal(result)
-	p.send(frame{Kind: "call.result", CallID: f.CallID, Payload: payload})
+	return func() {
+		sendManagementResult(p, f.CallID, result)
+	}
 }
 
 // openTunnel validates a request and offers the tunnel to its instance; the
@@ -398,25 +417,85 @@ func (r *Router) openTunnel(p *peer, f frame, request OpenTunnelRequest) {
 		p.send(routerError(f.CallID, "unavailable", "Instance "+request.InstanceID+" is offline: its Router node cannot be reached", true, "instance_offline", request.InstanceID))
 		return
 	}
-	seen := map[string]bool{}
-	for _, scope := range request.Scopes {
-		if scope.Service == "" || seen[scope.Service] || len(scope.Methods) == 0 ||
-			!slices.ContainsFunc(target.services, func(s service) bool { return s.Name == scope.Service }) {
-			fail("invalid_argument", "scopes require unique services the instance registers, each with methods")
+	var effectiveScopes []TunnelScope
+	if request.IntersectScopes {
+		seen := make(map[string]bool, len(request.Scopes))
+		effectiveScopes = make([]TunnelScope, 0, len(request.Scopes))
+		for _, scope := range request.Scopes {
+			if scope.Service == "" || strings.ContainsAny(scope.Service, "*/") || strings.HasPrefix(scope.Service, reservedPrefix) || seen[scope.Service] || len(scope.Methods) == 0 {
+				fail("invalid_argument", "scopes require unique, concrete service names, each with methods")
+				return
+			}
+			seen[scope.Service] = true
+			hasWildcard := false
+			for _, m := range scope.Methods {
+				if m == "" || strings.Contains(m, "/") || (strings.Contains(m, "*") && m != "*") {
+					fail("invalid_argument", "invalid scope method "+scope.Service+"/"+m)
+					return
+				}
+				// A tunnel delegates the issuer's own call permission, no more.
+				// Checked before target lookup so unauthorized scopes are never
+				// silently dropped and cannot probe hidden services on the target.
+				if !p.user.allowsCall(scope.Service, m) {
+					fail("permission_denied", "requested tunnel scope exceeds issuer permissions")
+					return
+				}
+				if m == "*" {
+					hasWildcard = true
+				}
+			}
+			svcIdx := slices.IndexFunc(target.services, func(s service) bool { return s.Name == scope.Service })
+			if svcIdx < 0 {
+				continue
+			}
+			targetSvc := target.services[svcIdx]
+			if hasWildcard {
+				if len(targetSvc.Methods) > 0 {
+					effectiveScopes = append(effectiveScopes, TunnelScope{Service: scope.Service, Methods: []string{"*"}})
+				}
+				continue
+			}
+			matched := make([]string, 0, len(scope.Methods))
+			seenMethod := make(map[string]bool, len(scope.Methods))
+			for _, m := range scope.Methods {
+				if seenMethod[m] {
+					continue
+				}
+				if slices.ContainsFunc(targetSvc.Methods, func(tm method) bool { return tm.Name == m }) {
+					seenMethod[m] = true
+					matched = append(matched, m)
+				}
+			}
+			if len(matched) > 0 {
+				effectiveScopes = append(effectiveScopes, TunnelScope{Service: scope.Service, Methods: matched})
+			}
+		}
+		if len(effectiveScopes) == 0 {
+			p.send(routerError(f.CallID, "unavailable", "Instance "+request.InstanceID+" serves none of the requested tunnel scopes", false, "no_matching_scopes", request.InstanceID))
 			return
 		}
-		seen[scope.Service] = true
-		for _, m := range scope.Methods {
-			if m == "" || strings.Contains(m, "/") || (strings.Contains(m, "*") && m != "*") || (m != "*" && !target.serves(scope.Service, m)) {
-				fail("invalid_argument", "scope method "+scope.Service+"/"+m+" is not served by the instance")
+	} else {
+		seen := make(map[string]bool, len(request.Scopes))
+		for _, scope := range request.Scopes {
+			if scope.Service == "" || seen[scope.Service] || len(scope.Methods) == 0 ||
+				!slices.ContainsFunc(target.services, func(s service) bool { return s.Name == scope.Service }) {
+				fail("invalid_argument", "scopes require unique services the instance registers, each with methods")
 				return
 			}
-			// A tunnel delegates the issuer's own call permission, no more.
-			if !p.user.allowsCall(scope.Service, m) {
-				fail("permission_denied", "requested tunnel scope exceeds issuer permissions")
-				return
+			seen[scope.Service] = true
+			for _, m := range scope.Methods {
+				if m == "" || strings.Contains(m, "/") || (strings.Contains(m, "*") && m != "*") || (m != "*" && !target.serves(scope.Service, m)) {
+					fail("invalid_argument", "scope method "+scope.Service+"/"+m+" is not served by the instance")
+					return
+				}
+				// A tunnel delegates the issuer's own call permission, no more.
+				if !p.user.allowsCall(scope.Service, m) {
+					fail("permission_denied", "requested tunnel scope exceeds issuer permissions")
+					return
+				}
 			}
 		}
+		effectiveScopes = request.Scopes
 	}
 	if !slices.Contains(target.capabilities, TunnelCapability) {
 		p.send(routerError(f.CallID, "permission_denied", "Instance "+request.InstanceID+" does not accept tunnels", false, "tunnel_rejected", request.InstanceID))
@@ -448,7 +527,7 @@ func (r *Router) openTunnel(p *peer, f frame, request OpenTunnelRequest) {
 	}
 	t := &tunnel{
 		id: "tun_" + randomHex(12), digest: sha256.Sum256([]byte(credential)), owner: p.user.owner(),
-		instanceID: request.InstanceID, principal: request.Principal, scopes: request.Scopes,
+		instanceID: request.InstanceID, principal: request.Principal, scopes: effectiveScopes,
 		expires: time.Now().Add(time.Duration(request.TTLSeconds) * time.Second), maxConnections: request.MaxConnections,
 		e2eKey: request.E2EKey,
 	}

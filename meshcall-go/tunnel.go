@@ -63,6 +63,17 @@ type OpenTunnelRequest struct {
 	// tunnel is then sealed end to end. Use the key you provisioned the
 	// instance with, not one learnt from the Router.
 	E2EKey string
+	// IntersectScopes, when true, asks the Router to intersect Scopes with the
+	// services and methods currently registered by Instance (still enforcing
+	// issuer permissions strictly). Fails with CodeUnavailable (reason
+	// "no_matching_scopes") if nothing matches.
+	IntersectScopes bool
+}
+
+// TunnelListFilter restricts TunnelsClient.ListFiltered to matching tunnels.
+type TunnelListFilter struct {
+	InstanceID string `json:"instance_id,omitempty"`
+	Principal  string `json:"principal,omitempty"`
 }
 
 // TunnelOffer is what an instance is asked to accept before a tunnel
@@ -220,12 +231,13 @@ func WithE2EKey(publicKey string) MeshOption {
 type TunnelsClient struct{ caller Caller }
 
 type openTunnelWire struct {
-	InstanceID     string        `json:"instance_id"`
-	Scopes         []TunnelScope `json:"scopes"`
-	Principal      string        `json:"principal"`
-	TTLSeconds     int           `json:"ttl_seconds"`
-	MaxConnections int           `json:"max_connections,omitempty"`
-	E2EKey         string        `json:"e2e_key,omitempty"`
+	InstanceID      string        `json:"instance_id"`
+	Scopes          []TunnelScope `json:"scopes"`
+	Principal       string        `json:"principal"`
+	TTLSeconds      int           `json:"ttl_seconds"`
+	MaxConnections  int           `json:"max_connections,omitempty"`
+	E2EKey          string        `json:"e2e_key,omitempty"`
+	IntersectScopes bool          `json:"intersect_scopes,omitempty"`
 }
 
 // Open opens a tunnel to one instance and returns once the instance accepted
@@ -234,7 +246,7 @@ type openTunnelWire struct {
 func (tc *TunnelsClient) Open(ctx context.Context, request OpenTunnelRequest, opts ...CallOption) (OpenedTunnel, error) {
 	// The Router checks the request (CodeInvalidArgument), so every runtime fails alike.
 	wire := openTunnelWire{InstanceID: request.Instance, Principal: request.Principal, TTLSeconds: request.TTLSeconds,
-		MaxConnections: request.MaxConnections, E2EKey: request.E2EKey}
+		MaxConnections: request.MaxConnections, E2EKey: request.E2EKey, IntersectScopes: request.IntersectScopes}
 	if wire.TTLSeconds == 0 {
 		wire.TTLSeconds = 3600
 	}
@@ -266,9 +278,14 @@ func (tc *TunnelsClient) Revoke(ctx context.Context, tunnelID string, opts ...Ca
 
 // List returns the tunnels the caller opened that are still open.
 func (tc *TunnelsClient) List(ctx context.Context, opts ...CallOption) ([]TunnelInfo, error) {
-	result, err := Unary[struct{}, struct {
+	return tc.ListFiltered(ctx, TunnelListFilter{}, opts...)
+}
+
+// ListFiltered returns open tunnels opened by the caller matching non-empty filter fields.
+func (tc *TunnelsClient) ListFiltered(ctx context.Context, filter TunnelListFilter, opts ...CallOption) ([]TunnelInfo, error) {
+	result, err := Unary[TunnelListFilter, struct {
 		Tunnels []TunnelInfo `json:"tunnels"`
-	}](ctx, tc.caller, tunnelService, "list", struct{}{}, opts...)
+	}](ctx, tc.caller, tunnelService, "list", filter, append([]CallOption{IdempotentCall()}, opts...)...)
 	return result.Tunnels, err
 }
 

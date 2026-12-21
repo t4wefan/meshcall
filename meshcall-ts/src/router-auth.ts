@@ -107,6 +107,30 @@ export interface RegistryInstance {
   readonly max_inflight?: number | null;
   readonly breaker: string;
   readonly draining: boolean;
+  readonly node?: string;
+}
+
+export interface RegistryInstanceMethod {
+  readonly name: string;
+  readonly stream: StreamKind;
+  readonly balance: RegistryBalance;
+}
+
+export interface RegistryInstanceService {
+  readonly name: string;
+  readonly targeted: boolean;
+  readonly methods: ReadonlyArray<RegistryInstanceMethod>;
+}
+
+export interface RegistryInstanceDetail {
+  readonly id: string;
+  readonly inflight: number;
+  readonly max_inflight?: number | null;
+  readonly breaker: string;
+  readonly draining: boolean;
+  readonly node?: string;
+  readonly capabilities?: ReadonlyArray<string>;
+  readonly services: ReadonlyArray<RegistryInstanceService>;
 }
 
 export interface RegistryMethod {

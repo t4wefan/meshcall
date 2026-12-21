@@ -203,9 +203,9 @@ Send credentials only in the HTTP `Authorization` header (or in the `hello` fram
 
 | Service | Methods | Purpose |
 | --- | --- | --- |
-| `meshcall.router.v1.Registry` | `list`, `describe` | Inspect registered services, live instances, breaker/drain status, and widest retained JSON contract |
+| `meshcall.router.v1.Registry` | `list`, `describe`, `describe_instance` | Inspect registered services, single-instance view (`describe_instance`), live instances, breaker/drain status, and widest retained JSON contract |
 | `meshcall.router.v1.AuthService` | `whoami`, `issue_token`, `renew_token`, `list_tokens`, `revoke_token`, `revoke_principal` | Caller introspection, scoped temporary token lifecycle (`principal` injection), and on-demand JWT principal revocation |
-| `meshcall.router.v1.TunnelService` | `open`, `revoke`, `list` | Open, revoke, and list instance-scoped tunnels (pairs with instance-side `meshcall.router.v1.TunnelHost`) |
+| `meshcall.router.v1.TunnelService` | `open`, `revoke`, `list` | Open (with optional `intersect_scopes`), revoke, and list (optionally filtered by `instance_id` / `principal`) instance-scoped tunnels (pairs with `meshcall.router.v1.TunnelHost`) |
 | `meshcall.router.v1.Endpoints` | `list` | Advertise cluster edge URLs (`--cluster-public-url`) for automatic client/server failover |
 
 See [Accounts, API keys, and ACL configuration](../docs/router.md#accounts-api-keys-and-acl-configuration) and [Errors and close codes](../docs/protocol.md#errors-and-close-codes) for full schemas and rules.

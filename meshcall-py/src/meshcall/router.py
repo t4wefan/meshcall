@@ -48,12 +48,14 @@ from meshcall.router_auth import (
     AUTH_SERVICE,
     REGISTRY_SERVICE,
     IssuedToken,
+    RegistryInstanceDetail,
     RegistryService,
     RenewedToken,
     RouterCredentials,
     RouterIdentity,
     RouterScope,
     TokenInfo,
+    _DescribeInstanceRequest,
     _DescribeServiceRequest,
     _Empty,
     _IssueRequest,
@@ -443,6 +445,15 @@ class RegistryClient:
             "describe",
             _DescribeServiceRequest(service=normalized),
             RegistryService,
+        )
+
+    async def describe_instance(self, instance_id: str) -> RegistryInstanceDetail:
+        """Describe one registered instance and its services/methods visible to this caller."""
+        return await self._mesh.call_unary(
+            REGISTRY_SERVICE,
+            "describe_instance",
+            _DescribeInstanceRequest(instance_id=instance_id),
+            RegistryInstanceDetail,
         )
 
 

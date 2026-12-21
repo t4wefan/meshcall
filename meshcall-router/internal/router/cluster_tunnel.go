@@ -47,7 +47,7 @@ func tunnelEntryFromTunnel(t *tunnel) tunnelEntry {
 }
 
 func buildTunnelUser(t *tunnel) *User {
-	call := []string{RegistryService + "/list", RegistryService + "/describe"}
+	call := []string{RegistryService + "/list", RegistryService + "/describe", RegistryService + "/describe_instance"}
 	if t.e2eKey != "" {
 		call = append(call, TunnelHostService+"/handshake")
 	}

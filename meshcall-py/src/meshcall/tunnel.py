@@ -66,7 +66,7 @@ class TunnelInfo(BaseModel):
     tunnel_id: str
     instance_id: str
     principal: str
-    scopes: list[TunnelScope]
+    scopes: list[TunnelScope] = Field(default_factory=list)
     expires_at_unix_ms: int
     max_connections: int | None = None
     e2e_key: str | None = None
@@ -170,6 +170,12 @@ class _OpenRequest(BaseModel):
     ttl_seconds: int
     max_connections: int | None = None
     e2e_key: str | None = None
+    intersect_scopes: bool | None = None
+
+
+class _ListRequest(BaseModel):
+    instance_id: str | None = None
+    principal: str | None = None
 
 
 class _RevokeRequest(BaseModel):
@@ -210,14 +216,20 @@ class TunnelsClient:
         ttl_seconds: int = 3600,
         max_connections: int | None = None,
         e2e_key: str | None = None,
+        intersect_scopes: bool = False,
     ) -> OpenedTunnel:
         """Open a tunnel to one instance; returns once the instance accepted it.
 
         ``scopes`` names services of the instance (a bare name allows every
         method). ``e2e_key`` pins the instance's public key (the one you
         provisioned it with, not one learnt from the Router): every call on
-        the tunnel is then sealed end to end. Raises ``PermissionDeniedError`` (``reason: tunnel_rejected``)
-        when the instance refuses and ``UnavailableError`` (``instance_unknown``)
+        the tunnel is then sealed end to end. When ``intersect_scopes`` is
+        ``True``, the Router intersects ``scopes`` with the services and
+        methods the target instance currently registers (still enforcing
+        issuer permissions strictly), raising ``UnavailableError``
+        (``reason: no_matching_scopes``) if nothing matches. Raises
+        ``PermissionDeniedError`` (``reason: tunnel_rejected``) when the
+        instance refuses and ``UnavailableError`` (``instance_unknown``)
         when it is not registered.
         """
         request = _OpenRequest(
@@ -231,6 +243,8 @@ class TunnelsClient:
         if e2e_key is not None:
             # The Router checks it (invalid_argument), as in every runtime.
             request.e2e_key = e2e_key
+        if intersect_scopes:
+            request.intersect_scopes = True
         return await self._mesh.call_unary(
             TUNNEL_SERVICE, "open", request, OpenedTunnel
         )
@@ -242,10 +256,20 @@ class TunnelsClient:
         )
         return result.revoked
 
-    async def list(self) -> list[TunnelInfo]:
-        """The tunnels this identity opened that are still open."""
+    async def list(
+        self,
+        *,
+        instance: str | None = None,
+        principal: str | None = None,
+    ) -> list[TunnelInfo]:
+        """The tunnels this identity opened that are still open, optionally filtered."""
+        request = _ListRequest()
+        if instance:
+            request.instance_id = instance
+        if principal:
+            request.principal = principal
         result = await self._mesh.call_unary(
-            TUNNEL_SERVICE, "list", _Empty(), _ListResult
+            TUNNEL_SERVICE, "list", request, _ListResult
         )
         return result.tunnels
 

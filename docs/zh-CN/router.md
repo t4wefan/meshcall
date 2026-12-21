@@ -420,10 +420,11 @@ meshcall call demo.v1.Counter.add '{"a": 1, "b": 2}' --http
 
 ### `meshcall.router.v1.Registry`
 
-暴露当前已注册的服务、实例健康度与跨语言可移植契约：
+暴露当前已注册的服务、实例健康度与跨语言可移植契约（大型响应的排序、契约解析与 JSON 序列化均在释放 Router 转发锁后执行）：
 - `list {}`：返回 `{services, cluster?}`，其中每个服务包含 `name`、`version`、`description`、`targeted`、`instances`（`id`、`inflight`、`max_inflight`、`breaker`、`draining`，集群模式下还带 `node`）及 `methods`（`name`、`stream`、`balance`、`description`、`annotations`、`deprecated`、`parameters`、`duplex_reason`、`instances`）。集群模式下 `cluster` 返回 `{node, store: "up"|"unavailable", nodes: [{id, connected}]}`（有意隐藏内部链路地址），远端实例的 `inflight`/`breaker` 反映当前边缘节点的转发视图。
 - `describe {service}`：在同上信息外追加经 ACL 过滤的 `contract` JSON。
-- **ACL 与防枚举**：开发模式免鉴权可用；启用鉴权后需在 `call` 中配置 `meshcall.router.v1.Registry/*`（或具体方法），且仅返回调用方有权调用的方法（在隧道连接上仅展示目标实例及隧道 scope 内的方法）。查询无权访问的服务与不存在的服务均返回相同的 `method_not_found`。
+- `describe_instance {instance_id}`：O(1) 单实例查询，返回经调用方权限过滤的 `{id, inflight, max_inflight?, breaker, draining, node?, capabilities?, services: [{name, targeted, methods: [{name, stream, balance}]}]}`（排空中的实例仍可查询）。
+- **ACL 与防枚举**：开发模式免鉴权可用；启用鉴权后需在 `call` 中配置 `meshcall.router.v1.Registry/*`（或具体方法），且仅返回调用方有权调用的方法（在隧道连接上仅展示目标实例及隧道 scope 内的方法）。查询无权访问或不存在的服务均返回 `method_not_found`；查询无权访问、隧道外或不存在的实例均返回不可重试的 `unavailable`（`instance_unknown`）。
 
 ### `meshcall.router.v1.AuthService`
 
@@ -478,8 +479,8 @@ await issuerMesh.auth.revokeToken(issued.token_id);
 
 为单个服务实例签发隔离凭据（线级细节见[协议规范：隧道](protocol.md#隧道)与[协议规范：端到端加密](protocol.md#端到端加密)）。签发方须为 `users` 账号或 `api_keys`（开发模式下不限），其 `call` ACL 需同时覆盖 `TunnelService/*` 与拟委派的服务方法。
 
-- **`open {instance_id, scopes, principal, ttl_seconds, max_connections?, e2e_key?}`**：校验 `principal`（`1..512` B）、`ttl_seconds`（`1..86400`）、`scopes`（`1..128` 个该实例已注册的服务）及 `--max-tunnels` 上限（默认 `65536`）。Router 向目标实例发起 `meshcall.router.v1.TunnelHost/offer`（`10s` 超时），实例须主动启用隧道接收（Python `accept_tunnels=True`、TypeScript `{ acceptTunnels: true }`、Go `meshcall.WithAcceptTunnels(decide)`）。同意后返回 `tunnel_id`（`tun_<24-hex>`）、`credential`（`mtun_...`，带 `e2e_key` 时为 `mtun_e2e....`）及隧道元数据。
-- **`revoke {tunnel_id}`** 与 **`list {}`**：仅操作本人签发的隧道。`revoke` 立即以 `4401` `tunnel_revoked` 关闭该隧道的全部连接，并通过 `meshcall.router.v1.TunnelHost/closed` 通知宿主实例。
+- **`open {instance_id, scopes, principal, ttl_seconds, max_connections?, e2e_key?, intersect_scopes?}`**：校验 `principal`（`1..512` B）、`ttl_seconds`（`1..86400`）、`scopes`（`1..128` 个服务；启用 `intersect_scopes: true` 时以 O(1) 与目标实例已注册的服务/方法取交集，同时仍对每项请求严格校验签发方 `call` 权限，交集为空时返回不可重试 `unavailable` / `no_matching_scopes`）及 `--max-tunnels` 上限（默认 `65536`）。Router 将最终生效的 `scopes` 通过 `meshcall.router.v1.TunnelHost/offer`（`10s` 超时）发往目标实例，实例须主动启用隧道接收（Python `accept_tunnels=True`、TypeScript `{ acceptTunnels: true }`、Go `meshcall.WithAcceptTunnels(decide)`）。同意后返回 `tunnel_id`（`tun_<24-hex>`）、`credential`（`mtun_...`，带 `e2e_key` 时为 `mtun_e2e....`）、生效 `scopes` 及隧道元数据。
+- **`revoke {tunnel_id}`** 与 **`list {instance_id?, principal?}`**：仅操作本人签发的隧道（`list` 支持可选的 `instance_id`、`principal` 精确过滤；`{}` 返回全部）。`revoke` 立即以 `4401` `tunnel_revoked` 关闭该隧道的全部连接，并通过 `meshcall.router.v1.TunnelHost/closed` 通知宿主实例。
 - **隧道视图与重连重提**：隧道客户端仅能看到目标实例在 scope 内的方法，调用时无需传 `instance_id`，越界调用返回 `permission_denied`（`tunnel_scope`），且每次调用均由 Router 注入 `meshcall-tunnel-id` 与 `meshcall-tunnel-principal`。宿主实例重连后，Router 仅在重连连接与原 `hostUser` 一致且仍具备 `"tunnels"` 能力时重新发送 `offer`（`resumed: true`），否则以 `instance_changed` 关闭隧道。
 - **端到端加密（`e2e_key`）**：固定 32 字节 base64url X25519 公钥后，凭据前缀变为 `mtun_e2e.`，且 `offer` 携带 `credential_digest`（凭据 SHA-256）。Router 拒绝该隧道上所有未加密封装的调用（含所有 HTTP 调用，返回 `permission_denied` / `tunnel_e2e_required`），以明文响应自身 `AuthService`/`Registry`，将 `meshcall.router.v1.TunnelHost/handshake` 转发至宿主实例，且从不对加密封装调用去重。重提时若实例因 `e2e_key_mismatch` 拒绝，Router 以 `4401` `key_changed` 关闭隧道。客户端认证（`IK` / `IKpsk2` 配对）握手由 Router 透明中继，Router 无法绕过宿主实例放行未知客户端。
 - **单机 vs. 集群持久化**：在**单机模式**下，隧道仅存于内存，Router 重启即丢失。在**集群模式**下，隧道以无租约键持久化于 etcd（`/meshcall/<cluster>/tunnels/<tunnelID>`），跨边缘重启与宿主跨节点重连均不丢失，临近/超过过期时由 `/meshcall/<cluster>/pins/tunnels/...` 租约固定标记保护活跃连接，吊销与关闭全局同步（关闭写入最多重试 3 次），最终由 Leader GC 在解除固定标记且过期满 `LeaseTTL` 后清理。

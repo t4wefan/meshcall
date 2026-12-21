@@ -248,9 +248,9 @@ httpRouter := meshcall.NewRouter("https://router.example")
 
 | 访问器 | 服务名 | 方法 |
 | --- | --- | --- |
-| `mesh.Registry()` | `meshcall.router.v1.Registry` | `List(ctx)`、`Describe(ctx, service)` |
+| `mesh.Registry()` | `meshcall.router.v1.Registry` | `List(ctx)`、`Describe(ctx, service)`、`DescribeInstance(ctx, instanceID)` |
 | `mesh.Auth()` | `meshcall.router.v1.AuthService` | `Whoami(ctx)`、`IssueToken(ctx, req)`、`RenewToken(ctx, tokenID, ttlSeconds)`、`ListTokens(ctx)`、`RevokeToken(ctx, tokenID)` |
-| `mesh.Tunnels()` | `meshcall.router.v1.TunnelService` | `Open(ctx, req)`、`Revoke(ctx, tunnelID)`、`List(ctx)` |
+| `mesh.Tunnels()` | `meshcall.router.v1.TunnelService` | `Open(ctx, req)`（支持 `IntersectScopes`）、`Revoke(ctx, tunnelID)`、`List(ctx)`、`ListFiltered(ctx, filter)` |
 
 服务端侧，经由携带 `principal` 的临时范围令牌发起的调用会在 `ctx.TokenPrincipal` 中可见（由 Router 通过 `meshcall-token-principal` 注入，调用方无法伪造）。
 
