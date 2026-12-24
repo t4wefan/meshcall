@@ -10,6 +10,8 @@ matching `meshcall-go/vX.Y.Z` tag.
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-24
+
 ### Added
 
 - **Cordis v4 integration (`meshcall/cordis` & `meshcall/cordis/web`)**:
@@ -749,7 +751,8 @@ runtimes, the standalone Go Router, and the unified `meshcall` CLI.
   - `meshcall-conformance` runner in Go with reference fixtures for Python and
     TypeScript.
 
-[Unreleased]: https://github.com/t4wefan/meshcall/compare/v0.5.3...HEAD
+[Unreleased]: https://github.com/t4wefan/meshcall/compare/v0.5.4...HEAD
+[0.5.4]: https://github.com/t4wefan/meshcall/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/t4wefan/meshcall/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/t4wefan/meshcall/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/t4wefan/meshcall/compare/v0.5.0...v0.5.1
