@@ -1666,7 +1666,7 @@
         "parts": [
           {
             "file": "meshcall-ts/README.md",
-            "line": 288,
+            "line": 291,
             "sha256": "0e1856e53180658e"
           }
         ]
@@ -1676,7 +1676,7 @@
         "parts": [
           {
             "file": "meshcall-ts/README.zh-CN.md",
-            "line": 288,
+            "line": 291,
             "sha256": "0c36f60c675d3da8"
           }
         ]
@@ -1695,7 +1695,7 @@
         "parts": [
           {
             "file": "meshcall-ts/README.md",
-            "line": 173,
+            "line": 176,
             "sha256": "83f1cecc52aac045"
           }
         ]
@@ -1705,7 +1705,7 @@
         "parts": [
           {
             "file": "meshcall-ts/README.zh-CN.md",
-            "line": 173,
+            "line": 176,
             "sha256": "c57a8cb16dde5c1a"
           }
         ]
@@ -1720,7 +1720,7 @@
         "parts": [
           {
             "file": "meshcall-ts/README.md",
-            "line": 385,
+            "line": 388,
             "sha256": "f297fcfb31ff9874"
           }
         ]
@@ -1730,7 +1730,7 @@
         "parts": [
           {
             "file": "meshcall-ts/README.zh-CN.md",
-            "line": 385,
+            "line": 388,
             "sha256": "0a8aa6d2ee417b4e"
           }
         ]
@@ -1742,44 +1742,44 @@
     },
     "pkg.ts.install": {
       "en": {
-        "sha256": "480424f476adb11b",
+        "sha256": "b982259ca49d83d2",
         "parts": [
           {
             "file": "meshcall-ts/README.md",
             "line": 18,
-            "sha256": "480424f476adb11b"
+            "sha256": "b982259ca49d83d2"
           }
         ]
       },
       "zh-CN": {
-        "sha256": "25bd463415370de0",
+        "sha256": "75c973d4aafa98f4",
         "parts": [
           {
             "file": "meshcall-ts/README.zh-CN.md",
             "line": 18,
-            "sha256": "25bd463415370de0"
+            "sha256": "75c973d4aafa98f4"
           }
         ]
       }
     },
     "pkg.ts.overview": {
       "en": {
-        "sha256": "578f35dc57341294",
+        "sha256": "0742eb7caec0ea95",
         "parts": [
           {
             "file": "meshcall-ts/README.md",
             "line": 1,
-            "sha256": "578f35dc57341294"
+            "sha256": "0742eb7caec0ea95"
           }
         ]
       },
       "zh-CN": {
-        "sha256": "88a0ed0443accf20",
+        "sha256": "c366584a0b9d0e92",
         "parts": [
           {
             "file": "meshcall-ts/README.zh-CN.md",
             "line": 1,
-            "sha256": "88a0ed0443accf20"
+            "sha256": "c366584a0b9d0e92"
           }
         ]
       },
@@ -1793,7 +1793,7 @@
         "parts": [
           {
             "file": "meshcall-ts/README.md",
-            "line": 44,
+            "line": 47,
             "sha256": "538af2fc92d4a009"
           }
         ]
@@ -1803,7 +1803,7 @@
         "parts": [
           {
             "file": "meshcall-ts/README.zh-CN.md",
-            "line": 44,
+            "line": 47,
             "sha256": "cfa3b725bce34489"
           }
         ]
@@ -1819,7 +1819,7 @@
         "parts": [
           {
             "file": "meshcall-ts/README.md",
-            "line": 231,
+            "line": 234,
             "sha256": "c796c37c83d3bb97"
           }
         ]
@@ -1829,7 +1829,7 @@
         "parts": [
           {
             "file": "meshcall-ts/README.zh-CN.md",
-            "line": 231,
+            "line": 234,
             "sha256": "5cd3a26bfe911daf"
           }
         ]
@@ -1846,7 +1846,7 @@
         "parts": [
           {
             "file": "meshcall-ts/README.md",
-            "line": 451,
+            "line": 454,
             "sha256": "10baa1a5b7e2b068"
           }
         ]
@@ -1856,7 +1856,7 @@
         "parts": [
           {
             "file": "meshcall-ts/README.zh-CN.md",
-            "line": 451,
+            "line": 454,
             "sha256": "8e1b5732b1ef3a2b"
           }
         ]

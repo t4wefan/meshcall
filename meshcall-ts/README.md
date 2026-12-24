@@ -9,7 +9,7 @@ Asynchronous, typed streaming RPC for Node.js, browsers, Deno, Bun, and edge run
 | --- | --- |
 | **Minimum runtime** | Node `>= 20` (ESM, `zod ^4`, TypeScript 5+ TC39 decorators) + modern browsers / Deno / Bun / Edge |
 | **Role** | Full-stack Node runtime (Client + Server + `LocalRouter`) + browser `meshcall/web` client & `wss://` server (`WebMeshCallServer`) |
-| **Subpath exports** | `meshcall` (`.`), `meshcall/web` (`./web`, zero Node imports), `meshcall/otel` (`./otel`) |
+| **Subpath exports** | `meshcall` (`.`), `meshcall/web` (`./web`, zero Node imports), `meshcall/otel` (`./otel`), `meshcall/cordis` (`./cordis`), `meshcall/cordis/web` (`./cordis/web`, zero Node imports) |
 | **Transports** | Node: `ws(s)://`, `http(s)://`, `unix://`, `pipe://`, Direct (`MeshCallServer`); Web: `ws(s)://` (Client + Server), `http(s)://` (Client) |
 | **Security & HA** | Tunnels, E2E (`Noise_NK_25519_AESGCM_SHA256` / `Noise_IK_25519_AESGCM_SHA256` / `Noise_IKpsk2_25519_AESGCM_SHA256` via WebCrypto), `CredentialSource`, cluster `meshcall.router.v1.Endpoints/list` failover |
 | **Code generation** | `meshcall generate --language typescript` (also `python`, `go`, `swift`, `kotlin`) |
@@ -26,9 +26,12 @@ yarn add meshcall zod
 
 # Optional peer dependency for OpenTelemetry (meshcall/otel):
 yarn add @opentelemetry/api
+
+# Optional peer dependency for Cordis v4 integration (meshcall/cordis, meshcall/cordis/web):
+yarn add cordis
 ```
 
-- `meshcall` re-exports `z` from `zod` (`^4`) so schemas share a single Zod instance; `@opentelemetry/api` (`^1.4.0`) is optional and only needed when importing `meshcall/otel`.
+- `meshcall` re-exports `z` from `zod` (`^4`) so schemas share a single Zod instance; `@opentelemetry/api` (`^1.4.0`) is optional and only needed for `meshcall/otel`, and `cordis` (`>=4.0.0-rc.0`) is optional and only needed for `meshcall/cordis` / `meshcall/cordis/web`.
 - Decorators are **TC39 standard decorators**: TypeScript 5+ compiles them with no extra flags—do **not** enable `experimentalDecorators`.
 - **`await using` runtime caveat**: Explicit Resource Management (`await using`) is supported natively in **Node 24+**. On **Node 20–22**, either clean up with `try` / `finally` (`await mesh.close()`, `await server.close()`) or configure TypeScript to downlevel `using` declarations.
 - Installing `meshcall` pulls the matching optional platform package `meshcall-router-<os>-<cpu>` containing prebuilt `meshcall-router` and `meshcall` CLI binaries (no Go toolchain required). If your platform has no optional package, run `npx meshcall router install` once, or override the path with `MESHCALL_ROUTER_BINARY`.

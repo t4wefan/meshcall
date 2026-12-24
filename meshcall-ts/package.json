@@ -33,6 +33,14 @@
       "types": "./dist/src/otel.d.ts",
       "import": "./dist/src/otel.js"
     },
+    "./cordis": {
+      "types": "./dist/src/cordis.d.ts",
+      "import": "./dist/src/cordis.js"
+    },
+    "./cordis/web": {
+      "types": "./dist/src/cordis-web.d.ts",
+      "import": "./dist/src/cordis-web.js"
+    },
     "./package.json": "./package.json"
   },
   "bin": {
@@ -60,10 +68,14 @@
     "zod": "^4"
   },
   "peerDependencies": {
-    "@opentelemetry/api": "^1.4.0"
+    "@opentelemetry/api": "^1.4.0",
+    "cordis": ">=4.0.0-rc.0"
   },
   "peerDependenciesMeta": {
     "@opentelemetry/api": {
+      "optional": true
+    },
+    "cordis": {
       "optional": true
     }
   },
@@ -75,6 +87,7 @@
     "@opentelemetry/sdk-trace-base": "^2.12.0",
     "@types/node": "^22.0.0",
     "@types/ws": "^8.18.1",
+    "cordis": "4.0.0-rc.16",
     "esbuild": "^0.28.2",
     "typescript": "^7.0.2"
   }

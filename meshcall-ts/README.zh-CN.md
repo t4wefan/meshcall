@@ -9,7 +9,7 @@
 | --- | --- |
 | **最低运行时** | Node `>= 20`（ESM、`zod ^4`、TypeScript 5+ TC39 装饰器）+ 现代浏览器 / Deno / Bun / 边缘运行时 |
 | **角色** | 全栈 Node 运行时（Client + Server + `LocalRouter`）+ 浏览器 `meshcall/web` 客户端与 `wss://` 服务端（`WebMeshCallServer`） |
-| **子路径导出** | `meshcall`（`.`）、`meshcall/web`（`./web`，零 Node 依赖）、`meshcall/otel`（`./otel`） |
+| **子路径导出** | `meshcall`（`.`）、`meshcall/web`（`./web`，零 Node 依赖）、`meshcall/otel`（`./otel`）、`meshcall/cordis`（`./cordis`）、`meshcall/cordis/web`（`./cordis/web`，零 Node 依赖） |
 | **传输协议** | Node：`ws(s)://`、`http(s)://`、`unix://`、`pipe://`、Direct 直连模式（`MeshCallServer`）；Web：`ws(s)://`（Client + Server）、`http(s)://`（Client） |
 | **安全与高可用** | 隧道、端到端加密（基于 WebCrypto 的 `Noise_NK_25519_AESGCM_SHA256` / `Noise_IK_25519_AESGCM_SHA256` / `Noise_IKpsk2_25519_AESGCM_SHA256`）、`CredentialSource`、集群 `meshcall.router.v1.Endpoints/list` 故障转移 |
 | **代码生成** | `meshcall generate --language typescript`（同时支持 `python`、`go`、`swift`、`kotlin`） |
@@ -26,9 +26,12 @@ yarn add meshcall zod
 
 # OpenTelemetry（meshcall/otel）的可选 peer dependency：
 yarn add @opentelemetry/api
+
+# Cordis v4 集成（meshcall/cordis、meshcall/cordis/web）的可选 peer dependency：
+yarn add cordis
 ```
 
-- `meshcall` 重新导出了 `zod`（`^4`）的 `z`，保证只存在一份 Zod 实例；`@opentelemetry/api`（`^1.4.0`）为可选依赖，仅在导入 `meshcall/otel` 时需要。
+- `meshcall` 重新导出了 `zod`（`^4`）的 `z`，保证只存在一份 Zod 实例；`@opentelemetry/api`（`^1.4.0`）为可选依赖（仅导入 `meshcall/otel` 时需要），`cordis`（`>=4.0.0-rc.0`）同样为可选依赖（仅导入 `meshcall/cordis` / `meshcall/cordis/web` 时需要）。
 - 装饰器为 **TC39 标准装饰器**：TypeScript 5+ 无需额外编译选项，**切勿**开启 `experimentalDecorators`。
 - **`await using` 运行时注意事项**：显式资源管理语法（`await using`）在 **Node 24+** 原生支持。在 **Node 20–22** 上，请改用 `try` / `finally`（`await mesh.close()`、`await server.close()`），或由 TypeScript 对 `using` 声明进行降级编译。
 - 安装 `meshcall` 会自动拉取匹配当前平台的可选包 `meshcall-router-<os>-<cpu>`，内含预编译的 `meshcall-router` 与 `meshcall` CLI 二进制（无需 Go 工具链）。若当前平台无可选二进制包，运行一次 `npx meshcall router install`，或通过 `MESHCALL_ROUTER_BINARY` 指定二进制路径。

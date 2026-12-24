@@ -10,6 +10,13 @@ matching `meshcall-go/vX.Y.Z` tag.
 
 ## [Unreleased]
 
+### Added
+
+- **Cordis v4 integration (`meshcall/cordis` & `meshcall/cordis/web`)**:
+  - Added optional Cordis v4 (`cordis >=4.0.0-rc.0`, optional peer dependency) subpath exports to the TypeScript SDK:
+    - `meshcall/cordis`: `MeshCallClientService`, `MeshCallHostService` (scoped multi-mount server exposure with fail-closed `authorize` via `bailAsync` and onion `invoke` middleware via `cascade`), `MeshCallRpcService`, `defineRpcClientService` (wraps any generated TypeScript client into a typed Cordis `Service<RpcCallInterceptOptions>` with `ctx.intercept` metadata merging and automatic Fiber cancellation of unary, `server_stream`, `client_stream`, and `duplex` calls), `createFiberScopedRpc`, `ensureCordisNamespace`, `isolateServices`, and `renderCordisGlueModule` thin contract-to-Cordis glue generation.
+    - `meshcall/cordis/web`: zero-Node-import browser/edge variant (`MeshCallWebClientService` backed by `meshcall/web` plus all client-side Cordis primitives).
+
 ## [0.5.3] - 2026-12-22
 
 ### Added
